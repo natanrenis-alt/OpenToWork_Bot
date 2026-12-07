@@ -257,3 +257,40 @@ async def cmd_resolve(m: Message, ctx: Ctx, session):
         vac.status = "rejected"
         vac.rejection_note = "закрыт по репорту"
     await m.answer(f"✅ Репорт #{rid} закрыт, вакансия скрыта.")
+
+
+# ---------------------------------------------------------------- баны
+
+
+@router.message(Command("ban"))
+async def cmd_ban(m: Message, ctx: Ctx, session):
+    """Настоящий бан (P0-4): пользователь вообще не обслуживается ботом."""
+    if not is_admin(ctx.cfg, m.from_user.id):
+        return
+    parts = (m.text or "").split()
+    if len(parts) < 2 or not parts[1].lstrip("@").isdigit():
+        await m.answer("Формат: /ban <telegram_id>")
+        return
+    uid = int(parts[1].lstrip("@"))
+    if ctx.cfg.is_admin(uid):
+        await m.answer("Админа забанить нельзя.")
+        return
+    if await repo.set_banned(session, uid, True):
+        await m.answer(f"🚫 Пользователь {uid} забанен — бот его больше не обслуживает.")
+    else:
+        await m.answer(f"Пользователя {uid} нет в базе.")
+
+
+@router.message(Command("unban"))
+async def cmd_unban(m: Message, ctx: Ctx, session):
+    if not is_admin(ctx.cfg, m.from_user.id):
+        return
+    parts = (m.text or "").split()
+    if len(parts) < 2 or not parts[1].lstrip("@").isdigit():
+        await m.answer("Формат: /unban <telegram_id>")
+        return
+    uid = int(parts[1].lstrip("@"))
+    if await repo.set_banned(session, uid, False):
+        await m.answer(f"✅ Пользователь {uid} разбанен.")
+    else:
+        await m.answer(f"Пользователя {uid} нет в базе.")

@@ -36,6 +36,9 @@ async def upsert_user(s, user_id: int, username: str = "", first_name: str = "",
             u.first_name = first_name
         if is_admin:
             u.is_admin = True
+        # раз апдейт пришёл — бот снова может писать пользователю (P0-4):
+        # раньше «разблокировал → /start» оставался навсегда без ответа
+        u.blocked = False
         u.last_seen = utcnow()
     await s.flush()
     return u
@@ -59,11 +62,21 @@ async def mark_blocked(s, user_id: int, blocked: bool = True) -> None:
         await s.flush()
 
 
+async def set_banned(s, user_id: int, banned: bool = True) -> bool:
+    """Настоящий бан админом (P0-4). False — пользователя нет в БД."""
+    u = await s.get(User, user_id)
+    if u is None:
+        return False
+    u.banned = banned
+    await s.flush()
+    return True
+
+
 async def all_user_ids(s, *, only_active_profiles: bool = False,
                        exclude_blocked: bool = True) -> list[int]:
     q = select(User.id)
     if exclude_blocked:
-        q = q.where(User.blocked.is_(False))
+        q = q.where(User.blocked.is_(False), User.banned.is_(False))
     if only_active_profiles:
         q = q.join(CandidateProfile, CandidateProfile.user_id == User.id).where(
             CandidateProfile.active.is_(True))
@@ -116,7 +129,8 @@ async def search_candidates(s, words: list[str], *, role: str = "",
     q = (
         select(CandidateProfile)
         .join(User, User.id == CandidateProfile.user_id)
-        .where(CandidateProfile.active.is_(True), User.blocked.is_(False))
+        .where(CandidateProfile.active.is_(True), User.blocked.is_(False),
+               User.banned.is_(False))
     )
     if words:
         for w in words:
@@ -149,6 +163,7 @@ async def candidates_for_instant(s) -> list[CandidateProfile]:
         select(CandidateProfile)
         .join(User, User.id == CandidateProfile.user_id)
         .where(CandidateProfile.active.is_(True), User.blocked.is_(False),
+               User.banned.is_(False),
                CandidateProfile.frequency == "instant")
     )
     return list(await s.scalars(q))
@@ -162,6 +177,7 @@ async def digest_due_candidates(s, mode: str) -> list[CandidateProfile]:
         select(CandidateProfile)
         .join(User, User.id == CandidateProfile.user_id)
         .where(CandidateProfile.active.is_(True), User.blocked.is_(False),
+               User.banned.is_(False),
                CandidateProfile.frequency == mode)
     )
     out = []

@@ -41,7 +41,10 @@ class User(Base):
     first_name: Mapped[str] = mapped_column(String(128), default="")
     is_admin: Mapped[bool] = mapped_column(Boolean, default=False)
     verified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    blocked: Mapped[bool] = mapped_column(Boolean, default=False)  # бот недоступен
+    # blocked — бот недоступен (Forbidden при рассылке); снимается при любом
+    # входящем апдейте / my_chat_member (P0-4). banned — настоящий бан админом.
+    blocked: Mapped[bool] = mapped_column(Boolean, default=False)
+    banned: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     last_seen: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 

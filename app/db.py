@@ -10,6 +10,7 @@ import logging
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine,
 )
@@ -67,6 +68,14 @@ async def init_db(engine: AsyncEngine) -> None:
     """Создать схему и засеять стартовые каналы (идемпотентно)."""
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        # точечные миграции для уже существующих баз: create_all не расширяет
+        # готовые таблицы. Каждый ALTER идемпотентен через savepoint.
+        for stmt in _MIGRATIONS:
+            try:
+                async with conn.begin_nested():
+                    await conn.execute(text(stmt))
+            except Exception:  # noqa: BLE001 — колонка уже существует
+                log.debug("Миграция пропущена: %s", stmt)
     # сиды каналов — только если таблица пуста (админ мог всё удалить намеренно)
     from sqlalchemy import func, select
     async with AsyncSession(engine) as s:
@@ -75,6 +84,12 @@ async def init_db(engine: AsyncEngine) -> None:
             s.add_all([Channel(name=name) for name in SEED_CHANNELS])
             await s.commit()
             log.info("Seed: добавлено %d стартовых каналов парсинга", len(SEED_CHANNELS))
+
+
+# P0-4: users.banned добавлена после первого релиза схемы
+_MIGRATIONS = (
+    "ALTER TABLE users ADD COLUMN banned BOOLEAN NOT NULL DEFAULT FALSE",
+)
 
 
 def make_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:

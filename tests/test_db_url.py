@@ -1,7 +1,7 @@
 """P0-1: регресс-тесты нормализации DATABASE_URL (Railway отдаёт postgres://)."""
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from app.db import make_engine, normalize_db_url
+from app.db import init_db, make_engine, normalize_db_url
 
 
 class TestNormalizeDbUrl:
@@ -52,3 +52,27 @@ class TestMakeEngine:
     def test_sqlite_engine_still_works(self):
         eng = make_engine("sqlite+aiosqlite:///./data/test_norm.db")
         assert eng.dialect.name == "sqlite"
+
+
+async def test_banned_column_migration_for_old_db(tmp_path):
+    """База первого релиза (users без banned) должна расширяться при старте."""
+    import sqlite3
+
+    db = tmp_path / "old.db"
+    con = sqlite3.connect(db)
+    con.execute(
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, username VARCHAR(64) DEFAULT '',"
+        " first_name VARCHAR(128) DEFAULT '', is_admin BOOLEAN DEFAULT 0,"
+        " verified_at DATETIME, blocked BOOLEAN DEFAULT 0,"
+        " created_at DATETIME DEFAULT CURRENT_TIMESTAMP, last_seen DATETIME)")
+    con.commit()
+    con.close()
+    eng = make_engine(f"sqlite+aiosqlite:///{db}")
+    try:
+        await init_db(eng)  # create_all пропустит users, ALTER добавит banned
+    finally:
+        await eng.dispose()
+    con = sqlite3.connect(db)
+    cols = {r[1] for r in con.execute("PRAGMA table_info(users)")}
+    con.close()
+    assert "banned" in cols

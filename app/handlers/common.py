@@ -12,7 +12,7 @@ from aiogram import F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, ChatMemberUpdated, Message
 
 from app import repo, texts
 from app.distribution import Ctx, send_candidate_card
@@ -55,7 +55,9 @@ async def access_middleware(handler, event, data):
         dbuser = await repo.upsert_user(
             session, tg_user.id, tg_user.username or "", tg_user.first_name or "",
             is_admin=is_admin)
-        if dbuser.blocked and not is_admin:
+        # P0-4: blocked сбрасывается в upsert_user (раз апдейт пришёл — бот
+        # снова доступен). banned — настоящий бан админом, блокирует намертво.
+        if dbuser.banned and not is_admin:
             return
 
         text_event = event if isinstance(event, Message) else event.message
@@ -105,6 +107,26 @@ async def access_middleware(handler, event, data):
         except Exception:
             await session.rollback()
             raise
+
+
+@router.my_chat_member()
+async def on_my_chat_member(event: ChatMemberUpdated, ctx: Ctx):
+    """Пользователь заблокировал/разблокировал бота (P0-4).
+
+    Обновления my_chat_member идут мимо access_middleware — сессию открываем
+    сами. kicked/left → blocked (не тратим попытки доставки), снова member →
+    разблокирован.
+    """
+    status = event.new_chat_member.status
+    if status in ("kicked", "left"):
+        blocked = True
+    elif status in ("member", "administrator", "creator"):
+        blocked = False
+    else:
+        return
+    async with ctx.sessions() as s:
+        await repo.mark_blocked(s, event.from_user.id, blocked)
+        await s.commit()
 
 
 # ---------------------------------------------------------------- /start и меню
