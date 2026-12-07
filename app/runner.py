@@ -59,7 +59,8 @@ def build_dispatcher(ctx: Ctx, gate: Gate) -> Dispatcher:
 
 # Роутеры модульные; при повторной сборке диспетчера (тесты) их надо
 # отвязать от прежнего родителя, иначе include_router кидает RuntimeError.
-_ROUTERS = (common_router, admin_router, recruiter_router, candidate_router)
+_ROUTERS = (common_router, admin_router, recruiter_router, candidate_router,
+            adminbot_router)
 
 
 def _detach_routers() -> None:

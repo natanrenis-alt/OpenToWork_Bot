@@ -2,10 +2,12 @@
 
 Второй Telegram-бот проекта: сюда воркер (через pump в runner.py) приносит
 спарсенные вакансии и вакансии рекрутеров, админ жмёт «Одобрить/Отклонить».
-Одобренная вакансия уходит в общий пул и мгновенно — подходящим кандидатам.
+Одобренная вакансия уходит в общий пул и мгновенно — подходящим кандидатам
+(рассылка идёт фоновой задачей, чтобы не блокировать колбэк — P0-6).
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from aiogram import F, Router, html
@@ -19,6 +21,9 @@ from app.distribution import Ctx, fanout_instant
 log = logging.getLogger("otw.adminbot")
 
 router = Router(name="adminbot")
+
+# живые ссылки на фоновые задачи (иначе GC может их убить на полпути)
+_BG_TASKS: set[asyncio.Task] = set()
 
 
 def _admin_only(ctx: Ctx, user_id: int) -> bool:
@@ -56,13 +61,22 @@ async def moderate(cb: CallbackQuery, ctx: Ctx):
         await s.commit()
     if verdict == "ok":
         await cb.answer("Одобрено — рассылаю кандидатам…")
-        delivered = await fanout_instant(ctx, v)
+        # P0-6: колбэк не блокируется рассылкой на минуты — она в фоне
+        try:
+            base_text = cb.message.html_text
+        except Exception:  # noqa: BLE001 — неспособный к html_text объект
+            base_text = cb.message.text or ""
         try:
             await cb.message.edit_text(
-                cb.message.html_text + f"\n\n✅ <b>Одобрено</b> · доставлено {delivered} кандидатам",
+                base_text + "\n\n✅ <b>Одобрено</b> · рассылка кандидатам запущена",
                 parse_mode="HTML", reply_markup=None)
         except Exception:  # noqa: BLE001 — старое сообщение могло уехать
             pass
+        task = asyncio.create_task(
+            _fanout_and_report(ctx, vid, base_text,
+                               cb.message.chat.id, cb.message.message_id))
+        _BG_TASKS.add(task)
+        task.add_done_callback(_BG_TASKS.discard)
     else:
         await cb.answer("Отклонено")
         try:
@@ -71,6 +85,23 @@ async def moderate(cb: CallbackQuery, ctx: Ctx):
                 parse_mode="HTML", reply_markup=None)
         except Exception:  # noqa: BLE001
             pass
+
+
+async def _fanout_and_report(ctx: Ctx, vacancy_id: int, base_text: str,
+                             chat_id: int, message_id: int) -> None:
+    """Фоновый фан-аут + финальный статус в карточке модерации."""
+    try:
+        delivered = await fanout_instant(ctx, vacancy_id)
+    except Exception:  # noqa: BLE001 — статус должен обновиться даже при падении
+        log.exception("Фоновый фан-аут вакансии %s упал", vacancy_id)
+        return
+    try:
+        await ctx.admin_bot.edit_message_text(
+            chat_id=chat_id, message_id=message_id,
+            text=base_text + f"\n\n✅ <b>Одобрено</b> · доставлено {delivered} кандидатам",
+            parse_mode="HTML")
+    except Exception as e:  # noqa: BLE001 — сообщение могли удалить
+        log.debug("Финальный статус модерации не записан: %s", e)
 
 
 async def render_moderation_card(v) -> str:

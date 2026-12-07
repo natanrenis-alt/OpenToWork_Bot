@@ -133,28 +133,39 @@ async def send_cv(bot: Bot, s: AsyncSession, chat_id: int, c: CandidateProfile):
 
 # ---------------------------------------------------------------- фан-аут
 
-async def fanout_instant(ctx: Ctx, v: Vacancy) -> int:
-    """Одобрена вакансия → мгновенная доставка кандидатам с frequency=instant."""
+async def fanout_instant(ctx: Ctx, vacancy_id: int) -> int:
+    """Одобрена вакансия → мгновенная доставка кандидатам с frequency=instant.
+
+    P0-6: отдельная сессия на кандидата с коммитом после каждой отправки —
+    сбой одного чата или падение процесса не теряет остальных, а уже
+    отправленное не дублируется при повторном прогоне.
+    """
     sent = 0
     async with ctx.sessions() as s:
-        candidates = await repo.candidates_for_instant(s)
-        for c in candidates:
-            if not repo.candidate_matches(c, v):
-                continue
-            if await repo.sent_ids(s, c.user_id, [v.id]):
-                continue
-            try:
-                await send_vacancy_card(ctx.bot, s, c.user_id, v, c.user_id)
-                await repo.add_sent(s, c.user_id, v.id, "instant")
+        v = await repo.get_vacancy(s, vacancy_id)
+        if v is None:
+            return 0
+        targets = [c for c in await repo.candidates_for_instant(s)
+                   if repo.candidate_matches(c, v)]
+    for c in targets:
+        try:
+            async with ctx.sessions() as s:
+                if await repo.sent_ids(s, c.user_id, [vacancy_id]):
+                    continue  # уже доставлено ранее — не дублируем
+                fresh = await repo.get_vacancy(s, vacancy_id)
+                await send_vacancy_card(ctx.bot, s, c.user_id, fresh, c.user_id)
+                await repo.add_sent(s, c.user_id, vacancy_id, "instant")
+                await s.commit()
                 sent += 1
-            except TelegramForbiddenError:
+        except TelegramForbiddenError:
+            async with ctx.sessions() as s:
                 await repo.mark_blocked(s, c.user_id)
-            except Exception as e:  # noqa: BLE001 — один чат не роняет фан-аут
-                log.warning("Фан-аут: чат %s пропущен: %s", c.user_id, e)
-            await asyncio.sleep(ctx.cfg.send_delay)
-        await s.commit()
+                await s.commit()
+        except Exception as e:  # noqa: BLE001 — один чат не роняет фан-аут
+            log.warning("Фан-аут: чат %s пропущен: %s", c.user_id, e)
+        await asyncio.sleep(ctx.cfg.send_delay)
     if sent:
-        log.info("Фан-аут: вакансия %s доставлена %d кандидатам", v.id, sent)
+        log.info("Фан-аут: вакансия %s доставлена %d кандидатам", vacancy_id, sent)
     return sent
 
 
