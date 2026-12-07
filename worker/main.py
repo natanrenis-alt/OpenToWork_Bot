@@ -124,7 +124,7 @@ class Worker:
 
     async def hirify_pass(self, s: AsyncSession) -> None:
         """Каталог hirify → только telegram-источники с бесплатными контактами."""
-        client = self._ensure_hirify()
+        client = await self._ensure_hirify_logged_in()
         cards: dict[int, Card] = {}
         for feed in (self.cfg.hirify_feeds.split(",") or ["remote"]):
             feed = feed.strip()
@@ -187,6 +187,18 @@ class Worker:
         if self._hirify is None:
             self._hirify = HirifyClient(cookie=self.cfg.hirify_cookie)
         return self._hirify
+
+    async def _ensure_hirify_logged_in(self) -> HirifyClient:
+        """Клиент hirify: без куки, но с кредами — логинимся сразу."""
+        client = self._ensure_hirify()
+        if not client.cookie and (self.cfg.hirify_email and self.cfg.hirify_password):
+            try:
+                await client.login(self.cfg.hirify_email, self.cfg.hirify_password)
+                log.info("Hirify: стартовый логин прошёл (cookie %d симв.)",
+                         len(client.cookie))
+            except HirifyError as e:
+                log.error("Hirify: стартовый логин не удался: %s", e)
+        return client
 
     async def _relogin(self, client: HirifyClient) -> bool:
         if not (self.cfg.hirify_email and self.cfg.hirify_password):

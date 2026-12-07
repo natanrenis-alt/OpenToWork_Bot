@@ -22,6 +22,7 @@ import re
 import secrets
 import string
 import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
 from urllib.parse import unquote
@@ -147,6 +148,30 @@ def set_gh_secret(name: str, value: str) -> None:
         print(f"  секрет {name}: HTTP {r.status}")
 
 
+def set_gh_variable(name: str, value: str) -> None:
+    """Репо-ПЕРЕМЕННАЯ (читается в UI: Settings → Secrets → Variables).
+
+    Хозяин копирует отсюда значения в переменные воркера на Railway —
+    секреты GitHub нечитаемы, а аккаунт hirify одноразовый, риск низкий.
+    """
+    token = os.environ["PAT_TOKEN"]
+    repo = os.environ["GITHUB_REPOSITORY"]
+    for attempt, method in (("PATCH", "изменена"), ("POST", "создана")):
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{repo}/actions/variables/{name}",
+            data=json.dumps({"name": name, "value": value}).encode(), method=method,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                     "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req) as r:
+                print(f"  переменная {name}: {method} HTTP {r.status}")
+                return
+        except urllib.error.HTTPError as e:
+            if e.code == 404 and method == "PATCH":
+                continue  # переменной ещё нет — создаём POST'ом
+            raise
+
+
 # --------------------------------------------------------------------- hirify
 
 async def _verify_cookie(c: httpx.AsyncClient) -> bool:
@@ -246,10 +271,14 @@ async def main() -> int:
         print(f"\nVERDICT_CONTACTS: "
               f"{'OK — бесплатные контакты работают' if verdict_ok else 'НЕ РАБОТАЮТ'}")
 
-        section("6. СЕКРЕТЫ РЕПОЗИТОРИЯ")
+        section("6. СЕКРЕТЫ И ПЕРЕМЕННЫЕ РЕПОЗИТОРИЯ")
         set_gh_secret("HIRIFY_COOKIE", cookie)
         set_gh_secret("HIRIFY_EMAIL", mail.address)
         set_gh_secret("HIRIFY_PASSWORD", hirify_pass)
+        # дублируем переменными — хозяин копирует их в Railway при деплое
+        set_gh_variable("OTW_HIRIFY_COOKIE", cookie)
+        set_gh_variable("OTW_HIRIFY_EMAIL", mail.address)
+        set_gh_variable("OTW_HIRIFY_PASSWORD", hirify_pass)
 
     await mail.delete()
     print("\nГОТОВО: воркер OpenToWork теперь ходит на hirify.me авторизованно.")
