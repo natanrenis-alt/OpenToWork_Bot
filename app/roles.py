@@ -1,8 +1,15 @@
 """Словарь ролей (профессий) + теггинг вакансий + матчинг кандидат ↔ вакансия.
 
-Роль = слаг + человекочитаемое название + набор ключевых слов (RU/EN).
-Теггинг: роль «прилипает» к вакансии, если её ключи найдены в заголовке
-(вес 3), навыках (2) или начале описания (1) — нужно набрать ≥3.
+Роль = слаг + человекочитаемое название + два набора ключевых слов (RU/EN):
+strong — названия должностей и однозначные термины, weak — технологии и
+общие слова. Ключ: `*` = любые букв/цифры (словоформы), пробел = пробел или
+дефис, регистр не важен, ключ не матчится внутри более длинного слова.
+
+Теггинг (баллы, порог ≥3): strong — заголовок +6, навыки +3, первые 600
+символов описания +3; weak — заголовок +2, навыки +1, первые 1500 символов
+описания +1 (суммарно weak не больше 4). Каждый ключ в каждом поле
+считывается один раз; результат — топ-4 ролей по убыванию баллов.
+
 Матчинг: кандидат и вакансия совместимы, если пересекаются роли И грейды
 (грейд вакансии неизвестен — не отсекаем), либо у кандидата want_all.
 """
@@ -16,116 +23,202 @@ from dataclasses import dataclass
 class Role:
     slug: str
     title: str
-    keys: tuple[str, ...]   # слова-признаки (регистр не важен, границы слов)
+    strong: tuple[str, ...] = ()   # должности и однозначные термины
+    weak: tuple[str, ...] = ()     # технологии и общие слова
 
 
 ROLES: tuple[Role, ...] = (
     Role("python", "Python Developer",
-         ("python", "пайтон", "django", "fastapi", "flask")),
+         strong=("python", "пайтон", "django", "fastapi", "flask")),
     Role("frontend", "Frontend Developer",
-         ("frontend", "front-end", "front end", "фронтенд", "react", "vue", "angular", "верстальщик", "вёрстка")),
+         strong=("frontend", "front end", "фронтенд", "react", "vue", "angular",
+                 "верстальщик"),
+         weak=("вёрстк*",)),
     Role("backend", "Backend Developer",
-         ("backend", "back-end", "back end", "бэкенд", "бэкэнд")),
+         strong=("backend", "back end", "бэкенд", "бэкэнд")),
     Role("fullstack", "Fullstack Developer",
-         ("fullstack", "full-stack", "full stack", "фулстек", "фулстак")),
+         strong=("fullstack", "full stack", "фулстек", "фулстак")),
     Role("mobile", "Mobile Developer",
-         ("mobile", "мобильн", "ios", "android", "андроид", "flutter", "react native", "swift", "kotlin")),
+         strong=("mobile", "мобильн*", "ios", "android", "андроид"),
+         weak=("flutter", "react native", "swift", "kotlin")),
     Role("qa", "QA / Тестировщик",
-         ("qa", "тестировщик", "aqa", "automation qa", "quality assurance", "sdet")),
+         strong=("qa", "тестировщик*", "aqa", "automation qa",
+                 "quality assurance", "sdet")),
     Role("devops", "DevOps / SRE",
-         ("devops", "sre", "kubernetes", "k8s", "терраформ", "terraform", "админ linux", "sysadmin")),
+         strong=("devops", "sre", "kubernetes", "k8s", "terraform", "терраформ*",
+                 "sysadmin"),
+         weak=("админ linux",)),
     Role("data_analyst", "Data Analyst",
-         ("data analyst", "аналитик данных", "bi analyst", "bi-аналитик", "dashboard", "дашборд", "sql analyst")),
+         strong=("data analyst", "аналитик данных", "bi analyst", "bi аналитик",
+                 "sql analyst"),
+         weak=("dashboard", "дашборд")),
     Role("data_science", "Data Science / ML",
-         ("data scientist", "machine learning", "ml engineer", "машинное обучение", "data science", "нейросет", "llm")),
+         strong=("data scientist", "machine learning", "ml engineer",
+                 "data science"),
+         weak=("машинное обучение", "нейросет*", "llm")),
     Role("support", "Техподдержка / Support",
-         ("support", "техподдержк", "тех.поддержк", "техподдер", " helpdesk", "ligne support", "линия поддержки")),
+         strong=("support", "техподдер*", "тех.поддержк*", "helpdesk",
+                 "линия поддержки"),
+         weak=("ligne support",)),
     Role("product", "Product Manager",
-         ("product manager", "продакт", "продуктовый менеджер", "product owner")),
+         strong=("product manager", "продакт", "продуктовый менеджер",
+                 "product owner")),
     Role("project", "Project Manager",
-         ("project manager", "проектный менеджер", "руководитель проекта", "pm ", "delivery manager")),
+         strong=("project manager", "проектный менеджер", "руководитель проекта",
+                 "delivery manager"),
+         weak=("pm",)),
     Role("business_analyst", "Business Analyst",
-         ("business analyst", "би-аналитик", "бизнес-аналитик", "системный аналитик", "system analyst")),
+         strong=("business analyst", "bi аналитик", "би аналитик",
+                 "бизнес аналитик", "системный аналитик", "system analyst")),
     Role("account_manager", "Account Manager",
-         ("account manager", "аккаунт-менеджер", "аккаунт менеджер", "ам ", "client manager", "менеджер по работе с клиент")),
+         strong=("account manager", "аккаунт менеджер", "client manager",
+                 "менеджер по работе с клиент*"),
+         weak=("ам",)),
     Role("sales_manager", "Sales Manager",
-         ("sales manager", "sales", "продаж", "б2б", "b2b", "менеджер по продажам", "коммерческий")),
+         strong=("sales manager", "sales", "продаж*", "менеджер по продажам"),
+         weak=("б2б", "b2b", "коммерческ*")),
     Role("affiliate", "Affiliate / Media Buyer",
-         ("affiliate", "media buyer", "медиабайер", "media buy", "арбитраж",
-          "webmaster", "вебмастер", "traff", "траф", "cpa")),
+         strong=("affiliate", "media buyer", "медиабайер*"),
+         weak=("media buy", "арбитраж*", "webmaster", "вебмастер", "traff*",
+               "траф*", "cpa")),
     Role("marketing", "Маркетинг",
-         ("marketing", "маркетинг", "cmo", "growth", "перформанс", "performance", "seo", "smm", "креативщик")),
+         strong=("marketing", "маркетинг", "cmo"),
+         weak=("growth", "перформанс", "performance", "seo", "smm",
+               "креативщик")),
     Role("designer", "Дизайнер",
-         ("designer", "дизайнер", "ui/ux", "ux/ui", "графическ", "motion design", "иллюстратор")),
+         strong=("designer", "дизайнер*", "иллюстратор"),
+         weak=("ui/ux", "ux/ui", "графическ*", "motion design")),
     Role("hr", "HR / Рекрутер",
-         ("hr ", "hr-", "эчар", "рекрутер", "recruiter", "людьми", "персонал", "тайм-менеджер")),
+         strong=("hr", "эчар*", "рекрутер*", "recruiter"),
+         weak=("людьми", "персонал", "тайм менеджер")),
     Role("finance", "Финансы / Бухгалтерия",
-         ("finance", "финанс", "бухгалтер", "accountant", "cfo", "казнач", "аудитор")),
+         strong=("finance", "финанс*", "бухгалтер*", "accountant", "cfo",
+                 "аудитор*", "казнач*")),
     Role("lawyer", "Юрист / Compliance",
-         ("lawyer", "юрист", "legal", "compliance", "комплаенс", "лиценз", "aml", "kyc")),
+         strong=("lawyer", "юрист*", "legal", "compliance", "комплаенс"),
+         weak=("лиценз*", "aml", "kyc")),
     Role("fraud", "Fraud / Антифрод",
-         ("fraud", "антифрод", "фрод", "chargeback", "чарджбэк", "риски", "risk manager", "риск-менеджер")),
+         strong=("fraud", "антифрод*", "фрод", "chargeback", "чарджбэк",
+                 "risk manager", "риск менеджер"),
+         weak=("риски",)),
     Role("payments", "Пейменты",
-         ("payment", "пеймент", "процессинг", " acquiring", "эквайринг", "psp", "выплаты", "payout")),
+         strong=("payment*", "пеймент*", "процессинг", "эквайринг", "payout"),
+         weak=("acquiring", "psp", "выплат*")),
     Role("crm", "CRM",
-         ("crm", "срм", "retention", "ретенш", "базовый отдел", "key account")),
+         strong=("crm", "срм"),
+         weak=("retention", "ретенш*", "базовый отдел", "key account")),
     Role("customer_support", "Customer Support / Live Chat",
-         ("customer support", "live chat", "лайн поддержки", "оператор чата", "поддержки клиент")),
+         strong=("customer support", "оператор чата", "поддержки клиент*"),
+         weak=("live chat", "лайн поддержки")),
     Role("gamedev", "Game Dev",
-         ("gamedev", "game dev", "геймдев", "unity", "unreal", "игров", "casino game", "слот-машин")),
+         strong=("gamedev", "game dev", "геймдев"),
+         weak=("unity", "unreal", "игров*", "casino game", "слот машин*")),
     Role("blockchain", "Blockchain Developer",
-         ("blockchain", "блокчейн", "solidity", "web3", "смарт-контракт", "smart contract", "evm")),
+         strong=("blockchain", "блокчейн", "solidity", "web3", "смарт контракт",
+                 "smart contract"),
+         weak=("evm",)),
     Role("security", "Информационная безопасность",
-         ("information security", "информационная безопасность", "иб ", "pentest", "пентест", "security engineer", "SOC")),
+         strong=("information security", "информационная безопасность",
+                 "security engineer", "pentest", "пентест*"),
+         weak=("иб", "soc")),
     Role("sysadmin", "Системный администратор",
-         ("системный администратор", "sysadmin", "сисадмин", "администратор сервер")),
+         strong=("системный администратор", "sysadmin", "сисадмин*",
+                 "администратор сервер*")),
     Role("office_manager", "Офис-менеджер / Ассистент",
-         ("office manager", "офис-менеджер", "ассистент", "personal assistant", "помощник руководител")),
+         strong=("office manager", "офис менеджер", "personal assistant",
+                 "помощник руководител*"),
+         weak=("ассистент*",)),
     Role("content", "Контент / Копирайтинг",
-         ("copywriter", "копирайтер", "контент-менеджер", "контент менеджер", "техрайтер", "technical writer", "редактор")),
+         strong=("copywriter", "копирайтер*", "контент менеджер", "техрайтер*",
+                 "technical writer"),
+         weak=("редактор*",)),
+    Role("java", "Java Developer",
+         strong=("java", "джава", "spring")),
+    Role("php", "PHP Developer",
+         strong=("php", "пхп", "laravel", "symfony")),
+    Role("golang", "Go Developer",
+         strong=("golang", "go developer", "go engineer", "go разработчик",
+                 "go backend", "разработчик* на go")),
+    Role("dotnet", ".NET / C# Developer",
+         strong=(".net", "dotnet", "c#", "asp.net")),
+    Role("cpp", "C++ Developer",
+         strong=("c++", "cpp")),
+    Role("ruby", "Ruby Developer",
+         strong=("ruby", "rails")),
+    Role("onec", "1С Developer",
+         strong=("1с", "1c")),
 )
 
 ROLES_BY_SLUG: dict[str, Role] = {r.slug: r for r in ROLES}
 
-# предкомпилированные регекспы: граница слова, регистр не важен
-_ROLE_RES: dict[str, list[tuple[re.Pattern, int]]] = {
-    r.slug: [
-        (re.compile(rf"(?i)(?<![\w#]){re.escape(k.strip())}(?![\w#])"), w)
-        for k, w in (
-            [(k, 3) for k in r.keys[:3]] + [(k, 1) for k in r.keys[3:]]
-        )
-    ]
+# баллы теггинга
+_STRONG_TITLE, _STRONG_SKILLS, _STRONG_DESC = 6, 3, 3
+_WEAK_TITLE, _WEAK_SKILLS, _WEAK_DESC = 2, 1, 1
+_WEAK_CAP = 4          # суммарный вклад слабых ключей не больше 4
+_THRESHOLD = 3         # порог тега
+_STRONG_DESC_LEN = 600  # описание учитывается только в начале
+_WEAK_DESC_LEN = 1500
+_MAX_ROLES = 4
+
+
+def _key_re(key: str) -> re.Pattern:
+    """Ключ → регекспа: `*` → \\w*, пробел → [\\s\\-]+, границы слова."""
+    k = key.strip().lower()
+    body = "".join(
+        r"\w*" if ch == "*" else r"[\s\-]+" if ch == " " else re.escape(ch)
+        for ch in k)
+    tail = "" if k.endswith("*") else r"(?![\w#])"
+    return re.compile(r"(?<![\w#])" + body + tail)
+
+
+# предкомпилированные регекспы по ролям: (strong, weak)
+_COMPILED: dict[str, tuple[tuple[re.Pattern, ...], tuple[re.Pattern, ...]]] = {
+    r.slug: (
+        tuple(_key_re(k) for k in r.strong),
+        tuple(_key_re(k) for k in r.weak),
+    )
     for r in ROLES
 }
 
 
 def tag_vacancy_roles(title: str, skills: list[str], description: str) -> list[str]:
-    """Какие роли узнаются в вакансии (порядок словаря, максимум 4).
+    """Какие роли узнаются в вакансии: топ-4 по убыванию баллов.
 
-    Первые три ключа роли весят 3 (сильные синонимы должности), остальные 1;
-    порог ≥3. Сильный ключ в заголовке сам по себе достаточно, слабые слова
-    должны встретиться несколько раз.
+    Strong-ключ: заголовок +6, навыки +3, первые 600 символов описания +3.
+    Weak-ключ: заголовок +2, навыки +1, первые 1500 символов описания +1;
+    вклад слабых ключей суммарно не больше 4. Каждый ключ в каждом поле
+    считается один раз; тег ставится при балле ≥3.
     """
     title_l = (title or "").lower()
     skills_l = " ".join(skills or []).lower()
-    desc_l = (description or "")[:1500].lower()
-    out: list[str] = []
-    for slug, patterns in _ROLE_RES.items():
+    desc = (description or "")
+    desc_s = desc[:_STRONG_DESC_LEN].lower()
+    desc_w = desc[:_WEAK_DESC_LEN].lower()
+    scored: list[tuple[int, int, str]] = []
+    for n, role in enumerate(ROLES):
+        strong_res, weak_res = _COMPILED[role.slug]
         score = 0
-        for rx, weight in patterns:
+        for rx in strong_res:
             if rx.search(title_l):
-                score += weight * 2   # попадание в заголовок — самый сильный сигнал
+                score += _STRONG_TITLE
             if rx.search(skills_l):
-                score += weight
-            if rx.search(desc_l):
-                score += weight
-            if score >= 6:
-                break
-        if score >= 3:
-            out.append(slug)
-            if len(out) >= 4:
-                break
-    return out
+                score += _STRONG_SKILLS
+            if rx.search(desc_s):
+                score += _STRONG_DESC
+        weak_pts = 0
+        for rx in weak_res:
+            if rx.search(title_l):
+                weak_pts += _WEAK_TITLE
+            if rx.search(skills_l):
+                weak_pts += _WEAK_SKILLS
+            if rx.search(desc_w):
+                weak_pts += _WEAK_DESC
+        score += min(weak_pts, _WEAK_CAP)
+        if score >= _THRESHOLD:
+            # сортировка по баллам по убыванию; при равенстве — порядок словаря
+            scored.append((-score, n, role.slug))
+    scored.sort()
+    return [slug for _s, _n, slug in scored[:_MAX_ROLES]]
 
 
 def match_candidate(

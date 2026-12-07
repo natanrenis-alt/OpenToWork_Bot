@@ -22,7 +22,9 @@ class TestTagging:
         assert "affiliate" in roles
 
     def test_no_false_positive(self):
-        roles = tag_vacancy_roles("Продавец цветов", [], "продажа букетов на рынке")
+        # «продаж*» теперь находит словоформы, поэтому пример без «продаж»-стема
+        roles = tag_vacancy_roles("Менеджер по закупкам", [],
+                                  "работа с поставщиками и складом")
         assert roles == []
 
 

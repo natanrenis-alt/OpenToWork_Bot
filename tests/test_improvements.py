@@ -7,6 +7,7 @@ from aiogram.methods import SendMessage
 
 from app import repo, runner, tg_channels
 from app.models import utcnow
+from app.roles import match_candidate, tag_vacancy_roles
 from app.runner import _detach_routers, build_admin_dispatcher, pump_once
 from tests import tgmock
 from tests.tgmock import msg, upd
@@ -199,3 +200,89 @@ class TestAdminbotRequeue:
         await self._admin_dp(env).feed_update(
             env.admin_bot, upd(1, message=msg("/requeue", ADMIN)))
         assert "Возвращено в очередь: 1" in tgmock.sent_texts(env.admin_bot)[-1]
+
+
+# ------------------------------------------------------------------ P0-3
+
+class TestRoleTaggingV2:
+    """P0-3: strong/weak ключи, словоформы, пороги и новые роли."""
+
+    def test_wordforms_found(self):
+        # раньше «мобильн», «продаж», «финанс», «юрист» искались целыми словами
+        assert "mobile" in tag_vacancy_roles("Мобильный разработчик", [], "")
+        assert "sales_manager" in tag_vacancy_roles(
+            "Ищем менеджеров по продажам", [], "")
+        assert "finance" in tag_vacancy_roles("Финансовый аналитик", [], "")
+        assert "lawyer" in tag_vacancy_roles("Вакансия для юриста", [], "")
+        # намеренное изменение поведения: «продажа» — словоформа «продаж*»
+        assert "sales_manager" in tag_vacancy_roles(
+            "Продавец цветов", [], "продажа букетов на рынке")
+
+    def test_new_roles_in_title(self):
+        cases = {
+            "Senior Java Developer": "java",
+            "Джава разработчик": "java",
+            "PHP Developer": "php",
+            "Go-разработчик": "golang",
+            "Golang Backend Developer": "golang",
+            "Разработчик на Go": "golang",
+            ".NET / C# Developer": "dotnet",
+            "ASP.NET Developer": "dotnet",
+            "C++ Developer": "cpp",
+            "Ruby on Rails Developer": "ruby",
+            "Программист 1С": "onec",
+        }
+        for title, slug in cases.items():
+            assert slug in tag_vacancy_roles(title, [], ""), title
+
+    def test_java_vs_javascript_boundary(self):
+        # граница слова: javascript не должен тегать java
+        assert "java" not in tag_vacancy_roles("JavaScript Developer", [], "")
+
+    def test_strong_skill_tags_alone(self):
+        # strong в навыках +3 — уже порог
+        assert "python" in tag_vacancy_roles("Разработчик", ["django"], "")
+        assert "java" in tag_vacancy_roles(
+            "Вакансия для Java Developer", ["spring"], "")
+
+    def test_weak_needs_combo(self):
+        assert "marketing" not in tag_vacancy_roles("Специалист", ["seo"], "")
+        assert "marketing" in tag_vacancy_roles(
+            "Специалист", ["seo", "smm", "growth"], "")
+
+    def test_weak_desc_window_1500(self):
+        far = "x" * 1500 + " seo smm growth performance"
+        assert "marketing" not in tag_vacancy_roles("Вакансия", [], far)
+        near = "seo smm growth performance " + "x" * 1500
+        assert "marketing" in tag_vacancy_roles("Вакансия", [], near)
+
+    def test_strong_desc_window_600(self):
+        far = "x" * 600 + " django"
+        assert "python" not in tag_vacancy_roles("Вакансия", [], far)
+        near = "django " + "x" * 600
+        assert "python" in tag_vacancy_roles("Вакансия", [], near)
+
+    def test_weak_capped_at_four(self):
+        # маркетинг: 6 слабых очков → кап 4; фронтенд: 2 (вёрстка) + 3 (react) = 5
+        desc = "react seo smm growth performance креативщик"
+        skills = ["seo", "smm", "growth", "performance", "креативщик"]
+        roles = tag_vacancy_roles("Менеджер (вёрстка)", skills, desc)
+        assert roles[0] == "frontend"
+        assert "marketing" in roles
+
+    def test_sorted_by_score_desc(self):
+        # python: strong в заголовке (6); gamedev: слабые игров*+casino+unity (3)
+        roles = tag_vacancy_roles(
+            "Разработчик игровых автоматов (python)", ["unity"],
+            "casino game студия")
+        assert roles[0] == "python"
+        assert "gamedev" in roles
+
+    def test_max_four_roles_by_score(self):
+        roles = tag_vacancy_roles("Python React Java PHP Go Developer", [], "")
+        assert len(roles) == 4
+        assert set(roles) == {"python", "frontend", "java", "php"}
+
+    def test_matching_unchanged(self):
+        assert match_candidate(["python"], ["senior"], False, ["python"], "middle")
+        assert not match_candidate(["python"], ["senior"], False, ["qa"], "senior")
