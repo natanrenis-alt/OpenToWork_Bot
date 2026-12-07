@@ -25,5 +25,4 @@ jobs:
           WORKER_INTERVAL_MIN: "999"
           HIRIFY_ENABLED: "false"
           MODERATION_ENABLED: "false"
-        run: |
-          echo "SMOKE PLACEHOLDER"
+        run: bash scripts/smoke_boot.sh
