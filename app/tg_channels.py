@@ -14,11 +14,11 @@ from html.parser import HTMLParser
 import httpx
 
 try:
-    from curl_cffi import CurlAsyncSession  # type: ignore[import-untyped]
+    from curl_cffi.requests import AsyncSession as CurlAsyncSession  # type: ignore[import-untyped]
 
     HAS_CURL_CFFI = True
 except Exception:  # noqa: BLE001 - ImportError или битая библиотека
-    CurlAsyncSession = None  # type: ignore[assignment]
+    CurlAsyncSession = None  # type: ignore[assignment,misc]
     HAS_CURL_CFFI = False
 
 log = logging.getLogger("otw.channels")
@@ -176,7 +176,9 @@ class ChannelClient:
             return
         if HAS_CURL_CFFI:
             try:
-                self._curl = CurlAsyncSession(impersonate="chrome")
+                self._curl = CurlAsyncSession(impersonate="chrome",
+                                              timeout=self.timeout)
+                log.info("Каналы читаем через curl_cffi/chrome")
                 return
             except Exception as e:  # noqa: BLE001
                 log.warning("curl_cffi не поднялся (%s) — каналы читаем httpx", e)
@@ -186,6 +188,7 @@ class ChannelClient:
                                    "AppleWebKit/537.36 (KHTML, like Gecko) "
                                    "Chrome/131.0.0.0 Safari/537.36"},
         )
+        log.info("Каналы читаем через httpx")
 
     async def close(self) -> None:
         if self._curl is not None:
