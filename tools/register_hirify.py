@@ -168,18 +168,19 @@ def set_gh_variable(name: str, value: str) -> None:
     """
     token = os.environ["PAT_TOKEN"]
     repo = os.environ["GITHUB_REPOSITORY"]
-    for attempt, method in (("PATCH", "изменена"), ("POST", "создана")):
+    for http_method, label in (("PATCH", "обновлена"), ("POST", "создана")):
         req = urllib.request.Request(
             f"https://api.github.com/repos/{repo}/actions/variables/{name}",
-            data=json.dumps({"name": name, "value": value}).encode(), method=method,
+            data=json.dumps({"name": name, "value": value}).encode(),
+            method=http_method,
             headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
                      "Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req) as r:
-                print(f"  переменная {name}: {method} HTTP {r.status}")
+                print(f"  переменная {name}: {label}, HTTP {r.status}")
                 return
         except urllib.error.HTTPError as e:
-            if e.code == 404 and method == "PATCH":
+            if e.code == 404 and http_method == "PATCH":
                 continue  # переменной ещё нет — создаём POST'ом
             raise
 
