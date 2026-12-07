@@ -70,10 +70,10 @@ def raise_too_long(bot, method):
 def _reset_runner_state():
     """Изолируем модульные счётчики насоса между тестами."""
     runner._PUMP_FAILS.clear()
-    runner._ADMIN_DOWN_LAST_LOG = 0.0
+    runner._ADMIN_DOWN_LAST_LOG = None
     yield
     runner._PUMP_FAILS.clear()
-    runner._ADMIN_DOWN_LAST_LOG = 0.0
+    runner._ADMIN_DOWN_LAST_LOG = None
 
 
 async def seed_pending(env, external_id: str) -> int:

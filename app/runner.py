@@ -53,7 +53,7 @@ ADMIN_DOWN_LOG_SEC = 600  # «предложка недоступна» — не
 # счётчик неудач отправки по вакансии: после PUMP_MAX_FAILS снимаем с очереди
 _PUMP_FAILS: dict[int, int] = {}
 # троттлинг лога «админ не нажал /start» и имя бота предложки (для подсказки)
-_ADMIN_DOWN_LAST_LOG = 0.0
+_ADMIN_DOWN_LAST_LOG: float | None = None
 _ADMIN_BOT_USERNAME = ""
 
 
@@ -67,9 +67,11 @@ def _admin_unavailable(e: Exception) -> bool:
 def _log_admin_down() -> None:
     """Один лог на ADMIN_DOWN_LOG_SEC, чтобы не заспамить журнал каждые 20 с."""
     global _ADMIN_DOWN_LAST_LOG
-    if time.monotonic() - _ADMIN_DOWN_LAST_LOG < ADMIN_DOWN_LOG_SEC:
+    now = time.monotonic()
+    if (_ADMIN_DOWN_LAST_LOG is not None
+            and now - _ADMIN_DOWN_LAST_LOG < ADMIN_DOWN_LOG_SEC):
         return
-    _ADMIN_DOWN_LAST_LOG = time.monotonic()
+    _ADMIN_DOWN_LAST_LOG = now
     if _ADMIN_BOT_USERNAME:
         log.error("Предложка недоступна: админ должен нажать /start у @%s",
                   _ADMIN_BOT_USERNAME)
