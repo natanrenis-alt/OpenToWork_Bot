@@ -62,25 +62,47 @@ def build_admin_dispatcher(ctx: Ctx) -> Dispatcher:
 
 
 async def pump_moderation(ctx: Ctx) -> None:
-    """pending-вакансии → карточки админу в предложку (одноразово)."""
+    """pending-вакансии → карточки админу в предложку (одноразово).
+
+    Темп бережный: пауза между карточками + ожидание Retry-After при
+    флуд-контроле (в одном чате нельзя пачками).
+    """
     while True:
         try:
-            async with ctx.sessions() as s:
-                vacs = await repo.pending_unpushed(s, limit=10)
-                for v in vacs:
-                    text = await render_moderation_card(v)
-                    try:
-                        await ctx.admin_bot.send_message(
-                            ctx.cfg.admin_chat_id, text, parse_mode="HTML",
-                            disable_web_page_preview=True,
-                            reply_markup=moderation_kb(v.id))
-                        v.pushed_at = utcnow()
-                    except Exception as e:  # noqa: BLE001 — не теряем остальные
-                        log.warning("Предложка: вакансия %s не ушла админу: %s", v.id, e)
-                await s.commit()
+            if ctx.cfg.moderation_enabled:
+                async with ctx.sessions() as s:
+                    vacs = await repo.pending_unpushed(s, limit=10)
+                    for i, v in enumerate(vacs):
+                        if i:
+                            await asyncio.sleep(1.3)  # темп: один чат — не спринт
+                        text = await render_moderation_card(v)
+                        try:
+                            await _send_admin_card(ctx, text, v)
+                            v.pushed_at = utcnow()
+                        except Exception as e:  # noqa: BLE001 — не теряем остальные
+                            log.warning("Предложка: вакансия %s не ушла админу: %s", v.id, e)
+                    await s.commit()
         except Exception:  # noqa: BLE001 — насос не умирает
             log.exception("Насос модерации споткнулся — продолжаю")
         await asyncio.sleep(MODERATION_PUMP_SEC)
+
+
+async def _send_admin_card(ctx: Ctx, text: str, v) -> None:
+    """Одна карточка админу с ожиданием флуд-контроля (до 3 попыток)."""
+    from aiogram.exceptions import TelegramRetryAfter
+
+    for attempt in range(3):
+        try:
+            await ctx.admin_bot.send_message(
+                ctx.cfg.admin_chat_id, text, parse_mode="HTML",
+                disable_web_page_preview=True,
+                reply_markup=moderation_kb(v.id))
+            return
+        except TelegramRetryAfter as e:
+            log.warning("Флуд-контроль предложки: пауза %.0f c (попытка %d/3)",
+                        e.retry_after, attempt + 1)
+            await asyncio.sleep(e.retry_after + 1)
+    raise RuntimeError("предложка: флуд-контроль не отпустил за 3 попытки")
 
 
 async def schedulers_tick(ctx: Ctx) -> None:

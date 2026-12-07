@@ -110,6 +110,7 @@ class Config:
         "HIRIFY_FEEDS", "remote,crypto,global"))
 
     # --- рассылки ---
+    moderation_enabled: bool = field(default_factory=lambda: _env_bool("MODERATION_ENABLED", True))
     send_delay: float = field(default_factory=lambda: _env_float("SEND_DELAY", 0.05))
     broadcast_delay: float = field(default_factory=lambda: _env_float("BROADCAST_DELAY", 0.06))
     digest_hour_msk: int = field(default_factory=lambda: _env_int("DIGEST_HOUR_MSK", 10))

@@ -24,6 +24,7 @@ jobs:
           ADMIN_BOT_TOKEN: ${{ secrets.ADMIN_BOT_TOKEN }}
           WORKER_INTERVAL_MIN: "999"
           HIRIFY_ENABLED: "false"
+          MODERATION_ENABLED: "false"
         run: |
           set -e
           timeout -s INT 60 python -m app.runner &
