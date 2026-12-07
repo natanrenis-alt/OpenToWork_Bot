@@ -291,6 +291,26 @@ async def pending_unpushed(s, limit: int = 10) -> list[Vacancy]:
     return list(await s.scalars(q))
 
 
+async def count_pending(s) -> int:
+    """Всего вакансий в статусе pending (независимо от отправки в предложку)."""
+    return int(await s.scalar(
+        select(func.count())
+        .select_from(Vacancy)
+        .where(Vacancy.status == "pending")))
+
+
+async def requeue_pending(s) -> int:
+    """Вернуть pending-вакансии в очередь отправки (pushed_at=NULL).
+
+    Возвращает число вакансий, реально снятых с «отправлено».
+    """
+    res = await s.execute(
+        update(Vacancy)
+        .where(Vacancy.status == "pending", Vacancy.pushed_at.is_not(None))
+        .values(pushed_at=None))
+    return int(res.rowcount or 0)
+
+
 async def mark_pushed(s, vacancy_ids: list[int]) -> None:
     if not vacancy_ids:
         return

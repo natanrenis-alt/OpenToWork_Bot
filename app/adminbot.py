@@ -12,7 +12,7 @@ import contextlib
 import logging
 
 from aiogram import F, Router, html
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, Message
 
 from app import repo, texts
@@ -38,13 +38,33 @@ async def start(m: Message, ctx: Ctx):
                        "для администратора.")
         return
     async with ctx.sessions() as s:
-        pending = await repo.pending_unpushed(s, limit=100)
-        n_pending = len(pending)
+        n_unpushed = len(await repo.pending_unpushed(s, limit=100))
+        n_pending = await repo.count_pending(s)
     await m.answer(
         f"🛡 <b>Предложка OpenToWork</b>\n\n"
-        f"Вакансий в очереди: {n_pending}\n\n"
+        f"В очереди на отправку: {n_unpushed}\n"
+        f"Всего в статусе pending: {n_pending}\n\n"
         f"Как только появятся новые — пришлю карточками с кнопками "
-        f"«Одобрить / Отклонить».")
+        f"«Одобрить / Отклонить».\n"
+        f"Если очередь застряла (например, бот долго не имел доступа "
+        f"к чату) — /requeue вернёт все pending в очередь отправки.")
+
+
+@router.message(Command("requeue"))
+async def requeue_cmd(m: Message, ctx: Ctx):
+    """Админ вручную возвращает pending-вакансии в очередь отправки."""
+    if not _admin_only(ctx, m.from_user.id):
+        await m.answer("Только для администратора.")
+        return
+    async with ctx.sessions() as s:
+        n = await repo.requeue_pending(s)
+        await s.commit()
+    # счётчик неудач насоса живёт в runner (он импортирует adminbot —
+    # импортируем лениво, по вызову)
+    from app import runner
+
+    runner._PUMP_FAILS.clear()
+    await m.answer(f"Возвращено в очередь: {n}")
 
 
 @router.callback_query(F.data.startswith("mod:"))

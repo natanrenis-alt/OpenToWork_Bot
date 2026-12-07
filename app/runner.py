@@ -17,11 +17,16 @@ import contextlib
 import logging
 import signal
 import sys
+import time
 from datetime import datetime, timezone
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramUnauthorizedError,
+)
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import ErrorEvent, Update
 
@@ -43,9 +48,33 @@ log = logging.getLogger("otw.runner")
 MODERATION_PUMP_SEC = 20
 TICK_SEC = 60
 PUMP_MAX_FAILS = 5
+ADMIN_DOWN_LOG_SEC = 600  # «предложка недоступна» — не чаще раза в 10 минут
 
 # счётчик неудач отправки по вакансии: после PUMP_MAX_FAILS снимаем с очереди
 _PUMP_FAILS: dict[int, int] = {}
+# троттлинг лога «админ не нажал /start» и имя бота предложки (для подсказки)
+_ADMIN_DOWN_LAST_LOG = 0.0
+_ADMIN_BOT_USERNAME = ""
+
+
+def _admin_unavailable(e: Exception) -> bool:
+    """Чат модерации недоступен ЦЕЛИКОМ — это не ошибка конкретной карточки."""
+    if isinstance(e, (TelegramForbiddenError, TelegramUnauthorizedError)):
+        return True
+    return isinstance(e, TelegramBadRequest) and "chat not found" in str(e).lower()
+
+
+def _log_admin_down() -> None:
+    """Один лог на ADMIN_DOWN_LOG_SEC, чтобы не заспамить журнал каждые 20 с."""
+    global _ADMIN_DOWN_LAST_LOG
+    if time.monotonic() - _ADMIN_DOWN_LAST_LOG < ADMIN_DOWN_LOG_SEC:
+        return
+    _ADMIN_DOWN_LAST_LOG = time.monotonic()
+    if _ADMIN_BOT_USERNAME:
+        log.error("Предложка недоступна: админ должен нажать /start у @%s",
+                  _ADMIN_BOT_USERNAME)
+    else:
+        log.error("Предложка недоступна: админ должен нажать /start у бота предложки")
 
 
 def build_dispatcher(ctx: Ctx, gate: Gate) -> Dispatcher:
@@ -131,9 +160,10 @@ async def setup_bot_commands(bot: Bot) -> None:
 async def pump_once(ctx: Ctx) -> None:
     """Один проход насоса: pending-вакансии уходят карточками в предложку.
 
-    После PUMP_MAX_FAILS неудач подряд вакансия снимается с очереди
-    (pushed_at) — иначе переполненная карточка застревала навечно и
-    повторялась каждые 20 секунд.
+    Ошибки различаются: недоступность чата модерации целиком (Forbidden,
+    chat not found) не карает карточки — проход просто прерывается, пока
+    админ не нажмёт /start у бота предложки. Карточечные ошибки (текст,
+    разметка) после PUMP_MAX_FAILS подряд снимают вакансию с очереди.
     """
     if not ctx.cfg.moderation_enabled:
         return
@@ -145,9 +175,11 @@ async def pump_once(ctx: Ctx) -> None:
             text = await render_moderation_card(v)
             try:
                 await _send_admin_card(ctx, text, v)
-                v.pushed_at = utcnow()
-                _PUMP_FAILS.pop(v.id, None)
             except Exception as e:  # noqa: BLE001 — не теряем остальные
+                if _admin_unavailable(e):
+                    await s.commit()  # фиксируем карточки, успевшие уйти
+                    _log_admin_down()
+                    return
                 fails = _PUMP_FAILS.get(v.id, 0) + 1
                 _PUMP_FAILS[v.id] = fails
                 if fails >= PUMP_MAX_FAILS:
@@ -158,6 +190,9 @@ async def pump_once(ctx: Ctx) -> None:
                 else:
                     log.warning("Предложка: вакансия %s не ушла (%d/%d): %s",
                                 v.id, fails, PUMP_MAX_FAILS, e)
+                continue
+            v.pushed_at = utcnow()
+            _PUMP_FAILS.pop(v.id, None)
         await s.commit()
 
 
@@ -260,8 +295,21 @@ async def main() -> None:
     log.info("Основной бот: @%s", me.username)
     ame = await admin_bot.me()
     log.info("Предложка: @%s", ame.username)
+    global _ADMIN_BOT_USERNAME
+    _ADMIN_BOT_USERNAME = ame.username or ""
     log.info("Админ-чат модерации: %s", cfg.admin_chat_id)
     await gate.self_check(bot)
+
+    # проба пера: если админ не нажал /start у предложки, карточки модерации
+    # не дойдут — предупредить сразу, а не ждать пяти неудач насоса
+    try:
+        await admin_bot.send_message(cfg.admin_chat_id, "✅ Предложка запущена")
+    except TelegramForbiddenError:
+        log.error("Админ-чат %s недоступен для предложки: нужно нажать /start "
+                  "у @%s, иначе карточки модерации не будут доставляться",
+                  cfg.admin_chat_id, _ADMIN_BOT_USERNAME or "бот предложки")
+    except Exception as e:  # noqa: BLE001 — чат не готов, но сервис живём
+        log.warning("Пробное сообщение в админ-чат не ушло: %s", e)
 
     await setup_bot_commands(bot)
     from aiogram.types import BotCommand
