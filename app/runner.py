@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import signal
 from datetime import datetime, timezone
 
 from aiogram import Bot, Dispatcher
@@ -166,12 +167,26 @@ async def main() -> None:
 
     pump = asyncio.create_task(pump_moderation(ctx))
     tick = asyncio.create_task(schedulers_tick(ctx))
+
+    # Сигналы обрабатываем сами: у двух start_polling свои обработчики
+    # затирают друг друга (выживает только последний) — из-за этого
+    # первый бот не останавливался и процесс ловил SIGKILL.
+    pollings = [
+        asyncio.create_task(dp.start_polling(bot, handle_signals=False)),
+        asyncio.create_task(adp.start_polling(admin_bot, handle_signals=False)),
+    ]
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(sig, stop.set)
     try:
-        await asyncio.gather(
-            dp.start_polling(bot),
-            adp.start_polling(admin_bot),
-        )
+        await stop.wait()
     finally:
+        for p in pollings:
+            p.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.gather(*pollings)
         pump.cancel()
         tick.cancel()
         for t in (pump, tick):
@@ -180,6 +195,7 @@ async def main() -> None:
         await bot.session.close()
         await admin_bot.session.close()
         await engine.dispose()
+        log.info("Остановлено чисто")
 
 
 if __name__ == "__main__":
