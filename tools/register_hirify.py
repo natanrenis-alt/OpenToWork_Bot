@@ -168,9 +168,11 @@ def set_gh_variable(name: str, value: str) -> None:
     """
     token = os.environ["PAT_TOKEN"]
     repo = os.environ["GITHUB_REPOSITORY"]
-    for http_method, label in (("PATCH", "обновлена"), ("POST", "создана")):
+    for http_method, url, label in (
+            ("PATCH", f"https://api.github.com/repos/{repo}/actions/variables/{name}", "обновлена"),
+            ("POST", f"https://api.github.com/repos/{repo}/actions/variables", "создана")):
         req = urllib.request.Request(
-            f"https://api.github.com/repos/{repo}/actions/variables/{name}",
+            url,
             data=json.dumps({"name": name, "value": value}).encode(),
             method=http_method,
             headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
