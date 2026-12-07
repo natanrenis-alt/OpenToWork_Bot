@@ -11,11 +11,13 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Document, Message
 
 from app import repo, texts
-from app.distribution import Ctx, send_vacancy_card, vacancy_like_state
+from app.distribution import (
+    Ctx, deliver_digest_page, send_vacancy_card, vacancy_like_state,
+)
 from app.handlers.filters import TEXT, TEXT_OR_SKIP
 from app.keyboards import (
-    REPORT_REASONS, pager_kb, report_reasons_kb, roles_kb, skip_kb,
-    vacancy_full_kb,
+    REPORT_REASONS, digest_more_kb, pager_kb, report_reasons_kb, roles_kb,
+    skip_kb, vacancy_full_kb,
 )
 
 log = logging.getLogger("otw.candidate")
@@ -273,6 +275,29 @@ async def vac_page(cb: CallbackQuery, ctx: Ctx, session):
     offset = int(cb.data.split(":")[1])
     await cb.answer()
     await show_vacancies(cb.message, ctx, session, cb.from_user.id, offset)
+
+
+# ---------------------------------------------------------------- дайджест
+
+
+@router.callback_query(F.data.startswith("dgst:"))
+async def digest_more(cb: CallbackQuery, ctx: Ctx, session):
+    """Кнопка «Показать ещё N» из дайджеста (P0-5: остаток не теряется)."""
+    _, mode = cb.data.split(":", 1)
+    cand = await repo.get_candidate(session, cb.from_user.id)
+    if cand is None:
+        await cb.answer("Профиль не найден", show_alert=True)
+        return
+    await cb.answer()
+    delivered, total = await deliver_digest_page(
+        ctx, cb.from_user.id, mode, session)
+    if total > delivered:
+        await cb.message.answer(
+            f"⏳ В дайджесте ещё {total - delivered} вакансий",
+            reply_markup=digest_more_kb(mode, total - delivered))
+    else:
+        # всё доставлено — можно закрывать окно дайджеста
+        await repo.mark_digest_done(session, [cb.from_user.id])
 
 
 # ---------------------------------------------------------------- лайки/репорты вакансий

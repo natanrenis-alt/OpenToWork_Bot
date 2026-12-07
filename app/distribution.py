@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from . import repo
 from .cards import candidate_card_caption, vacancy_card_html
 from .config import Config
-from .keyboards import candidate_actions_kb, vacancy_full_kb
+from .keyboards import candidate_actions_kb, digest_more_kb, vacancy_full_kb
 from .models import (
     Broadcast, CandidateProfile, RecruiterProfile, Vacancy, utcnow,
 )
@@ -160,43 +160,78 @@ async def fanout_instant(ctx: Ctx, v: Vacancy) -> int:
 
 # ---------------------------------------------------------------- дайджесты
 
+DIGEST_HEADER = {
+    "daily": "📬 <b>Дайджест дня</b>",
+    "weekly": "📬 <b>Дайджест недели</b>",
+}
+
+
 async def run_digests(ctx: Ctx, *, weekly: bool = True) -> dict[str, int]:
     """Ежедневные (10:00 МСК) и еженедельные (пн 10:00 МСК) дайджесты.
 
-    weekly=False — прогон только дневных (еженедельные идут строго по своему
-    дню недели — этим управляет планировщик в runner).
+    P0-5: last_digest_at сдвигается ТОЛЬКО когда весь backlog доставлен;
+    если вакансий больше лимита — приходит кнопка «Показать ещё N».
     """
-    report = {"daily": 0, "weekly": 0}
-    modes = (("daily", "📬 <b>Дайджест дня</b>", timedelta(hours=24)),)
+    report = {"daily": 0, "weekly": 0, "leftover": 0}
+    modes = (("daily", timedelta(hours=24)),)
     if weekly:
-        modes += (("weekly", "📬 <b>Дайджест недели</b>", timedelta(days=7)),)
-    for mode, header, window in modes:
+        modes += (("weekly", timedelta(days=7)),)
+    for mode, window in modes:
+        header = DIGEST_HEADER[mode]
         async with ctx.sessions() as s:
             due = await repo.digest_due_candidates(s, mode)
-            if not due:
-                await s.commit()
-                continue
             for c in due:
-                since = (c.last_digest_at or utcnow() - window)
-                vacs = await repo.digest_vacancies(s, c, since, ctx.cfg.digest_page_size)
-                already = await repo.sent_ids(s, c.user_id, [v.id for v in vacs])
-                fresh = [v for v in vacs if v.id not in already]
-                if fresh:
+                since = c.last_digest_at or (utcnow() - window)
+                vacs, total = await repo.digest_vacancies(
+                    s, c, since, ctx.cfg.digest_page_size)
+                delivered = 0
+                if vacs:
                     try:
                         await _send(ctx.bot, c.user_id,
-                                    f"{header}\nПодходящих вакансий: {len(fresh)}")
-                        for v in fresh:
+                                    f"{header}\nПодходящих вакансий: {total}")
+                        for v in vacs:
                             await send_vacancy_card(ctx.bot, s, c.user_id, v, c.user_id)
                             await repo.add_sent(s, c.user_id, v.id, mode)
+                            delivered += 1
                             await asyncio.sleep(ctx.cfg.send_delay)
                         report[mode] += 1
                     except TelegramForbiddenError:
                         await repo.mark_blocked(s, c.user_id)
                     except Exception as e:  # noqa: BLE001
-                        log.warning("Дайджест %s: чат %s пропущен: %s", mode, c.user_id, e)
-                await repo.mark_digest_done(s, [c.user_id])
+                        log.warning("Дайджест %s: чат %s пропущен: %s",
+                                    mode, c.user_id, e)
+                if delivered and total > delivered:
+                    # есть ещё — дайджест не закрываем, остаток доберётся кнопкой
+                    await _send(ctx.bot, c.user_id,
+                                f"⏳ В дайджесте ещё {total - delivered} вакансий",
+                                digest_more_kb(mode, total - delivered))
+                    report["leftover"] += total - delivered
+                else:
+                    await repo.mark_digest_done(s, [c.user_id])
                 await s.commit()
     return report
+
+
+async def deliver_digest_page(ctx: Ctx, user_id: int, mode: str,
+                              session: AsyncSession) -> tuple[int, int]:
+    """Страница остатка дайджеста по кнопке «Показать ещё» (P0-5).
+
+    Возвращает (доставлено, всего было в остатке). Выборка уже исключает
+    отправленное (NOT EXISTS), поэтому offset не нужен: каждая доставленная
+    карточка выпадает из следующей выборки. Окно берётся из last_digest_at —
+    он сдвигается только когда всё доставлено.
+    """
+    cand = await repo.get_candidate(session, user_id)
+    if cand is None:
+        return 0, 0
+    since = cand.last_digest_at or (utcnow() - timedelta(days=7))
+    vacs, total = await repo.digest_vacancies(
+        session, cand, since, ctx.cfg.digest_page_size)
+    for v in vacs:
+        await send_vacancy_card(ctx.bot, session, user_id, v, user_id)
+        await repo.add_sent(session, user_id, v.id, mode)
+        await asyncio.sleep(ctx.cfg.send_delay)
+    return len(vacs), total
 
 
 # ---------------------------------------------------------------- рассылка

@@ -127,8 +127,24 @@ class TestDistributionQueries:
         v = await repo.insert_parsed_vacancy(session, make_pv(
             external_id="tg:test/old", posted_days_ago=10))
         await repo.decide_vacancy(session, v.id, True, 1)
+        # одобрена 10 дней назад — окно «за неделю» её уже не показывает
+        v.approved_at = utcnow() - timedelta(days=10)
+        await session.flush()
         vacs, total = await repo.week_vacancies(session, cand, limit=10)
-        assert total == 0  # старше недели — не показываем
+        assert total == 0
+
+    async def test_week_window_counts_by_approved_not_posted(self, session):
+        """P0-5: спарсена 10 дней назад, одобрена только что — должна попасть."""
+        await repo.upsert_user(session, 42, "cand")
+        cand = await repo.set_candidate(session, 42, display_name="C",
+                                        title="Dev", about="x",
+                                        roles=["python"], levels=["senior"],
+                                        want_all=True)
+        v = await repo.insert_parsed_vacancy(session, make_pv(
+            external_id="tg:test/late-approve", posted_days_ago=10))
+        await repo.decide_vacancy(session, v.id, True, 1)  # approved_at = сейчас
+        vacs, total = await repo.week_vacancies(session, cand, limit=10)
+        assert total == 1 and vacs[0].id == v.id
 
     async def test_digest_due(self, session):
         await repo.upsert_user(session, 42, "c")

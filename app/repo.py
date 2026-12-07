@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import delete, func, select, update
 
 from .models import (
-    Broadcast, CandidateProfile, Channel, ResumeLike, ResumeReport,
+    Broadcast, CandidateProfile, Channel, KV, ResumeLike, ResumeReport,
     RecruiterProfile, SentVacancy, User, Vacancy, VacancyLike, VacancyReport,
     utcnow,
 )
@@ -303,12 +303,17 @@ async def decide_vacancy(s, vacancy_id: int, approved: bool, admin_id: int,
 async def week_vacancies(s, cand: CandidateProfile, *, limit: int,
                          offset: int = 0, exclude_ids: set[int] | None = None,
                          ) -> tuple[list[Vacancy], int]:
-    """Вакансии за неделю под профиль кандидата (+сколько всего)."""
+    """Вакансии за неделю под профиль кандидата (+сколько всего).
+
+    Окно — по approved_at (P0-5): вакансия из канала могла быть опубликована
+    неделю назад, а одобрена модератором только вчера — она должна попасть
+    в ленту (TTL всё равно отсчитывается от posted_at).
+    """
     since = utcnow() - timedelta(days=7)
     q = (
         select(Vacancy)
-        .where(Vacancy.status == "approved", Vacancy.posted_at >= since)
-        .order_by(Vacancy.posted_at.desc())
+        .where(Vacancy.status == "approved", Vacancy.approved_at >= since)
+        .order_by(Vacancy.approved_at.desc())
     )
     rows = await s.scalars(q)
     excl = exclude_ids or set()
@@ -318,21 +323,30 @@ async def week_vacancies(s, cand: CandidateProfile, *, limit: int,
 
 
 async def digest_vacancies(s, cand: CandidateProfile, since: datetime,
-                           limit: int) -> list[Vacancy]:
-    """Одобренные вакансии с момента since, подходящие кандидату, ещё не отправленные."""
+                           limit: int, offset: int = 0,
+                           ) -> tuple[list[Vacancy], int]:
+    """Дайджест: одобренные с момента since, подходящие, ЕЩЁ НЕ ОТПРАВЛЕННЫЕ.
+
+    P0-5: фильтр по approved_at (не posted_at — ручная модерация откладывает
+    дату); уже отправленное исключается в SQL (NOT EXISTS) ДО LIMIT — раньше
+    лимит съедался отправленными и дайджест терял вакансии молча.
+    Возвращает (страница, всего подходящих).
+    """
+    sent_exists = (
+        select(SentVacancy.vacancy_id)
+        .where(SentVacancy.user_id == cand.user_id,
+               SentVacancy.vacancy_id == Vacancy.id)
+        .exists()
+    )
     q = (
         select(Vacancy)
-        .where(Vacancy.status == "approved", Vacancy.posted_at >= since)
-        .order_by(Vacancy.posted_at.desc())
+        .where(Vacancy.status == "approved", Vacancy.approved_at >= since,
+               ~sent_exists)
+        .order_by(Vacancy.approved_at.desc())
     )
     rows = await s.scalars(q)
-    out: list[Vacancy] = []
-    for v in rows:
-        if candidate_matches(cand, v):
-            out.append(v)
-            if len(out) >= limit:
-                break
-    return out
+    matched = [v for v in rows if candidate_matches(cand, v)]
+    return matched[offset:offset + limit], len(matched)
 
 
 async def delete_expired_vacancies(s, ttl_days: int) -> int:
@@ -443,6 +457,22 @@ async def mark_digest_done(s, user_ids: list[int]) -> None:
         update(CandidateProfile)
         .where(CandidateProfile.user_id.in_(user_ids))
         .values(last_digest_at=utcnow()))
+
+
+# ---------------------------------------------------------------- kv / планировщик
+
+
+async def kv_get(s, key: str) -> str | None:
+    return await s.scalar(select(KV.value).where(KV.key == key))
+
+
+async def kv_set(s, key: str, value: str) -> None:
+    kv = await s.get(KV, key)
+    if kv is None:
+        s.add(KV(key=key, value=value))
+    else:
+        kv.value = value
+    await s.flush()
 
 
 # ---------------------------------------------------------------- каналы

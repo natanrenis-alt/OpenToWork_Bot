@@ -138,32 +138,46 @@ async def _send_admin_card(ctx: Ctx, text: str, v) -> None:
     raise RuntimeError("предложка: флуд-контроль не отпустил за 3 попытки")
 
 
+async def run_scheduler_tick(ctx: Ctx) -> dict[str, int] | None:
+    """Один тик планировщика. Состояние «последний день» — в БД (kv), не в памяти.
+
+    P0-5: раньше last_digest_day держался в переменной — после рестарта
+    дайджест уходил повторно, а если бот лежал в 10:00 МСК — пропускался.
+    Теперь: «пора ли» = «сегодня ещё не запускали И время ≥ digest_hour»;
+    маркер коммитится ДО рассылки, поэтому рестарт не задваивает дайджест,
+    а поскольку окно у дайджеста — per-candidate (last_digest_at),
+    упавшая рассылка не теряет вакансии.
+    """
+    now = datetime.now(timezone.utc)
+    msk_hour = (now.hour + 3) % 24
+    today = now.strftime("%Y-%m-%d")
+    report: dict[str, int] | None = None
+    async with ctx.sessions() as s:
+        # дайджесты: сегодня ещё не запускали и время уже ≥ digest_hour_msk
+        if (msk_hour >= ctx.cfg.digest_hour_msk
+                and (await repo.kv_get(s, "digest_last_day")) != today):
+            await repo.kv_set(s, "digest_last_day", today)
+            await s.commit()  # маркер раньше рассылки: рестарт не повторит её
+            report = await run_digests(
+                ctx, weekly=now.weekday() == ctx.cfg.weekly_weekday)
+            log.info("Дайджесты: %s", report)
+        # страховочная уборка (основная — воркер) — раз в сутки
+        if now.hour == 12 and (await repo.kv_get(s, "cleanup_last_day")) != today:
+            await repo.kv_set(s, "cleanup_last_day", today)
+            await s.commit()
+            removed = await repo.delete_expired_vacancies(
+                s, ctx.cfg.vacancy_ttl_days)
+            await s.commit()
+            if removed:
+                log.info("Уборка (бот): удалено %d старых вакансий", removed)
+    return report
+
+
 async def schedulers_tick(ctx: Ctx) -> None:
     """Минутный тик: дайджесты по расписанию + страховочная уборка."""
-    last_digest_day: str = ""
-    last_cleanup_day: str = ""
     while True:
         try:
-            now = datetime.now(timezone.utc)
-            # дайджесты — в digest_hour_msk по Москве (UTC+3); еженедельный —
-            # строго по своему дню недели (weekly_weekday, 0=пн)
-            msk_hour = (now.hour + 3) % 24
-            due_hour = msk_hour == ctx.cfg.digest_hour_msk
-            today = now.strftime("%Y-%m-%d")
-            if due_hour and last_digest_day != today:
-                last_digest_day = today
-                report = await run_digests(
-                    ctx, weekly=now.weekday() == ctx.cfg.weekly_weekday)
-                log.info("Дайджесты: %s", report)
-            # страховочная уборка (основная — воркер; здесь — на случай его простоя)
-            if last_cleanup_day != today and now.hour == 12:
-                last_cleanup_day = today
-                async with ctx.sessions() as s:
-                    removed = await repo.delete_expired_vacancies(
-                        s, ctx.cfg.vacancy_ttl_days)
-                    await s.commit()
-                if removed:
-                    log.info("Уборка (бот): удалено %d старых вакансий", removed)
+            await run_scheduler_tick(ctx)
         except Exception:  # noqa: BLE001
             log.exception("Тик планировщика споткнулся — продолжаю")
         await asyncio.sleep(TICK_SEC)

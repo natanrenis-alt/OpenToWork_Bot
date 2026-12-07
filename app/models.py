@@ -204,6 +204,20 @@ class SentVacancy(Base):
 
 # ---------------------------------------------------------------- инфраструктура
 
+class KV(Base):
+    """Ключ-значение: состояние планировщика в БД (P0-5).
+
+    Раньше «последний день дайджеста» жил в памяти — после рестарта дайджест
+    уходил повторно, а пропущенное из-за простоя время терялось.
+    """
+
+    __tablename__ = "kv"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(String(128), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
 class Channel(Base):
     """ТГ-канал-источник парсинга (управляется админом на лету)."""
 

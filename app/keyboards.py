@@ -210,6 +210,15 @@ def pager_kb(prefix: str, offset: int, page_size: int, total: int) -> InlineKeyb
     return _kb(rows)
 
 
+def digest_more_kb(mode: str, remaining: int) -> InlineKeyboardMarkup:
+    """Кнопка «Показать ещё N» в дайджесте (P0-5): остаток не теряется.
+
+    offset не нужен: страница помечается отправленной и выпадает из SQL
+    (NOT EXISTS), поэтому кнопка всегда ведёт на первую страницу остатка.
+    """
+    return _kb([[cb(f"📩 Показать ещё {max(0, remaining)}", f"dgst:{mode}")]])
+
+
 # ---------------------------------------------------------------- вакансия (визард рекрутера)
 
 
