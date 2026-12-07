@@ -61,7 +61,12 @@ docker compose up --build   # PostgreSQL + бот + воркер
 1. **Создайте проект** на [railway.app](https://railway.app) → «Deploy from
    GitHub repo» → выберите этот репозиторий.
 2. **Добавьте PostgreSQL**: New → Database → PostgreSQL. Railway создаст
-   переменную `DATABASE_URL` (она подхватится автоматически).
+   переменную `DATABASE_URL` вида `postgres://…` — она подхватится
+   автоматически: при старте схема приводится к диалекту asyncpg
+   (`postgres://` / `postgresql://` → `postgresql+asyncpg://`, `sslmode`
+   переносится в `ssl`), `create_all` создаёт таблицы, точечные миграции
+   добавляют новые колонки к существующим базам. Ничего руками применять
+   не нужно.
 3. **Сервис bot**: New → GitHub Repo (тот же репо) → Settings → старт
    `python -m app.runner`. Переменные окружения (Variables):
    `BOT_TOKEN`, `ADMIN_BOT_TOKEN`, `ADMIN_IDS=8111750343`.
@@ -72,6 +77,11 @@ docker compose up --build   # PostgreSQL + бот + воркер
 5. **Добавьте обоих ботов админами** в канал `@Gambleworkvac` и чат
    `@gambleworkchat` — без этого гейт подписки не сможет проверять
    пользователей (getChatMember требует прав администратора).
+6. **Проверка деплоя**: в логах сервиса bot должны появиться строки
+   `Основной бот: @Opentowork12_bot`, `Предложка: @hrvakslol_bot` и
+   `Seed: добавлено 20 стартовых каналов парсинга` (при пустой базе).
+   Если вместо этого виден `NoSuchModuleError` / `ModuleNotFoundError:
+   psycopg` — версия репозитория старая, сделайте redeploy.
 
 ### Аккаунт hirify.me (для воркера)
 
@@ -100,12 +110,34 @@ HIRIFY_COOKIE` в секреты. Кроме секретов значения �
 |---|---|---|
 | `BOT_TOKEN` / `ADMIN_BOT_TOKEN` | — | токены ботов (обязательны в проде) |
 | `ADMIN_IDS` | `8111750343` | Telegram ID админов (god mode) |
-| `DATABASE_URL` | SQLite `./data` | Postgres на Railway подхватится сам |
+| `DATABASE_URL` | SQLite `./data` | `postgres://`/`postgresql://` с Railway нормализуется в `postgresql+asyncpg://` автоматически |
 | `WORKER_INTERVAL_MIN` | `15` | период парсинга |
 | `VACANCY_TTL_DAYS` | `21` | авто-удаление вакансий старше 3 недель |
 | `HIRIFY_ENABLED` | `true` | источник hirify вкл/выкл |
 | `HIRIFY_FEEDS` | `remote,crypto,global` | разделы каталога hirify |
-| `DIGEST_HOUR_MSK` | `10` | час дайджестов по Москве |
+| `DIGEST_HOUR_MSK` | `10` | час дайджестов по Москве (состояние — в таблице `kv`, рестарт не задваивает и не теряет запуск) |
+| `DIGEST_PAGE_SIZE` | `10` | вакансий в дайджесте (остаток приходит кнопкой «Показать ещё») |
+| `BROWSE_PAGE_SIZE` / `SEARCH_PAGE_SIZE` | `5` / `4` | размер страниц ленты/поиска |
+| `MODERATION_ENABLED` | `true` | насос карточек в предложку (для smoke-прогонов можно выключить) |
+| `SEND_DELAY` / `BROADCAST_DELAY` | `0.05` / `0.06` | паузы между сообщениями (флуд-контроль) |
+| `GATE_CHANNEL` / `GATE_CHAT` | `Gambleworkvac` / `gambleworkchat` | гейт подписки |
+
+## Команды ботов
+
+**Основной бот:** `/start` — меню и выход из любой анкеты, `/menu`, `/cancel`,
+`/vacancies`, `/post`, `/search`, `/favorites`, `/myvacancies`, `/profile`,
+`/settings`, `/help` (регистрируются через `set_my_commands`). Анкеты защищены
+от команд: `/start`/`/menu`/`/cancel` всегда работают, остальные команды не
+попадают в ответы, у необязательных шагов есть кнопка «Пропустить».
+
+**Админ (в основном боте):** `/broadcast`, `/add_channel`, `/del_channel`,
+`/resolve <id репорта>`, `/ban <telegram_id>`, `/unban <telegram_id>`,
+панель — кнопка «🛡 Админ-панель».
+
+Баны (`banned`) — это не `blocked`: `blocked` ставится автоматически, когда
+пользователь недоступен для рассылки, и снимается при любом его сообщении;
+`banned` — решение админа, бот молчит намертво и пользователь исключён из
+поиска, дайджестов и рассылок.
 
 ## Управление каналами парсинга (админ)
 
@@ -119,8 +151,9 @@ HIRIFY_COOKIE` в секреты. Кроме секретов значения �
 ## Стек
 
 Python 3.12 · aiogram 3.31+ · SQLAlchemy 2 (async, PostgreSQL/SQLite) ·
-httpx + curl_cffi (имперсонация Chrome для t.me и hirify) · pytest (79 тестов)
-· ruff · Docker · Railway.
+httpx + curl_cffi (имперсонация Chrome для t.me и hirify) · pytest (140
+тестов, включая хендлеры через `Dispatcher.feed_update`) · ruff · Docker ·
+Railway.
 
 Портировано из проекта А (hirify-bot): конвейер разбора текста вакансий,
 скрапер t.me/s, дизайн-язык карточек, машинерия hirify-аккаунта.
