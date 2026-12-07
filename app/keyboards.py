@@ -38,6 +38,11 @@ def verify_retry_kb() -> InlineKeyboardMarkup:
     return _kb([[cb("🔄 Попробовать снова", "verify:retry")]])
 
 
+def skip_kb(data: str) -> InlineKeyboardMarkup:
+    """Кнопка «Пропустить» для необязательных шагов визардов (/skip — алиас)."""
+    return _kb([[cb("⏭ Пропустить", data)]])
+
+
 # ---------------------------------------------------------------- роли
 
 

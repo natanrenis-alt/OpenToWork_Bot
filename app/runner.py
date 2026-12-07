@@ -45,14 +45,26 @@ def build_dispatcher(ctx: Ctx, gate: Gate) -> Dispatcher:
     dp = Dispatcher(storage=MemoryStorage())
     dp["ctx"] = ctx
     dp["gate"] = gate
-    # порядок: админ → рекрутер → кандидат → общий (стейтные хендлеры в своих)
+    # порядок: common (глобальные /start /menu /cancel + общие колбэки) →
+    # админ → рекрутер → кандидат. Global-команды должны перехватывать
+    # события ПОСРЕДИ визардов раньше стейтных хендлеров (P0-2).
+    dp.include_router(common_router)
     dp.include_router(admin_router)
     dp.include_router(recruiter_router)
     dp.include_router(candidate_router)
-    dp.include_router(common_router)
     for observer in (dp.message, dp.callback_query):
         observer.outer_middleware(access_middleware)
     return dp
+
+
+# Роутеры модульные; при повторной сборке диспетчера (тесты) их надо
+# отвязать от прежнего родителя, иначе include_router кидает RuntimeError.
+_ROUTERS = (common_router, admin_router, recruiter_router, candidate_router)
+
+
+def _detach_routers() -> None:
+    for r in _ROUTERS:
+        r._parent_router = None  # noqa: SLF001 — намеренно, для тестов
 
 
 def build_admin_dispatcher(ctx: Ctx) -> Dispatcher:

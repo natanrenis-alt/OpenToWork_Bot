@@ -17,6 +17,7 @@ from aiogram.types import CallbackQuery, Message
 from app import repo, texts
 from app.distribution import Ctx, send_candidate_card
 from app.gate import Gate
+from app.handlers import filters
 from app.keyboards import (
     freq_kb, gate_kb, levels_kb, main_menu_kb, roles_kb, role_choice_kb,
     settings_kb, verify_retry_kb,
@@ -60,6 +61,14 @@ async def access_middleware(handler, event, data):
         text_event = event if isinstance(event, Message) else event.message
         state: FSMContext | None = data.get("state")
 
+        async def _ask_verify() -> None:
+            task = make_task()
+            if state:
+                await state.set_state(Verify.waiting_answer)
+                await state.update_data(
+                    vq=task.question, va=task.answer, attempts=MAX_ATTEMPTS)
+            await text_event.answer(texts.VERIFY_ASK.format(question=task.question))
+
         if not is_admin:
             # 1) гейт подписки (кроме /start — там приветствие с кнопками)
             is_start = (isinstance(event, Message)
@@ -76,12 +85,16 @@ async def access_middleware(handler, event, data):
             # 2) верификация «человек»
             current = await state.get_state() if state else None
             if not dbuser.verified_at and current != Verify.waiting_answer:
-                task = make_task()
-                if state:
-                    await state.set_state(Verify.waiting_answer)
-                    await state.update_data(vq=task.question, va=task.answer, attempts=MAX_ATTEMPTS)
-                await text_event.answer(
-                    texts.VERIFY_ASK.format(question=task.question))
+                await _ask_verify()
+                return
+            # команды посреди верификации не уводят из проверки (кроме /start,
+            # который сам разрулит первичный флоу) — иначе /post и др. давали
+            # бы доступ без верификации
+            if (not dbuser.verified_at and current == Verify.waiting_answer
+                    and isinstance(event, Message)
+                    and (event.text or "").startswith("/")
+                    and not (event.text or "").startswith("/start")):
+                await _ask_verify()
                 return
 
         data["dbuser"] = dbuser
@@ -106,6 +119,19 @@ async def cmd_start(m: Message, state: FSMContext, ctx: Ctx, dbuser, session):
             ctx.cfg.gate_channel, ctx.cfg.gate_chat))
         return
     await show_main_menu(m, state, ctx, dbuser, session)
+
+
+@router.message(Command("menu"))
+async def cmd_menu(m: Message, state: FSMContext, ctx: Ctx, dbuser, session):
+    """Выход из любого визарда в меню (P0-2: команды не «съедаются»)."""
+    await show_main_menu(m, state, ctx, dbuser, session)
+
+
+@router.message(Command("cancel"))
+async def cmd_cancel(m: Message, state: FSMContext, ctx: Ctx, dbuser, session):
+    await state.clear()
+    await m.answer(texts.CANCELLED)
+    await show_main_menu(m, state, ctx, dbuser, session, greeting=False)
 
 
 @router.callback_query(F.data == "gate:check")
@@ -161,7 +187,7 @@ async def menu_main(cb: CallbackQuery, state: FSMContext, ctx: Ctx, dbuser, sess
 # ---------------------------------------------------------------- верификация
 
 
-@router.message(Verify.waiting_answer, F.text)
+@router.message(Verify.waiting_answer, filters.TEXT)
 async def verify_answer(m: Message, state: FSMContext, ctx: Ctx, session):
     data = await state.get_data()
     task = MathTask(question=data.get("vq", ""), answer=data.get("va"))

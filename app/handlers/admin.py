@@ -15,6 +15,7 @@ from aiogram.types import CallbackQuery, Message
 from app import repo, texts
 from app.config import Config
 from app.distribution import Ctx, run_broadcast
+from app.handlers import filters
 from app.keyboards import (
     admin_panel_kb, broadcast_confirm_kb, broadcast_target_kb,
 )
@@ -98,12 +99,9 @@ async def cmd_broadcast(m: Message, ctx: Ctx, state: FSMContext):
     await m.answer(texts.BROADCAST_ASK)
 
 
-@router.message(BcW.text, F.text)
+@router.message(BcW.text, filters.TEXT)
 async def bc_text(m: Message, state: FSMContext):
-    if not m.text or m.text.startswith("/cancel"):
-        await state.clear()
-        await m.answer("Отменено.")
-        return
+    # /cancel и другие команды перехватываются глобальными хендлерами common
     await state.update_data(bc_text=m.text.strip()[:4000])
     await state.set_state(BcW.confirm)
     await m.answer(texts.BROADCAST_CONFIRM.format(

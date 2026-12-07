@@ -13,9 +13,10 @@ from aiogram.types import CallbackQuery, Message
 
 from app import repo, texts
 from app.distribution import Ctx, send_candidate_card, send_cv
+from app.handlers.filters import TEXT, TEXT_OR_SKIP
 from app.keyboards import (
     REPORT_REASONS, format_kb, pager_kb, report_reasons_kb, search_filters_kb,
-    vac_level_kb,
+    skip_kb, vac_level_kb,
 )
 from app.parsing import TGContact
 from app.roles import ROLES_BY_SLUG
@@ -53,23 +54,38 @@ class Search(StatesGroup):
 # ---------------------------------------------------------------- профиль рекрутера
 
 
-@router.message(RecW.name, F.text)
+@router.message(RecW.name, TEXT)
 async def rec_name(m: Message, state: FSMContext):
     await state.update_data(rec_name=m.text.strip()[:120])
     await state.set_state(RecW.company)
-    await m.answer(texts.REC_COMPANY)
+    await m.answer(texts.REC_COMPANY, reply_markup=skip_kb("skip:rec_company"))
 
 
-@router.message(RecW.company, F.text)
+@router.message(RecW.name)
+async def rec_name_invalid(m: Message):
+    await m.answer(texts.NEED_TEXT)
+
+
+@router.message(RecW.company, TEXT_OR_SKIP)
 async def rec_company(m: Message, state: FSMContext):
     text = (m.text or "").strip()
     if text and not text.startswith("/skip"):
         await state.update_data(rec_company=text[:120])
-    await state.set_state(RecW.about)
-    await m.answer(texts.REC_ABOUT)
+    await _go_rec_about(m, state)
 
 
-@router.message(RecW.about, F.text)
+@router.callback_query(RecW.company, F.data == "skip:rec_company")
+async def skip_rec_company(cb: CallbackQuery, state: FSMContext):
+    await cb.answer()
+    await _go_rec_about_cb(cb, state)
+
+
+@router.message(RecW.company)
+async def rec_company_invalid(m: Message):
+    await m.answer(texts.NEED_TEXT)
+
+
+@router.message(RecW.about, TEXT_OR_SKIP)
 async def rec_about(m: Message, state: FSMContext):
     text = (m.text or "").strip()
     if text and not text.startswith("/skip"):
@@ -79,7 +95,20 @@ async def rec_about(m: Message, state: FSMContext):
     await m.answer(texts.REC_CONTACT.format(current=current))
 
 
-@router.message(RecW.contact, F.text)
+@router.callback_query(RecW.about, F.data == "skip:rec_about")
+async def skip_rec_about(cb: CallbackQuery, state: FSMContext):
+    await cb.answer()
+    await state.set_state(RecW.contact)
+    current = f"@{cb.from_user.username}" if cb.from_user.username else "—"
+    await cb.message.answer(texts.REC_CONTACT.format(current=current))
+
+
+@router.message(RecW.about)
+async def rec_about_invalid(m: Message):
+    await m.answer(texts.NEED_TEXT)
+
+
+@router.message(RecW.contact, TEXT_OR_SKIP)
 async def rec_contact(m: Message, state: FSMContext, session, ctx: Ctx):
     contact = (m.text or "").strip()
     if contact.startswith("/skip"):
@@ -100,11 +129,36 @@ async def rec_contact(m: Message, state: FSMContext, session, ctx: Ctx):
     await m.answer(texts.REC_DONE)
 
 
+@router.message(RecW.contact)
+async def rec_contact_invalid(m: Message):
+    await m.answer(texts.NEED_TEXT)
+
+
+async def _go_rec_about(m: Message, state: FSMContext):
+    await state.set_state(RecW.about)
+    await m.answer(texts.REC_ABOUT, reply_markup=skip_kb("skip:rec_about"))
+
+
+async def _go_rec_about_cb(cb: CallbackQuery, state: FSMContext):
+    await state.set_state(RecW.about)
+    await cb.message.answer(texts.REC_ABOUT, reply_markup=skip_kb("skip:rec_about"))
+
+
 # ---------------------------------------------------------------- публикация вакансии
+
+
+async def _wizard_busy(m: Message, state: FSMContext) -> bool:
+    """Пользователь посреди другой анкеты? Не hijack'аем её новой (P0-2)."""
+    if await state.get_state() is None:
+        return False
+    await m.answer(texts.WIZARD_BUSY)
+    return True
 
 
 @router.message(Command("post"))
 async def cmd_post(m: Message, state: FSMContext, session):
+    if await _wizard_busy(m, state):
+        return
     rec = await repo.get_recruiter(session, m.from_user.id)
     if not rec:
         await state.set_state(RecW.name)
@@ -114,38 +168,95 @@ async def cmd_post(m: Message, state: FSMContext, session):
     await m.answer(texts.VAC_TITLE)
 
 
-@router.message(VacW.title, F.text)
+@router.message(VacW.title, TEXT)
 async def vac_title(m: Message, state: FSMContext):
     await state.update_data(v_title=m.text.strip()[:200])
     await state.set_state(VacW.company)
-    await m.answer(texts.VAC_COMPANY)
+    await m.answer(texts.VAC_COMPANY, reply_markup=skip_kb("skip:vac_company"))
 
 
-@router.message(VacW.company, F.text)
+@router.message(VacW.title)
+async def vac_title_invalid(m: Message):
+    await m.answer(texts.NEED_TEXT)
+
+
+@router.message(VacW.company, TEXT_OR_SKIP)
 async def vac_company(m: Message, state: FSMContext):
     text = (m.text or "").strip()
     if text and not text.startswith("/skip"):
         await state.update_data(v_company=text[:120])
-    await state.set_state(VacW.salary)
-    await m.answer(texts.VAC_SALARY)
+    await _go_vac_salary(m, state)
 
 
-@router.message(VacW.salary, F.text)
+@router.callback_query(VacW.company, F.data == "skip:vac_company")
+async def skip_vac_company(cb: CallbackQuery, state: FSMContext):
+    await cb.answer()
+    await _go_vac_salary_cb(cb, state)
+
+
+@router.message(VacW.company)
+async def vac_company_invalid(m: Message):
+    await m.answer(texts.NEED_TEXT)
+
+
+@router.message(VacW.salary, TEXT_OR_SKIP)
 async def vac_salary(m: Message, state: FSMContext):
     text = (m.text or "").strip()
     if text and not text.startswith("/skip"):
         await state.update_data(v_salary=text[:120])
-    await state.set_state(VacW.location)
-    await m.answer(texts.VAC_LOCATION)
+    await _go_vac_location(m, state)
 
 
-@router.message(VacW.location, F.text)
+@router.callback_query(VacW.salary, F.data == "skip:vac_salary")
+async def skip_vac_salary(cb: CallbackQuery, state: FSMContext):
+    await cb.answer()
+    await _go_vac_location_cb(cb, state)
+
+
+@router.message(VacW.salary)
+async def vac_salary_invalid(m: Message):
+    await m.answer(texts.NEED_TEXT)
+
+
+@router.message(VacW.location, TEXT_OR_SKIP)
 async def vac_location(m: Message, state: FSMContext):
     text = (m.text or "").strip()
     if text and not text.startswith("/skip"):
         await state.update_data(v_location=text[:120])
     await state.set_state(VacW.format)
     await m.answer(texts.VAC_FORMAT, reply_markup=format_kb())
+
+
+@router.callback_query(VacW.location, F.data == "skip:vac_location")
+async def skip_vac_location(cb: CallbackQuery, state: FSMContext):
+    await cb.answer()
+    await state.set_state(VacW.format)
+    await cb.message.answer(texts.VAC_FORMAT, reply_markup=format_kb())
+
+
+@router.message(VacW.location)
+async def vac_location_invalid(m: Message):
+    await m.answer(texts.NEED_TEXT)
+
+
+async def _go_vac_salary(m: Message, state: FSMContext):
+    await state.set_state(VacW.salary)
+    await m.answer(texts.VAC_SALARY, reply_markup=skip_kb("skip:vac_salary"))
+
+
+async def _go_vac_salary_cb(cb: CallbackQuery, state: FSMContext):
+    await state.set_state(VacW.salary)
+    await cb.message.answer(texts.VAC_SALARY, reply_markup=skip_kb("skip:vac_salary"))
+
+
+async def _go_vac_location(m: Message, state: FSMContext):
+    await state.set_state(VacW.location)
+    await m.answer(texts.VAC_LOCATION, reply_markup=skip_kb("skip:vac_location"))
+
+
+async def _go_vac_location_cb(cb: CallbackQuery, state: FSMContext):
+    await state.set_state(VacW.location)
+    await cb.message.answer(texts.VAC_LOCATION, reply_markup=skip_kb("skip:vac_location"))
 
 
 @router.callback_query(VacW.format, F.data.startswith("vfm:"))
@@ -168,7 +279,7 @@ async def vac_level(cb: CallbackQuery, state: FSMContext):
     await cb.message.answer(texts.VAC_DESC)
 
 
-@router.message(VacW.desc, F.text)
+@router.message(VacW.desc, TEXT)
 async def vac_desc(m: Message, state: FSMContext, session):
     if len(m.text.strip()) < 100:
         await m.answer("Описание слишком короткое — кандидаты хотят подробностей "
@@ -179,10 +290,16 @@ async def vac_desc(m: Message, state: FSMContext, session):
     data["v_desc"] = m.text.strip()[:6000]
     await state.set_data(data)
     await state.set_state(VacW.contact)
-    await m.answer(texts.VAC_CONTACT.format(current=rec.contact if rec else "—"))
+    await m.answer(texts.VAC_CONTACT.format(current=rec.contact if rec else "—"),
+                   reply_markup=skip_kb("skip:vac_contact"))
 
 
-@router.message(VacW.contact, F.text)
+@router.message(VacW.desc)
+async def vac_desc_invalid(m: Message):
+    await m.answer(texts.NEED_TEXT)
+
+
+@router.message(VacW.contact, TEXT_OR_SKIP)
 async def vac_contact(m: Message, state: FSMContext, session):
     contact = (m.text or "").strip()
     rec = await repo.get_recruiter(session, m.from_user.id)
@@ -198,6 +315,27 @@ async def vac_contact(m: Message, state: FSMContext, session):
     await state.set_data(data)
     await state.clear()
     await _submit_vacancy(m, session, m.from_user.id, data)
+
+
+@router.callback_query(VacW.contact, F.data == "skip:vac_contact")
+async def skip_vac_contact(cb: CallbackQuery, state: FSMContext, session):
+    """Пропуск контакта вакансии: берётся контакт профиля рекрутера."""
+    await cb.answer()
+    rec = await repo.get_recruiter(session, cb.from_user.id)
+    contact = rec.contact if rec else ""
+    if not contact:
+        await cb.message.answer("Нужен контакт для откликов (@username).")
+        return
+    data = await state.get_data()
+    data["v_contact"] = contact[:120]
+    await state.set_data(data)
+    await state.clear()
+    await _submit_vacancy(cb.message, session, cb.from_user.id, data)
+
+
+@router.message(VacW.contact)
+async def vac_contact_invalid(m: Message):
+    await m.answer(texts.NEED_TEXT)
 
 
 async def _submit_vacancy(m: Message, session, user_id: int, data: dict):
@@ -275,6 +413,8 @@ async def my_vacancies(event, session):
 
 @router.message(Command("search"))
 async def cmd_search(m: Message, state: FSMContext, session):
+    if await _wizard_busy(m, state):
+        return
     rec = await repo.get_recruiter(session, m.from_user.id)
     if not rec:
         await state.set_state(RecW.name)
@@ -378,7 +518,7 @@ async def sf_level(cb: CallbackQuery, state: FSMContext):
         "" if current == code else code))
 
 
-@router.message(Search.query, F.text)
+@router.message(Search.query, TEXT)
 async def search_run(m: Message, state: FSMContext, ctx: Ctx, session):
     data = await state.get_data()
     words = [w for w in (m.text or "").lower().replace(",", " ").split() if len(w) >= 2]
@@ -395,6 +535,11 @@ async def search_run(m: Message, state: FSMContext, ctx: Ctx, session):
     await state.set_state(Search.results)
     await state.update_data(result_ids=ids, offset=0)
     await _show_search_page(m, ctx, session, m.from_user.id, state, len(ids))
+
+
+@router.message(Search.query)
+async def search_query_invalid(m: Message):
+    await m.answer(texts.NEED_TEXT)
 
 
 async def _show_search_page(m: Message, ctx: Ctx, session, user_id: int,

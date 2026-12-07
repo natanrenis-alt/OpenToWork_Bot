@@ -12,8 +12,10 @@ from aiogram.types import CallbackQuery, Document, Message
 
 from app import repo, texts
 from app.distribution import Ctx, send_vacancy_card, vacancy_like_state
+from app.handlers.filters import TEXT, TEXT_OR_SKIP
 from app.keyboards import (
-    REPORT_REASONS, pager_kb, report_reasons_kb, roles_kb, vacancy_full_kb,
+    REPORT_REASONS, pager_kb, report_reasons_kb, roles_kb, skip_kb,
+    vacancy_full_kb,
 )
 
 log = logging.getLogger("otw.candidate")
@@ -42,21 +44,32 @@ class CandW(StatesGroup):
 # ---------------------------------------------------------------- визард
 
 
-@router.message(CandW.name, F.text)
+@router.message(CandW.name, TEXT)
 async def w_name(m: Message, state: FSMContext):
     await state.update_data(name=m.text.strip()[:120])
     await state.set_state(CandW.title)
     await m.answer(texts.CAND_TITLE)
 
 
-@router.message(CandW.title, F.text)
+@router.message(CandW.name)
+async def w_name_invalid(m: Message):
+    """Неподходящий тип (фото/файл) — подсказка, а не тишина (P0-2)."""
+    await m.answer(texts.NEED_TEXT)
+
+
+@router.message(CandW.title, TEXT)
 async def w_title(m: Message, state: FSMContext):
     await state.update_data(title=m.text.strip()[:120])
     await state.set_state(CandW.about)
     await m.answer(texts.CAND_ABOUT)
 
 
-@router.message(CandW.about, F.text)
+@router.message(CandW.title)
+async def w_title_invalid(m: Message):
+    await m.answer(texts.NEED_TEXT)
+
+
+@router.message(CandW.about, TEXT)
 async def w_about(m: Message, state: FSMContext):
     if len(m.text.strip()) < ABOUT_MIN_CHARS:
         await m.answer(
@@ -66,6 +79,11 @@ async def w_about(m: Message, state: FSMContext):
     await state.update_data(about=m.text.strip()[:4000])
     await state.set_state(CandW.cv)
     await m.answer(texts.CAND_CV)
+
+
+@router.message(CandW.about)
+async def w_about_invalid(m: Message):
+    await m.answer(texts.NEED_TEXT)
 
 
 async def _download(bot: Bot, file_id: str) -> bytes | None:
@@ -113,13 +131,29 @@ async def w_cv_invalid(m: Message):
     await m.answer(texts.CAND_CV_INVALID)
 
 
-@router.message(CandW.links)
+@router.message(CandW.links, TEXT_OR_SKIP)
 async def w_links(m: Message, state: FSMContext):
     text = (m.text or "").strip()
     if text and not text.startswith("/skip"):
         await state.update_data(links=text[:500])
+    await _go_photo(m, state)
+
+
+@router.callback_query(CandW.links, F.data == "skip:cand_links")
+async def skip_links(cb: CallbackQuery, state: FSMContext):
+    """Кнопка «Пропустить» на шаге ссылок (/skip — алиас)."""
+    await cb.answer()
+    await _go_photo_cb(cb, state)
+
+
+async def _go_photo(m: Message, state: FSMContext):
     await state.set_state(CandW.photo)
-    await m.answer(texts.CAND_PHOTO)
+    await m.answer(texts.CAND_PHOTO, reply_markup=skip_kb("skip:cand_photo"))
+
+
+async def _go_photo_cb(cb: CallbackQuery, state: FSMContext):
+    await state.set_state(CandW.photo)
+    await cb.message.answer(texts.CAND_PHOTO, reply_markup=skip_kb("skip:cand_photo"))
 
 
 @router.message(CandW.photo, F.photo)
@@ -138,9 +172,20 @@ async def w_video(m: Message, state: FSMContext):
     await _after_photo(m, state)
 
 
-@router.message(CandW.photo)
+@router.message(CandW.photo, F.text.startswith("/skip"))
 async def w_photo_skip(m: Message, state: FSMContext):
     await _after_photo(m, state)
+
+
+@router.callback_query(CandW.photo, F.data == "skip:cand_photo")
+async def skip_photo(cb: CallbackQuery, state: FSMContext):
+    await cb.answer()
+    await _after_photo_cb(cb, state)
+
+
+@router.message(CandW.photo)
+async def w_photo_invalid(m: Message):
+    await m.answer(texts.NEED_PHOTO)
 
 
 async def _after_photo(m: Message, state: FSMContext):
@@ -149,7 +194,13 @@ async def _after_photo(m: Message, state: FSMContext):
     await m.answer(texts.CAND_ROLES, reply_markup=roles_kb(0, set()))
 
 
-@router.message(CandW.country, F.text)
+async def _after_photo_cb(cb: CallbackQuery, state: FSMContext):
+    await state.set_state(CandW.roles)
+    await state.update_data(sel_roles=[], sel_levels=[], page=0)
+    await cb.message.answer(texts.CAND_ROLES, reply_markup=roles_kb(0, set()))
+
+
+@router.message(CandW.country, TEXT)
 async def w_country(m: Message, state: FSMContext, session):
     data = await state.get_data()
     await repo.set_candidate(
@@ -177,6 +228,11 @@ async def w_country(m: Message, state: FSMContext, session):
             "⚠️ У вашего Telegram нет @username — рекрутеры не смогут вам "
             "написать. Установите username в настройках Telegram или "
             "укажите контакт в профиле позже (настройки → заполнить заново).")
+
+
+@router.message(CandW.country)
+async def w_country_invalid(m: Message):
+    await m.answer(texts.NEED_TEXT)
 
 
 # ---------------------------------------------------------------- лента вакансий
