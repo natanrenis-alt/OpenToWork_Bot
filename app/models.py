@@ -64,11 +64,15 @@ class CandidateProfile(Base):
     country: Mapped[str] = mapped_column(String(64), default="")
     links: Mapped[str] = mapped_column(String(512), default="")   # сайт/LinkedIn
     contact: Mapped[str] = mapped_column(String(128), default="")  # @username для связи
-    # медиа: байты в БД (решение владельца) + кэш file_id после первой отправки
-    photo_blob: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    # медиа: байты в БД (решение владельца) + кэш file_id после первой отправки.
+    # deferred: до 15 МБ — подгружаются явно там, где нужны (карточка/CV),
+    # иначе поиск на сотню анкет тянул все CV в память
+    photo_blob: Mapped[bytes | None] = mapped_column(
+        LargeBinary, nullable=True, deferred=True)
     photo_file_id: Mapped[str] = mapped_column(String(128), default="")
     video_file_id: Mapped[str] = mapped_column(String(128), default="")
-    cv_blob: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    cv_blob: Mapped[bytes | None] = mapped_column(
+        LargeBinary, nullable=True, deferred=True)
     cv_file_id: Mapped[str] = mapped_column(String(128), default="")
     cv_file_name: Mapped[str] = mapped_column(String(256), default="")
     roles: Mapped[list] = mapped_column(JSON, default=list)    # слаги ролей
@@ -131,6 +135,8 @@ class Vacancy(Base):
     contact_url: Mapped[str] = mapped_column(String(256), default="")
     extra_contacts: Mapped[list] = mapped_column(JSON, default=list)
     url: Mapped[str] = mapped_column(String(512), default="")  # страница источника
+    # отпечаток содержимого для кросс-источниковой дедупликации
+    fingerprint: Mapped[str] = mapped_column(String(128), default="")
     roles: Mapped[list] = mapped_column(JSON, default=list)     # слаги (теггинг при вставке)
     status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
     posted_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
@@ -142,6 +148,8 @@ class Vacancy(Base):
 
     __table_args__ = (
         Index("ix_vacancies_status_posted", "status", "posted_at"),
+        Index("ix_vacancies_status_approved", "status", "approved_at"),
+        Index("ix_vacancies_fingerprint", "fingerprint"),
     )
 
 
@@ -166,6 +174,10 @@ class VacancyReport(Base):
     reason: Mapped[str] = mapped_column(String(256), default="")
     resolved: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+    __table_args__ = (
+        Index("ix_vacancy_reports_vac", "vacancy_id"),
+    )
 
 
 class ResumeLike(Base):

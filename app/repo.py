@@ -6,9 +6,10 @@
 """
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime, timedelta
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 
 from .models import (
     Broadcast, CandidateProfile, Channel, KV, ResumeLike, ResumeReport,
@@ -140,6 +141,10 @@ async def search_candidates(s, words: list[str], *, role: str = "",
                         | func.lower(func.coalesce(CandidateProfile.links, "")).like(like))
     if country:
         q = q.where(func.lower(CandidateProfile.country).like(f"%{country.lower()}%"))
+    if only_photo:
+        # фильтр в SQL: не тянем deferred-блобы ради проверки
+        q = q.where(or_(CandidateProfile.photo_file_id != "",
+                        CandidateProfile.photo_blob.is_not(None)))
     rows = await s.scalars(q)
     out: list[CandidateProfile] = []
     for c in rows:
@@ -148,8 +153,6 @@ async def search_candidates(s, words: list[str], *, role: str = "",
         if role and role not in (c.roles or []):
             continue
         if level and level not in (c.levels or []):
-            continue
-        if only_photo and not (c.photo_blob or c.photo_file_id):
             continue
         out.append(c)
         if len(out) >= limit:
@@ -232,6 +235,8 @@ async def insert_parsed_vacancy(s, pv: ParsedVacancy) -> Vacancy | None:
     v = Vacancy(
         source=pv.source or "unknown",
         external_id=pv.external_id,
+        # отпечаток содержимого: одна и та же вакансия из разных источников
+        fingerprint=_fingerprint(pv),
         title=(pv.title or "")[:250],
         company=(pv.company or "")[:120],
         salary=(pv.salary or "")[:120],
@@ -258,6 +263,13 @@ async def insert_parsed_vacancy(s, pv: ParsedVacancy) -> Vacancy | None:
     s.add(v)
     await s.flush()
     return v
+
+
+def _fingerprint(pv: ParsedVacancy) -> str:
+    """Хэш содержимого вакансии — для поиска дублей между источниками."""
+    raw = "\n".join((pv.title or "", pv.company or "", pv.salary or "",
+                     pv.location or "", (pv.description or "")[:500]))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
 async def get_vacancy(s, vacancy_id: int) -> Vacancy | None:

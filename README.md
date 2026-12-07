@@ -151,7 +151,7 @@ HIRIFY_COOKIE` в секреты. Кроме секретов значения �
 ## Стек
 
 Python 3.12 · aiogram 3.31+ · SQLAlchemy 2 (async, PostgreSQL/SQLite) ·
-httpx + curl_cffi (имперсонация Chrome для t.me и hirify) · pytest (140
+httpx + curl_cffi (имперсонация Chrome для t.me и hirify) · pytest (196
 тестов, включая хендлеры через `Dispatcher.feed_update`) · ruff · Docker ·
 Railway.
 

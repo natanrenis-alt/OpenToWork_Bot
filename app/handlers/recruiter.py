@@ -622,12 +622,34 @@ async def favorites(event, ctx: Ctx, session, state: FSMContext):
 # ---------------------------------------------------------------- карточка кандидата: лайк / CV / репорт
 
 
+async def _recruiter_guard(cb: CallbackQuery, ctx: Ctx, session) -> bool:
+    """Лайки/CV/репорты анкет — только активным рекрутерам (или админу).
+
+    Подделать callback_data легко — без этой проверки любой верифицированный
+    пользователь получал чужое CV.
+    """
+    rec = await repo.get_recruiter(session, cb.from_user.id)
+    if (rec and rec.active) or ctx.cfg.is_admin(cb.from_user.id):
+        return True
+    await cb.answer(texts.RECRUITERS_ONLY, show_alert=True)
+    return False
+
+
+async def _target_guard(cb: CallbackQuery, session, cid: int) -> bool:
+    """Анкета цели существует и активна."""
+    cand = await repo.get_candidate(session, cid)
+    if cand is None or not cand.active:
+        await cb.answer(texts.CARD_UNAVAILABLE, show_alert=True)
+        return False
+    return True
+
+
 @router.callback_query(F.data.startswith("liker:"))
 async def like_resume(cb: CallbackQuery, ctx: Ctx, session):
     cid = int(cb.data.split(":")[1])
-    cand = await repo.get_candidate(session, cid)
-    if cand is None:
-        await cb.answer("Анкета недоступна", show_alert=True)
+    if not await _recruiter_guard(cb, ctx, session):
+        return
+    if not await _target_guard(cb, session, cid):
         return
     liked, count = await repo.toggle_resume_like(session, cb.from_user.id, cid)
     if liked:
@@ -650,11 +672,12 @@ async def like_resume(cb: CallbackQuery, ctx: Ctx, session):
 @router.callback_query(F.data.startswith("cv:"))
 async def get_cv(cb: CallbackQuery, ctx: Ctx, session):
     cid = int(cb.data.split(":")[1])
-    cand = await repo.get_candidate(session, cid)
-    if cand is None:
-        await cb.answer("Анкета недоступна", show_alert=True)
+    if not await _recruiter_guard(cb, ctx, session):
+        return
+    if not await _target_guard(cb, session, cid):
         return
     await cb.answer(texts.CV_SENT)
+    cand = await repo.get_candidate(session, cid)
     await send_cv(ctx.bot, session, cb.from_user.id, cand)
 
 
@@ -662,17 +685,23 @@ async def get_cv(cb: CallbackQuery, ctx: Ctx, session):
 async def get_video(cb: CallbackQuery, ctx: Ctx, session):
     """Видео из карточки кандидата (фото + видео не влезают в одно сообщение)."""
     cid = int(cb.data.split(":")[1])
+    if not await _recruiter_guard(cb, ctx, session):
+        return
     cand = await repo.get_candidate(session, cid)
-    if cand is None or not cand.video_file_id:
-        await cb.answer("Анкета недоступна", show_alert=True)
+    if cand is None or not cand.active or not cand.video_file_id:
+        await cb.answer(texts.CARD_UNAVAILABLE, show_alert=True)
         return
     await cb.answer()
     await ctx.bot.send_video(cb.from_user.id, video=cand.video_file_id)
 
 
 @router.callback_query(F.data.startswith("report:r:"))
-async def repr_start(cb: CallbackQuery):
+async def repr_start(cb: CallbackQuery, ctx: Ctx, session):
     cid = int(cb.data.split(":")[2])
+    if not await _recruiter_guard(cb, ctx, session):
+        return
+    if not await _target_guard(cb, session, cid):
+        return
     await cb.answer()
     await cb.message.edit_reply_markup(reply_markup=report_reasons_kb("r", cid))
 
@@ -681,6 +710,10 @@ async def repr_start(cb: CallbackQuery):
 async def reprr_reason(cb: CallbackQuery, ctx: Ctx, session):
     _, cid_s, code = cb.data.split(":", 2)
     cid = int(cid_s)
+    if not await _recruiter_guard(cb, ctx, session):
+        return
+    if not await _target_guard(cb, session, cid):
+        return
     reason = REPORT_REASONS.get(code, code)
     await repo.add_resume_report(session, cb.from_user.id, cid, reason)
     cand = await repo.get_candidate(session, cid)
@@ -704,7 +737,9 @@ async def _edit_resume_kb(cb: CallbackQuery, ctx: Ctx, session, cid: int,
     cand = await repo.get_candidate(session, cid)
     if cand is None:
         return
+    from app.distribution import ensure_blobs
     from app.keyboards import candidate_actions_kb
+    await ensure_blobs(session, cand, "cv_blob")
     contact_url = ""
     if cand.contact.startswith("@"):
         contact_url = f"https://t.me/{cand.contact.lstrip('@')}"

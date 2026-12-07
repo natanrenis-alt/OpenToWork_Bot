@@ -64,18 +64,50 @@ def make_engine(database_url: str) -> AsyncEngine:
     return create_async_engine(database_url, echo=False, pool_pre_ping=True, pool_size=5, max_overflow=5)
 
 
+# Бот и воркер стартуют одновременно: в PostgreSQL инициализацию схемы
+# сериализуем advisory-блокировкой (второй процесс просто подождёт).
+_ADVISORY_LOCK_KEY = 727001
+
+# Точечные миграции для уже существующих баз: create_all не расширяет
+# готовые таблицы. PostgreSQL поддерживает IF NOT EXISTS у всего; SQLite —
+# только у CREATE INDEX, поэтому ALTER там идут через «пробуем, ошибку
+# игнорируем» (savepoint ниже).
+_MIGRATIONS_PG = (
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS banned BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE vacancies ADD COLUMN IF NOT EXISTS fingerprint VARCHAR(128) NOT NULL DEFAULT ''",
+    "CREATE INDEX IF NOT EXISTS ix_vacancies_status_approved ON vacancies (status, approved_at)",
+    "CREATE INDEX IF NOT EXISTS ix_vacancies_fingerprint ON vacancies (fingerprint)",
+    "CREATE INDEX IF NOT EXISTS ix_vacancy_reports_vac ON vacancy_reports (vacancy_id)",
+)
+_MIGRATIONS_SQLITE = (
+    "ALTER TABLE users ADD COLUMN banned BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE vacancies ADD COLUMN fingerprint VARCHAR(128) NOT NULL DEFAULT ''",
+    "CREATE INDEX IF NOT EXISTS ix_vacancies_status_approved ON vacancies (status, approved_at)",
+    "CREATE INDEX IF NOT EXISTS ix_vacancies_fingerprint ON vacancies (fingerprint)",
+    "CREATE INDEX IF NOT EXISTS ix_vacancy_reports_vac ON vacancy_reports (vacancy_id)",
+)
+
+
 async def init_db(engine: AsyncEngine) -> None:
     """Создать схему и засеять стартовые каналы (идемпотентно)."""
+    is_pg = engine.dialect.name == "postgresql"
     async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-        # точечные миграции для уже существующих баз: create_all не расширяет
-        # готовые таблицы. Каждый ALTER идемпотентен через savepoint.
-        for stmt in _MIGRATIONS:
-            try:
-                async with conn.begin_nested():
-                    await conn.execute(text(stmt))
-            except Exception:  # noqa: BLE001 — колонка уже существует
-                log.debug("Миграция пропущена: %s", stmt)
+        if is_pg:
+            await conn.execute(
+                text(f"SELECT pg_advisory_lock({_ADVISORY_LOCK_KEY})"))
+        try:
+            await conn.run_sync(Base.metadata.create_all)
+            migrations = _MIGRATIONS_PG if is_pg else _MIGRATIONS_SQLITE
+            for stmt in migrations:
+                try:
+                    async with conn.begin_nested():
+                        await conn.execute(text(stmt))
+                except Exception:  # noqa: BLE001 — колонка/индекс уже есть
+                    log.debug("Миграция пропущена: %s", stmt)
+        finally:
+            if is_pg:
+                await conn.execute(
+                    text(f"SELECT pg_advisory_unlock({_ADVISORY_LOCK_KEY})"))
     # сиды каналов — только если таблица пуста (админ мог всё удалить намеренно)
     from sqlalchemy import func, select
     async with AsyncSession(engine) as s:
@@ -84,12 +116,6 @@ async def init_db(engine: AsyncEngine) -> None:
             s.add_all([Channel(name=name) for name in SEED_CHANNELS])
             await s.commit()
             log.info("Seed: добавлено %d стартовых каналов парсинга", len(SEED_CHANNELS))
-
-
-# P0-4: users.banned добавлена после первого релиза схемы
-_MIGRATIONS = (
-    "ALTER TABLE users ADD COLUMN banned BOOLEAN NOT NULL DEFAULT FALSE",
-)
 
 
 def make_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:

@@ -21,9 +21,11 @@ from datetime import datetime, timezone
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import ErrorEvent, Update
 
-from app import repo
+from app import repo, texts
 from app.adminbot import render_moderation_card, router as adminbot_router
 from app.config import load_config
 from app.db import init_db, make_engine, make_session_factory
@@ -59,7 +61,32 @@ def build_dispatcher(ctx: Ctx, gate: Gate) -> Dispatcher:
     dp.include_router(candidate_router)
     for observer in (dp.message, dp.callback_query):
         observer.outer_middleware(access_middleware)
+    dp.errors.register(errors_handler)
     return dp
+
+
+async def errors_handler(event: ErrorEvent) -> bool:
+    """Глобальный хвост: лог исключения + вежливый ответ пользователю.
+
+    «message is not modified» — штатный ответ повторного эдита, игнорируем
+    без лога и без алерта.
+    """
+    exception = event.exception
+    if isinstance(exception, TelegramBadRequest) and \
+            "message is not modified" in str(exception):
+        return True
+    log.exception("Необработанная ошибка апдейта")
+    update = event.update
+    if not isinstance(update, Update):
+        return True
+    try:
+        if update.callback_query:
+            await update.callback_query.answer(texts.ERROR_HINT, show_alert=True)
+        elif update.message:
+            await update.message.answer(texts.ERROR_HINT)
+    except Exception:  # noqa: BLE001 — чат мог закрыться, не роняем обработчик
+        pass
+    return True
 
 
 # Роутеры модульные; при повторной сборке диспетчера (тесты) их надо
@@ -77,6 +104,7 @@ def build_admin_dispatcher(ctx: Ctx) -> Dispatcher:
     dp = Dispatcher(storage=MemoryStorage())
     dp["ctx"] = ctx
     dp.include_router(adminbot_router)
+    dp.errors.register(errors_handler)
     return dp
 
 

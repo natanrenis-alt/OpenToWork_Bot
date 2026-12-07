@@ -18,7 +18,7 @@ from app.distribution import (
 from app.handlers.filters import TEXT, TEXT_OR_SKIP
 from app.keyboards import (
     REPORT_REASONS, digest_more_kb, freq_kb, pager_kb, report_reasons_kb,
-    roles_kb, skip_kb, vacancy_full_kb,
+    role_choice_kb, roles_kb, skip_kb, vacancy_full_kb,
 )
 
 log = logging.getLogger("otw.candidate")
@@ -249,7 +249,7 @@ async def show_vacancies(m: Message, ctx: Ctx, session, user_id: int,
                          offset: int = 0):
     cand = await repo.get_candidate(session, user_id)
     if not cand:
-        await m.answer(texts.ROLE_CHOICE)
+        await m.answer(texts.ROLE_CHOICE, reply_markup=role_choice_kb())
         return
     vacs, total = await repo.week_vacancies(
         session, cand, limit=ctx.cfg.browse_page_size, offset=offset)
@@ -316,8 +316,8 @@ async def digest_more(cb: CallbackQuery, ctx: Ctx, session):
 async def like_vacancy(cb: CallbackQuery, ctx: Ctx, session):
     vid = int(cb.data.split(":")[2])
     v = await repo.get_vacancy(session, vid)
-    if v is None:
-        await cb.answer("Вакансия уже недоступна", show_alert=True)
+    if v is None or v.status != "approved":
+        await cb.answer(texts.VACANCY_UNAVAILABLE, show_alert=True)
         return
     liked, count = await repo.toggle_vacancy_like(session, cb.from_user.id, vid)
     await cb.answer(("❤️ " + str(count)) if liked else ("💔 Лайк убран"))
@@ -329,8 +329,12 @@ async def like_vacancy(cb: CallbackQuery, ctx: Ctx, session):
 
 
 @router.callback_query(F.data.startswith("report:v:"))
-async def report_vacancy(cb: CallbackQuery):
+async def report_vacancy(cb: CallbackQuery, session):
     vid = int(cb.data.split(":")[2])
+    v = await repo.get_vacancy(session, vid)
+    if v is None or v.status != "approved":
+        await cb.answer(texts.VACANCY_UNAVAILABLE, show_alert=True)
+        return
     await cb.answer()
     await cb.message.edit_reply_markup(
         reply_markup=report_reasons_kb("v", vid))
@@ -341,9 +345,11 @@ async def repv_reason(cb: CallbackQuery, ctx: Ctx, session):
     _, vid_s, code = cb.data.split(":", 2)
     vid = int(vid_s)
     v = await repo.get_vacancy(session, vid)
+    if v is None or v.status != "approved":
+        await cb.answer(texts.VACANCY_UNAVAILABLE, show_alert=True)
+        return
     reason = REPORT_REASONS.get(code, code)
     await repo.add_vacancy_report(session, cb.from_user.id, vid, reason)
-    v = await repo.get_vacancy(session, vid)
     if v:
         likes, liked = await vacancy_like_state(session, vid, cb.from_user.id)
         try:

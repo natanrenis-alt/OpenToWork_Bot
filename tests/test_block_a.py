@@ -294,6 +294,10 @@ class TestLongCaption:
 
     async def test_photo_plus_video_adds_video_button(self, env):
         await seed_cand(env.sessions, photo_file_id="ph", video_file_id="vid")
+        # vid: — хендлер для рекрутеров (блок B), даём 42 профиль рекрутера
+        async with env.sessions() as s:
+            await repo.set_recruiter(s, 42, display_name="Натан", contact="@n")
+            await s.commit()
         async with env.sessions() as s:
             cand = await repo.get_candidate(s, 42)
             await send_candidate_card(env.ctx.bot, s, 42, cand, 42)
