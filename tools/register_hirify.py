@@ -54,7 +54,12 @@ def _rand(n: int) -> str:
 # --------------------------------------------------------------------- mail.tm
 
 class TempMail:
-    """Временный ящик mail.tm: из секретов или создаём сами (с ретраями)."""
+    """Временный ящик mail.tm: на каждый запуск — НОВЫЙ адрес.
+
+    Повторное использование ящика ломает регистрацию (email_already_exists),
+    поэтому сначала всегда создаём свежий ящик; если mail.tm блокирует IP —
+    фолбэк на ящик из секретов REG_EMAIL/REG_MAILTOKEN.
+    """
 
     def __init__(self) -> None:
         self.address = os.environ.get("REG_EMAIL", "")
@@ -64,10 +69,18 @@ class TempMail:
         self._created_here = False
 
     async def ensure(self) -> None:
+        try:
+            await self._create_fresh()
+            return
+        except Exception as e:  # noqa: BLE001 — IP мог заблокировать mail.tm
+            print(f"  новый ящик не создаётся ({e}) — фолбэк на секреты")
         if self.address and self.token:
             print(f"  ящик из секретов: {self.address[:9]}*** — готов")
             return
-        print("  секретов REG_EMAIL/REG_MAILTOKEN нет — создаю ящик сам (mail.tm)")
+        raise RuntimeError("mail.tm не даёт создать ящик с этого IP "
+                           "(заполните секреты REG_EMAIL/REG_MAILTOKEN)")
+
+    async def _create_fresh(self) -> None:
         async with httpx.AsyncClient(timeout=20.0) as c:
             r = await c.get("https://api.mail.tm/domains")
             r.raise_for_status()
@@ -84,12 +97,11 @@ class TempMail:
                     r.raise_for_status()
                     self.token = r.json()["token"]
                     self._created_here = True
-                    print(f"  ящик создан: {self.address[:6]}***@{domain}")
+                    print(f"  свежий ящик создан: {self.address[:6]}***@{domain}")
                     return
                 print(f"  попытка {attempt + 1}: HTTP {r.status_code}: {r.text[:160]}")
                 await asyncio.sleep(3)
-        raise RuntimeError("mail.tm не даёт создать ящик с этого IP "
-                           "(заполните секреты REG_EMAIL/REG_MAILTOKEN)")
+        raise RuntimeError("mail.tm не дал создать ящик")
 
     async def wait_otp(self) -> str:
         print("  жду письмо с OTP…")
