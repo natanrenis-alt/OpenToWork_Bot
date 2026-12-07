@@ -1,12 +1,14 @@
 """Движок БД и сессии (SQLAlchemy 2.0 async): PostgreSQL в проде, SQLite локально.
 
 create_all + сиды каналов выполняются при старте каждого сервиса (бот и
-воркер) — идемпотентно, миграции для v1 не нужны (схема создаётся с нуля).
+воркер) — идемпотентно, миграции для v1 не нужны (схема создаётся с нуля;
+добавление новых колонок к существующим таблицам — точечные ALTER ниже).
 """
 from __future__ import annotations
 
 import logging
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from sqlalchemy.ext.asyncio import (
     AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine,
@@ -18,8 +20,39 @@ from .models import Base, Channel
 log = logging.getLogger("otw.db")
 
 
+def normalize_db_url(url: str) -> str:
+    """Привести DATABASE_URL к диалекту asyncpg — единственное место правки.
+
+    Railway отдаёт `postgres://` или `postgresql://`, а create_async_engine
+    требует `postgresql+asyncpg://` (иначе NoSuchModuleError /
+    ModuleNotFoundError: psycopg). Заодно переносим sslmode из query в
+    понятный asyncpg параметр ssl (sslmode asyncpg не принимает вовсе).
+    """
+    for old in ("postgres://", "postgresql://"):
+        if url.startswith(old):
+            url = "postgresql+asyncpg://" + url[len(old):]
+            break
+    if not url.startswith("postgresql+asyncpg://"):
+        return url
+    parts = urlsplit(url)
+    if not parts.query:
+        return url
+    query: list[tuple[str, str]] = []
+    for key, value in parse_qsl(parts.query, keep_blank_values=True):
+        if key == "sslmode":
+            # asyncpg: ssl=False / "require"; verify-* не поддерживаем —
+            # требуем шифрование без проверки CA (Railway-прокси достаточно)
+            if value != "disable":
+                query.append(("ssl", "require"))
+        else:
+            query.append((key, value))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path,
+                       urlencode(query), parts.fragment))
+
+
 def make_engine(database_url: str) -> AsyncEngine:
     """Engine по URL. SQLite-путь автоматически получает каталог data/."""
+    database_url = normalize_db_url(database_url)
     if database_url.startswith("sqlite"):
         # sqlite+aiosqlite:///./data/opentowork.db → ./data
         path = database_url.split("///", 1)[-1]
