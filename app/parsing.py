@@ -1,0 +1,402 @@
+"""Парсинг вакансий: модели, контакты, зарплаты, грейды, заголовки.
+
+Портировано из проекта А (hirify-bot) и адаптировано: HTML-страницы hirify
+не парсим (воркер ходит по JSON API), зато оставлен весь конвейер разбора
+СВОБОДНОГО текста постов ТГ-каналов — он же используется для вакансий,
+которые рекрутеры пишут руками.
+"""
+from __future__ import annotations
+
+import re
+import zlib
+from dataclasses import dataclass, field
+
+# ------------------------------------------------------------------ модели
+
+
+@dataclass
+class TGContact:
+    """Один Telegram-контакт из вакансии."""
+
+    kind: str          # 'username' | 'user_id' | 'channel'
+    value: str
+    display: str
+    url: str
+    source: str = "body"    # contacts|body|mention|reveal
+
+    @property
+    def is_personal(self) -> bool:
+        return self.kind in ("username", "user_id")
+
+
+@dataclass
+class ParsedVacancy:
+    """Результат разбора вакансии из любого источника (общий для воркера и UI)."""
+
+    source: str = ""              # channel:<name> | hirify | recruiter
+    external_id: str = ""         # дедуп: 'tg:<channel>/<post_id>', 'hirify:<job_id>', 'manual:<hash>'
+    title: str = ""
+    company: str = ""
+    salary: str = ""
+    work_format: str = ""
+    employment: str = ""
+    grade: str = ""               # intern|junior|middle|senior|lead|c_level|""
+    location: str = ""
+    description: str = ""
+    skills: list[str] = field(default_factory=list)
+    contacts: list[TGContact] = field(default_factory=list)
+    url: str = ""
+    posted_at_iso: str = ""       # дата публикации источника (ISO или '')
+
+    @property
+    def primary_contact(self) -> TGContact | None:
+        """Основной контакт: сначала личные, затем пост в канале."""
+        def _pick(pool: list[TGContact]) -> TGContact | None:
+            for pref in ("contacts", "body", "reveal", "mention"):
+                for c in pool:
+                    if c.source == pref:
+                        return c
+            return pool[0] if pool else None
+
+        personal = [c for c in self.contacts if c.is_personal]
+        if personal:
+            return _pick(personal)
+        chans = [c for c in self.contacts if c.kind == "channel"]
+        return _pick(chans)
+
+    @property
+    def has_direct_contact(self) -> bool:
+        return any(c.is_personal or c.kind == "channel" for c in self.contacts)
+
+
+# ------------------------------------------------------------------ регекспы
+
+# t.me/<username> — личный юзернейм (без хвоста пути)
+TELEGRAM_LINK_RE = re.compile(
+    r"""(?:https?://)?(?:t\.me|telegram\.me)/([a-zA-Z][a-zA-Z0-9_]{2,31})(/[^"'\s<>]*)?""",
+    re.IGNORECASE)
+TG_RESOLVE_RE = re.compile(r"""tg://resolve\?domain=([a-zA-Z][a-zA-Z0-9_]{2,31})""", re.IGNORECASE)
+TG_USER_RE = re.compile(r"""tg://user\?id=(\d{4,12})""")
+MENTION_RE = re.compile(r"""(?<![\w@])@([a-zA-Z][a-zA-Z0-9_]{3,31})\b""")
+
+# Служебные пути t.me — это не личные контакты
+TG_SERVICE_PATHS = {
+    "s", "share", "joinchat", "login", "addstickers", "addtheme", "addemoji",
+    "proxy", "socks", "setlanguage", "premium", "giftcode", "boost", "deep",
+    "iv", "faq", "apps", "addlist", "createnewtopic", "map", "wallet",
+}
+# Слова, похожие на аннотации кода — вырезаем, чтобы не ловить мусор
+MENTION_BLOCKLIST = {
+    "media", "keyframes", "import", "export", "param", "params", "return",
+    "deprecated", "override", "function", "interface", "extends", "implements",
+    "suppresswarnings", "property", "setter", "getter", "example", "see",
+    "since", "author", "version", "link", "exception", "throws", "test",
+    "usage", "dataclass", "instance", "staticmethod", "classmethod", "component",
+    "service", "repository", "entity", "wrapper", "builder", "handler",
+    "inject", "autowired", "component_scan", "configuration", "controller",
+    "everyone", "here", "channel", "admin", "support", "moderator",
+}
+# промо-юзернеймы самого hirify — не рекрутеры
+HIRIFY_USERNAMES = {
+    "hirify", "hirify_jobs", "hirifybot", "hirify_support_bot",
+    "hirify_support", "hirify_global", "hirifyme_bot", "hirify_me",
+}
+
+# ------------------------------------------------------------------ формат работы
+
+FORMAT_TOKENS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"(?i)\bglobal\s+remote\b"), "Global Remote"),
+    (re.compile(r"(?i)\bremote\b"), "Remote"),
+    (re.compile(r"(?i)\b(удал[её]нн\w*|дистанционн\w*)"), "Remote"),
+    (re.compile(r"(?i)\bhybrid\b"), "Hybrid"),
+    (re.compile(r"(?i)\bгибрид\w*"), "Hybrid"),
+    (re.compile(r"(?i)\b(?:onsite|on-site|in-office)\b"), "Onsite"),
+    (re.compile(r"(?i)(?<![\wа-яё])офис(?:е|а|у|ом|ах|ми)?(?![\wа-яё])"), "Onsite"),
+]
+
+
+def detect_work_format(page_text: str) -> str:
+    """Канонический формат работы по началу текста."""
+    head = (page_text or "")[:2500]
+    for rx, canonical in FORMAT_TOKENS:
+        if rx.search(head):
+            return canonical
+    return ""
+
+
+# ------------------------------------------------------------------ грейды
+
+# Порядок важен: ищем с вершины карьерной лестницы вниз
+GRADE_TOKENS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"(?i)\b(?:c[-\s]?(?:eo|to|fo|oo|mo|ho|level)|chief(?:\s+\w+)?"
+                r"|(?:ceo|cto|cfo|coo|cmo|cho)\b)"), "c_level"),
+    (re.compile(r"(?i)\b(?:head\s+of|руководител\w+|директор\w*)\b"), "lead"),
+    (re.compile(r"(?i)\blead\b|\b(?:тех)?лид\w*\b"), "lead"),
+    (re.compile(r"(?i)\b(?:senior|sen\b|сень\w*|синь\w*)\b"), "senior"),
+    (re.compile(r"(?i)\b(?:middle|mid\b|мид\w*)\b"), "middle"),
+    (re.compile(r"(?i)\b(?:junior|jun\b|джун\w*)\b"), "junior"),
+    (re.compile(r"(?i)\b(?:intern|стаж[её]р\w*|trainee)\b"), "intern"),
+]
+
+GRADE_TITLES: dict[str, str] = {
+    "intern": "Intern", "junior": "Junior", "middle": "Middle",
+    "senior": "Senior", "lead": "Lead", "c_level": "C-Level",
+}
+
+
+def detect_grade(text: str, title: str = "") -> str:
+    """Грейд по заголовку и началу текста: 'c_level' > 'lead' > … > ''."""
+    for rx, grade in GRADE_TOKENS:
+        if rx.search(title or "") or rx.search((text or "")[:400]):
+            return grade
+    return ""
+
+
+# ------------------------------------------------------------------ зарплата
+
+_NUM = r"(?:\d{1,3}(?:[.,\u00a0\s]\d{3})+|\d+(?:[.,]\d+)?)"
+_CUR = r"(?:usdt|usdc|usd|dollar\w*|uah|грн\w*|руб\w*|rsd|\$|₽|€|£)"
+
+SALARY_RE = re.compile(
+    rf"""(?ix)
+    (?:
+        (?P<pre_cur>{_CUR})\s*
+        (?P<lo1>{_NUM})
+        (?:\s*(?:[–—-]|\sдо\s|\sto\s)\s*(?P<hi1>{_NUM}))?
+        (?:\s*(?P<k1>к|k|тыс\w*))?
+      |
+        (?P<from>(?:от|до|up\s+to)\s+)?
+        (?P<lo2>{_NUM})
+        (?:\s*(?:[–—-]|\sдо\s|\sto\s)\s*(?P<hi2>{_NUM}))?
+        (?:\s*(?P<k2>к|k|тыс\w*))?
+        (?:\s*(?P<plus>\+))?
+        \s*
+        (?P<post_cur>{_CUR})?
+    )
+    (?:\s*(?P<unit>в\s+час|/час\w*|за\s+час|в\s+месяц|/мес\w*|/month\w*|per\s+month|monthly
+        |в\s+нед\w*|/нед\w*|per\s+week|weekly|в\s+год|/год\w*|per\s+year
+        |/hour\w*|per\s+hour|hourly))?
+    """,
+)
+
+_CURRENCY_MAP = {
+    "$": "$", "dollar": "$", "dollars": "$",
+    "usd": "USD", "usdt": "USDT", "usdc": "USDC",
+    "₽": "₽", "rub": "₽", "руб": "₽",
+    "€": "EUR", "eur": "EUR",
+    "uah": "UAH", "грн": "UAH",
+    "rsd": "RSD", "£": "GBP",
+}
+_UNIT_MAP = {
+    "/мес": "/мес", "в месяц": "/мес", "/month": "/мес", "per month": "/мес", "monthly": "/мес",
+    "/час": "/час", "в час": "/час", "за час": "/час", "/hour": "/час", "per hour": "/час", "hourly": "/час",
+    "/нед": "/нед", "в неделю": "/нед", "в нед": "/нед", "/week": "/нед", "per week": "/нед", "weekly": "/нед",
+    "/год": "/год", "в год": "/год", "/year": "/год", "per year": "/год",
+}
+
+
+def _to_number(raw: str) -> float:
+    s = raw.replace("\u00a0", "").replace(" ", "").strip()
+    if re.fullmatch(r"\d{1,3}(?:[.,]\d{3})+", s):
+        return float(s.replace(",", "").replace(".", ""))
+    if "," in s and "." in s:
+        s = s.replace(",", "")
+    return float(s.replace(",", ".") or 0)
+
+
+def _fmt(n: float) -> str:
+    return f"{int(round(n)):,}".replace(",", " ")
+
+
+def _currency_of(cur: str) -> str:
+    c = (cur or "").lower().strip()
+    if not c:
+        return ""
+    for key in sorted(_CURRENCY_MAP, key=len, reverse=True):
+        if c.startswith(key):
+            return _CURRENCY_MAP[key]
+    return c.upper()
+
+
+def parse_salary(text: str) -> str:
+    """Первая распознанная зарплата («3 000 – 5 000 $/мес»); '' = не нашли."""
+    for m in SALARY_RE.finditer(text):
+        g = m.groupdict()
+        cur_raw = g.get("pre_cur") or g.get("post_cur") or ""
+        k = (g.get("k1") or g.get("k2") or "")
+        lo_raw, hi_raw = g.get("lo1") or g.get("lo2"), g.get("hi1") or g.get("hi2")
+        if (not lo_raw and not hi_raw) or (not cur_raw and not k):
+            continue
+
+        def val(raw: str | None) -> float | None:
+            if raw is None:
+                return None
+            n = _to_number(raw)
+            if k:
+                n *= 1000
+            return n
+
+        lo, hi = val(lo_raw), val(hi_raw)
+        if not cur_raw and k:
+            cur_raw = "₽" if k.lower().startswith("к") or k.lower().startswith("тыс") else "$"
+
+        def unit() -> str:
+            u = (g.get("unit") or "").lower().strip()
+            for key, canon in _UNIT_MAP.items():
+                if u.startswith(key):
+                    return canon
+            return ""
+
+        cur_s = _currency_of(cur_raw)
+        from_kw = (g.get("from") or "").strip().lower()
+        if lo and hi:
+            return f"{_fmt(lo)} – {_fmt(hi)} {cur_s}{unit()}".replace(" /", "/").strip()
+        if from_kw in ("до", "up to"):
+            return f"до {_fmt(hi or lo)} {cur_s}{unit()}".replace(" /", "/").strip()
+        prefix = "от" if (from_kw or g.get("plus")) else ""
+        n = lo if lo is not None else hi
+        if n is None:
+            continue
+        return f"{prefix}{' ' if prefix else ''}{_fmt(n)} {cur_s}{unit()}".replace(" /", "/").strip()
+    return ""
+
+
+# ------------------------------------------------------------------ служебные строки каналов
+
+_TAG_TOKEN_RE = re.compile(r"#\S+")
+_COUNTER_WORDS_RE = re.compile(
+    r"(?i)\b(?:вакан(?:сия|сии|ия)|работа|резюме|job|jobs|career|hiring|hot|urgent)\b")
+_COUNTER_RESIDUE_RE = re.compile(r"[\d№#.,:;·|—–\-\s]+")
+
+
+def is_counter_line(ln: str) -> bool:
+    """Служебная строка без названия: номер-счётчик и/или хэштеги."""
+    if not (ln or "").strip():
+        return False
+    s = _TAG_TOKEN_RE.sub("", ln)
+    s = _COUNTER_WORDS_RE.sub(" ", s)
+    return not _COUNTER_RESIDUE_RE.sub("", s)
+
+
+def list_items_after(lines: list[str], start: int, max_items: int = 2,
+                     cap: int = 70) -> str:
+    """Первые пункты списка после строки-подводки («Требуются:»)."""
+    items: list[str] = []
+    for ln in lines[start:start + max_items + 1]:
+        s = ln.strip()
+        if not s:
+            break
+        bare = s.lstrip("▪️▫️•●○·*–—-›→ ")
+        if not bare or is_counter_line(s):
+            break
+        items.append(bare)
+        if len(" / ".join(items)) > cap or len(items) >= max_items:
+            break
+    if not items:
+        return ""
+    joined = " / ".join(items)
+    return joined if len(joined) <= cap + 20 else items[0]
+
+
+# ------------------------------------------------------------------ чистка заголовка
+
+_EDGE_NOISE = (
+    "\U0001F000-\U0001FAFF"   # эмодзи
+    "\u2600-\u27BF"
+    "\u2B00-\u2BFF"
+    "\uFE0F\u200D"
+    " \t|•●○▪▫◾◆◇▸▶→»«—–\\-·:,.!*_~"
+)
+_LEAD_NOISE_RE = re.compile(f"^[{_EDGE_NOISE}]+")
+_TAIL_NOISE_RE = re.compile(f"[{_EDGE_NOISE}]+$")
+_TAG_PUNCT = ".,!?:;*_~"
+_GENERIC_TAGS = frozenset((
+    "вакансия", "вакансії", "работа", "требуется", "ищем", "hiring", "job", "jobs",
+    "remote", "удаленка", "удалёнка", "удаленно", "удалённо", "career", "careers",
+    "срочно", "urgent", "urgently", "hot", "open", "opening", "fulltime",
+    "full_time", "parttime", "part_time", "резюме", "cv",
+))
+_COUNTER_HEAD_RE = re.compile(r"^\d+[\s.,:№|—–-]*(?=#\S)")
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-zа-яё])(?=[A-ZА-ЯЁ])")
+_SHORT_PREPS = frozenset((
+    "of", "and", "in", "for", "at", "the", "a", "an", "to", "or", "by", "on",
+    "на", "в", "и", "для", "или", "от", "к",
+))
+
+
+def _beautify_camel(tag: str) -> str:
+    """«headOfSupport» → «Head of Support»."""
+    parts = _CAMEL_SPLIT_RE.split(tag)
+    out: list[str] = []
+    for i, p in enumerate(parts):
+        if i and p.lower() in _SHORT_PREPS:
+            out.append(p.lower())
+        else:
+            out.append(p[:1].upper() + p[1:])
+    return " ".join(out)
+
+
+def clean_title(title: str) -> str:
+    """Заголовок для показа: без эмодзи по краям и хэштег-хвостов источника."""
+    raw = " ".join((title or "").split())
+    if not raw:
+        return ""
+    m = _COUNTER_HEAD_RE.match(raw)
+    if m:
+        tags = [w.lstrip("#").strip(_TAG_PUNCT)
+                for w in raw[m.end():].split() if w.startswith("#")]
+        specific = [t for t in tags if t.lower() not in _GENERIC_TAGS]
+        pick = specific[0] if specific else (tags[0] if tags else "")
+        if pick:
+            return _beautify_camel(pick)
+        raw = raw[m.end():].strip()
+    words = raw.split(" ")
+    if words[0].startswith("#") and all(w.startswith("#") for w in words):
+        tags = [w.lstrip("#").strip(_TAG_PUNCT) for w in words]
+        specific = [t for t in tags if t.lower() not in _GENERIC_TAGS]
+        pick = specific[0] if specific else (tags[0] if tags else "")
+        return _beautify_camel(pick) if pick else ""
+    # срезаем хвостовые хэштеги: «Senior Dev #Web3 #Crypto» → «Senior Dev»
+    while words and words[-1].startswith("#"):
+        words.pop()
+    raw = " ".join(words)
+    raw = _LEAD_NOISE_RE.sub("", raw)
+    raw = _TAIL_NOISE_RE.sub("", raw)
+    return raw.strip()
+
+
+# ------------------------------------------------------------------ дедуп
+
+_NONWORD_RE = re.compile(r"[\W_]+", re.UNICODE)
+
+
+def _norm_text(s: str) -> str:
+    s = (s or "").lower().replace("ё", "е")
+    s = _NONWORD_RE.sub(" ", s)
+    return " ".join(s.split())[:60]
+
+
+def dedup_hash(title: str, company: str) -> str:
+    """Отпечаток содержимого: совпал — это та же вакансия из другого источника."""
+    blob = f"{_norm_text(title)}|{_norm_text(company)}"
+    return f"{zlib.crc32(blob.encode('utf-8')) & 0xFFFFFFFF:08x}"
+
+
+# ------------------------------------------------------------------ русский язык
+
+_CYR_RE = re.compile(r"[а-яё]")
+_LAT_RE = re.compile(r"[a-z]")
+
+
+def looks_russian(text: str, threshold: float = 0.25) -> bool:
+    """Достаточно ли кириллицы, чтобы считать текст русским.
+
+    Порог 25%: описания вакансий часто пестрят английскими технологиями
+    («Python, SQL, Docker»), но язык изложения — русский.
+    """
+    if not text:
+        return False
+    sample = text[:2000].lower()
+    cyr = len(_CYR_RE.findall(sample))
+    lat = len(_LAT_RE.findall(sample))
+    return cyr > 0 and cyr / (cyr + lat) >= threshold

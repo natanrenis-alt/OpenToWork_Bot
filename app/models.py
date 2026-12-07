@@ -1,0 +1,231 @@
+"""ORM-модели OpenToWork (SQLAlchemy 2.0, asyncio; PostgreSQL / SQLite).
+
+Схема спроектирована переносимой между диалектами: автоинкрементные PK —
+BigInteger с вариантом Integer для SQLite (иначе там не работает
+autoincrement), списки — JSON, байты медиа — LargeBinary (blob).
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from sqlalchemy import (
+    JSON, BigInteger, Boolean, DateTime, ForeignKey, Index, Integer,
+    LargeBinary, String, Text, func,
+)
+from sqlalchemy.orm import (
+    DeclarativeBase, Mapped, mapped_column, relationship,
+)
+
+# SQLite: автоинкремент работает только у INTEGER PRIMARY KEY
+BigIntPK = BigInteger().with_variant(Integer, "sqlite")
+
+
+def utcnow() -> datetime:
+    """Наивный UTC — единый способ хранения времени во всём проекте."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+# ---------------------------------------------------------------- пользователи
+
+class User(Base):
+    """Телеграм-пользователь: кандидат, рекрутер или оба (у админа — всегда оба)."""
+
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)  # tg user id
+    username: Mapped[str] = mapped_column(String(64), default="")
+    first_name: Mapped[str] = mapped_column(String(128), default="")
+    is_admin: Mapped[bool] = mapped_column(Boolean, default=False)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    blocked: Mapped[bool] = mapped_column(Boolean, default=False)  # бот недоступен
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    last_seen: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+    candidate: Mapped["CandidateProfile"] = relationship(back_populates="user", cascade="all, delete-orphan")
+    recruiter: Mapped["RecruiterProfile"] = relationship(back_populates="user", cascade="all, delete-orphan")
+
+
+class CandidateProfile(Base):
+    """Профиль кандидата: без него вакансии не показываем."""
+
+    __tablename__ = "candidate_profiles"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    display_name: Mapped[str] = mapped_column(String(128), default="")
+    title: Mapped[str] = mapped_column(String(128), default="")   # «должность»
+    about: Mapped[str] = mapped_column(Text, default="")
+    country: Mapped[str] = mapped_column(String(64), default="")
+    links: Mapped[str] = mapped_column(String(512), default="")   # сайт/LinkedIn
+    contact: Mapped[str] = mapped_column(String(128), default="")  # @username для связи
+    # медиа: байты в БД (решение владельца) + кэш file_id после первой отправки
+    photo_blob: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    photo_file_id: Mapped[str] = mapped_column(String(128), default="")
+    video_file_id: Mapped[str] = mapped_column(String(128), default="")
+    cv_blob: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    cv_file_id: Mapped[str] = mapped_column(String(128), default="")
+    cv_file_name: Mapped[str] = mapped_column(String(256), default="")
+    roles: Mapped[list] = mapped_column(JSON, default=list)    # слаги ролей
+    levels: Mapped[list] = mapped_column(JSON, default=list)   # intern/junior/...
+    frequency: Mapped[str] = mapped_column(String(16), default="instant")  # instant/daily/weekly
+    want_all: Mapped[bool] = mapped_column(Boolean, default=False)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)  # деактивация профиля
+    last_digest_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+    user: Mapped[User] = relationship(back_populates="candidate")
+
+
+class RecruiterProfile(Base):
+    """Профиль рекрутера: компания + контакт для кандидатов."""
+
+    __tablename__ = "recruiter_profiles"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    display_name: Mapped[str] = mapped_column(String(128), default="")
+    company: Mapped[str] = mapped_column(String(128), default="")
+    about: Mapped[str] = mapped_column(Text, default="")
+    contact: Mapped[str] = mapped_column(String(128), default="")
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+    user: Mapped[User] = relationship(back_populates="recruiter")
+
+
+# ---------------------------------------------------------------- вакансии
+
+class Vacancy(Base):
+    """Вакансия: спарсенная (канал/hirify) или от рекрутера.
+
+    Жизненный цикл: pending (ждёт модерации в предложке) → approved (в общем
+    пуле, уходит кандидатам) / rejected. posted_at — дата публикации в
+    источнике; по ней работает TTL 3 недели и окно «вакансии за неделю».
+    """
+
+    __tablename__ = "vacancies"
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    source: Mapped[str] = mapped_column(String(64))            # channel:<name> | hirify | recruiter
+    external_id: Mapped[str] = mapped_column(String(128), unique=True)  # дедуп источника
+    author_user_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)  # рекрутер
+    title: Mapped[str] = mapped_column(String(256), default="")
+    company: Mapped[str] = mapped_column(String(128), default="")
+    salary: Mapped[str] = mapped_column(String(128), default="")
+    work_format: Mapped[str] = mapped_column(String(64), default="")
+    employment: Mapped[str] = mapped_column(String(64), default="")
+    grade: Mapped[str] = mapped_column(String(32), default="")
+    location: Mapped[str] = mapped_column(String(128), default="")
+    description: Mapped[str] = mapped_column(Text, default="")
+    skills: Mapped[list] = mapped_column(JSON, default=list)
+    # основной контакт рекрутера (flattened TGContact)
+    contact_kind: Mapped[str] = mapped_column(String(16), default="")   # username|user_id|channel
+    contact_value: Mapped[str] = mapped_column(String(128), default="")
+    contact_display: Mapped[str] = mapped_column(String(128), default="")
+    contact_url: Mapped[str] = mapped_column(String(256), default="")
+    extra_contacts: Mapped[list] = mapped_column(JSON, default=list)
+    url: Mapped[str] = mapped_column(String(512), default="")  # страница источника
+    roles: Mapped[list] = mapped_column(JSON, default=list)     # слаги (теггинг при вставке)
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    posted_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    pushed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # ушло в предложку
+    decided_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    rejection_note: Mapped[str] = mapped_column(String(256), default="")
+
+    __table_args__ = (
+        Index("ix_vacancies_status_posted", "status", "posted_at"),
+    )
+
+
+class VacancyLike(Base):
+    """Лайк вакансии: виден всем (счётчик на кнопке карточки)."""
+
+    __tablename__ = "vacancy_likes"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    vacancy_id: Mapped[int] = mapped_column(ForeignKey("vacancies.id"), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class VacancyReport(Base):
+    """Репорт вакансии: причина прилетает админу в предложку."""
+
+    __tablename__ = "vacancy_reports"
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    vacancy_id: Mapped[int] = mapped_column(ForeignKey("vacancies.id"))
+    reason: Mapped[str] = mapped_column(String(256), default="")
+    resolved: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class ResumeLike(Base):
+    """Лайк рекрутера на карточку кандидата = избранное + уведомление кандидату."""
+
+    __tablename__ = "resume_likes"
+
+    recruiter_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    candidate_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class ResumeReport(Base):
+    """Репорт на профиль кандидата."""
+
+    __tablename__ = "resume_reports"
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    reporter_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    candidate_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    reason: Mapped[str] = mapped_column(String(256), default="")
+    resolved: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class SentVacancy(Base):
+    """Что уже доставлено кандидату — дедуп instant/дайджестов/ленты."""
+
+    __tablename__ = "sent_vacancies"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    vacancy_id: Mapped[int] = mapped_column(ForeignKey("vacancies.id"), primary_key=True)
+    via: Mapped[str] = mapped_column(String(16), default="instant")
+    sent_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+# ---------------------------------------------------------------- инфраструктура
+
+class Channel(Base):
+    """ТГ-канал-источник парсинга (управляется админом на лету)."""
+
+    __tablename__ = "channels"
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(64), unique=True)   # username без @
+    title: Mapped[str] = mapped_column(String(128), default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    last_post_id: Mapped[int] = mapped_column(BigInteger, default=0)
+    added_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class Broadcast(Base):
+    """Массовая рассылка админа: журнал + прогресс."""
+
+    __tablename__ = "broadcasts"
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    admin_id: Mapped[int] = mapped_column(BigInteger)
+    text: Mapped[str] = mapped_column(Text, default="")
+    target: Mapped[str] = mapped_column(String(16), default="all")  # all/candidates/recruiters
+    status: Mapped[str] = mapped_column(String(16), default="running")
+    total: Mapped[int] = mapped_column(default=0)
+    sent: Mapped[int] = mapped_column(default=0)
+    failed: Mapped[int] = mapped_column(default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

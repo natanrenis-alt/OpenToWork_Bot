@@ -1,0 +1,261 @@
+"""Контур админа (god mode): статистика, рассылки, каналы парсинга, репорты.
+
+Доступ — только ADMIN_IDS (проверка в каждом хендлере через фильтр).
+"""
+from __future__ import annotations
+
+import logging
+
+from aiogram import F, Router, html
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import CallbackQuery, Message
+
+from app import repo, texts
+from app.config import Config
+from app.distribution import Ctx, run_broadcast
+from app.keyboards import (
+    admin_panel_kb, broadcast_confirm_kb, broadcast_target_kb,
+)
+
+log = logging.getLogger("otw.admin")
+
+router = Router(name="admin")
+
+
+class BcW(StatesGroup):
+    text = State()
+    confirm = State()
+
+
+def is_admin(cfg: Config, user_id: int) -> bool:
+    return cfg.is_admin(user_id)
+
+
+# ---------------------------------------------------------------- панель
+
+
+@router.callback_query(F.data == "adm:panel")
+async def adm_panel(cb: CallbackQuery, ctx: Ctx):
+    if not is_admin(ctx.cfg, cb.from_user.id):
+        await cb.answer("Только для админа", show_alert=True)
+        return
+    await cb.answer()
+    stats = None
+    async with ctx.sessions() as s:
+        stats = await repo.admin_stats(s)
+    await cb.message.answer(
+        f"🛡 <b>Админ-панель</b>\n\n"
+        f"Кандидатов: {stats['candidates']} активных · {stats['candidates_off']} скрыто\n"
+        f"Рекрутеров: {stats['recruiters']} активных · {stats['recruiters_off']} скрыто\n"
+        f"Вакансий: {stats['vac_approved']} опубликовано · {stats['vac_pending']} в модерации · "
+        f"{stats['vac_rejected']} отклонено\n"
+        f"Лайков: {stats['vac_likes']} вакансий · {stats['resume_likes']} анкет\n"
+        f"Открытых репортов: {stats['reports']}\n"
+        f"Каналов парсинга: {stats['channels']}",
+        reply_markup=admin_panel_kb())
+
+
+@router.callback_query(F.data == "adm:stats")
+async def adm_stats(cb: CallbackQuery, ctx: Ctx):
+    if not is_admin(ctx.cfg, cb.from_user.id):
+        await cb.answer("Только для админа", show_alert=True)
+        return
+    await cb.answer()
+    async with ctx.sessions() as s:
+        stats = await repo.admin_stats(s)
+    await cb.message.answer(
+        "📊 <b>Статистика</b>\n\n"
+        f"Пользователей всего: {stats['users']}\n"
+        f"Кандидаты: {stats['candidates']} активных · {stats['candidates_off']} скрыто\n"
+        f"Рекрутеры: {stats['recruiters']} активных · {stats['recruiters_off']} скрыто\n"
+        f"Вакансии: {stats['vac_approved']} опубликовано · {stats['vac_pending']} в модерации · "
+        f"{stats['vac_rejected']} отклонено\n"
+        f"Лайки: {stats['vac_likes']} (вакансии) · {stats['resume_likes']} (анкеты)\n"
+        f"Репорты: {stats['reports']} открытых\n"
+        f"Каналы парсинга: {stats['channels']}")
+
+
+# ---------------------------------------------------------------- рассылка
+
+
+@router.callback_query(F.data == "adm:broadcast")
+async def adm_broadcast(cb: CallbackQuery, ctx: Ctx, state: FSMContext):
+    if not is_admin(ctx.cfg, cb.from_user.id):
+        await cb.answer("Только для админа", show_alert=True)
+        return
+    await cb.answer()
+    await state.set_state(BcW.text)
+    await cb.message.answer(texts.BROADCAST_ASK)
+
+
+@router.message(Command("broadcast"))
+async def cmd_broadcast(m: Message, ctx: Ctx, state: FSMContext):
+    if not is_admin(ctx.cfg, m.from_user.id):
+        return
+    await state.set_state(BcW.text)
+    await m.answer(texts.BROADCAST_ASK)
+
+
+@router.message(BcW.text, F.text)
+async def bc_text(m: Message, state: FSMContext):
+    if not m.text or m.text.startswith("/cancel"):
+        await state.clear()
+        await m.answer("Отменено.")
+        return
+    await state.update_data(bc_text=m.text.strip()[:4000])
+    await state.set_state(BcW.confirm)
+    await m.answer(texts.BROADCAST_CONFIRM.format(
+        target="выбрать ниже", preview=m.text.strip()[:500]),
+        reply_markup=broadcast_target_kb())
+
+
+@router.callback_query(BcW.confirm, F.data.startswith("bc:"))
+async def bc_target(cb: CallbackQuery, ctx: Ctx, state: FSMContext, session):
+    if not is_admin(ctx.cfg, cb.from_user.id):
+        await cb.answer("Только для админа", show_alert=True)
+        return
+    if cb.data == "bc:cancel":
+        await state.clear()
+        await cb.answer("Отменено")
+        return
+    target = {"bc:all": "all", "bc:cand": "cand", "bc:rec": "rec"}[cb.data]
+    await cb.answer()
+    data = await state.get_data()
+    text = data.get("bc_text", "")
+    target_titles = {"all": "всем пользователям", "cand": "активным кандидатам",
+                     "rec": "активным рекрутерам"}
+    await cb.message.answer(
+        texts.BROADCAST_CONFIRM.format(
+            target=target_titles[target], preview=text[:500]),
+        reply_markup=broadcast_confirm_kb())
+    await state.update_data(bc_target=target)
+
+
+@router.callback_query(BcW.confirm, F.data == "bc:go")
+async def bc_go(cb: CallbackQuery, ctx: Ctx, state: FSMContext, session):
+    if not is_admin(ctx.cfg, cb.from_user.id):
+        await cb.answer("Только для админа", show_alert=True)
+        return
+    data = await state.get_data()
+    text, target = data.get("bc_text", ""), data.get("bc_target", "all")
+    await state.clear()
+    b = await repo.create_broadcast(session, cb.from_user.id, text, target)
+    bid = b.id
+    await session.commit()
+    await cb.answer("Запущено")
+    await cb.message.answer("🚀 Рассылка запущена — отчёт придёт сюда.")
+    import asyncio
+
+    asyncio.create_task(run_broadcast(ctx, bid, text, target))
+
+
+# ---------------------------------------------------------------- каналы парсинга
+
+
+@router.callback_query(F.data == "adm:channels")
+async def adm_channels(cb: CallbackQuery, ctx: Ctx, session):
+    if not is_admin(ctx.cfg, cb.from_user.id):
+        await cb.answer("Только для админа", show_alert=True)
+        return
+    await cb.answer()
+    channels = await repo.list_channels(session)
+    lines = ["📺 <b>Каналы парсинга</b>\n"]
+    for ch in channels:
+        state = "🟢" if ch.enabled else "⚪️"
+        lines.append(f"{state} @{html.quote(ch.name)} — пост #{ch.last_post_id}")
+    lines.append("\nУправление:\n/add_channel &lt;имя&gt; — добавить\n"
+                 "/del_channel &lt;имя&gt; — убрать")
+    await cb.message.answer("\n".join(lines))
+
+
+@router.message(Command("add_channel"))
+async def cmd_add_channel(m: Message, ctx: Ctx, session):
+    if not is_admin(ctx.cfg, m.from_user.id):
+        return
+    name = (m.text or "").replace("/add_channel", "").strip().lstrip("@").split("/")[-1]
+    if not name:
+        await m.answer("Формат: /add_channel &lt;имя_канала&gt; (например: /add_channel my_jobs)")
+        return
+    # живость проверяем сразу анонимным GET t.me/s/
+    from app.tg_channels import ChannelClient
+
+    client = ChannelClient()
+    try:
+        posts = await client.fetch_posts(name)
+    except Exception as e:  # noqa: BLE001
+        await m.answer(f"Канал @{html.quote(name)} не прочитался: {e}")
+        return
+    finally:
+        await client.close()
+    if not posts:
+        await m.answer(f"Канал @{html.quote(name)} пуст или не публичный — не добавляю.")
+        return
+    ch = await repo.add_channel(session, name, added_by=m.from_user.id)
+    if ch is None:
+        await m.answer(f"Канал @{html.quote(name)} уже в списке.")
+        return
+    await m.answer(
+        f"✅ Канал @{html.quote(name)} добавлен ({len(posts)} свежих постов). "
+        "Воркер подхватит его в следующем проходе.")
+
+
+@router.message(Command("del_channel"))
+async def cmd_del_channel(m: Message, ctx: Ctx, session):
+    if not is_admin(ctx.cfg, m.from_user.id):
+        return
+    name = (m.text or "").replace("/del_channel", "").strip().lstrip("@")
+    if not name:
+        await m.answer("Формат: /del_channel <имя_канала>")
+        return
+    if await repo.del_channel(session, name):
+        await m.answer(f"✅ Канал @{html.quote(name)} удалён из парсинга.")
+    else:
+        await m.answer(f"Канала @{html.quote(name)} нет в списке.")
+
+
+# ---------------------------------------------------------------- репорты
+
+
+@router.callback_query(F.data == "adm:reports")
+async def adm_reports(cb: CallbackQuery, ctx: Ctx, session):
+    if not is_admin(ctx.cfg, cb.from_user.id):
+        await cb.answer("Только для админа", show_alert=True)
+        return
+    await cb.answer()
+    rows = await repo.open_vacancy_reports(session)
+    if not rows:
+        await cb.message.answer("🚩 Открытых репортов нет.")
+        return
+    lines = ["🚩 <b>Открытые репорты</b>\n"]
+    for rep, vac in rows[:15]:
+        lines.append(
+            f"• #{rep.id} вакансия «{html.quote(vac.title[:50])}» — "
+            f"{html.quote(rep.reason)} (от {rep.user_id})")
+    lines.append("\nСнять репорт: /resolve &lt;id&gt; — вакансия/анкета скрывается, "
+                 "репорт закрывается.")
+    await cb.message.answer("\n".join(lines))
+
+
+@router.message(Command("resolve"))
+async def cmd_resolve(m: Message, ctx: Ctx, session):
+    if not is_admin(ctx.cfg, m.from_user.id):
+        return
+    parts = (m.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        await m.answer("Формат: /resolve <id репорта>")
+        return
+    rid = int(parts[1])
+    from app.models import Vacancy, VacancyReport
+
+    rep = await session.get(VacancyReport, rid)
+    if not rep:
+        await m.answer(f"Репорт #{rid} не найден.")
+        return
+    rep.resolved = True
+    vac = await session.get(Vacancy, rep.vacancy_id)
+    if vac:
+        vac.status = "rejected"
+        vac.rejection_note = "закрыт по репорту"
+    await m.answer(f"✅ Репорт #{rid} закрыт, вакансия скрыта.")

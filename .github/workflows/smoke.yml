@@ -1,0 +1,37 @@
+name: smoke
+
+# Живой smoke-запуск: оба бота поднимаются на 60 секунд с реальными токенами
+# (SQLite) — проверяем старт, подключение polling и отсутствие падений.
+# Запуск вручную: Actions → smoke → Run workflow.
+on:
+  workflow_dispatch:
+
+jobs:
+  boot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Установка зависимостей
+        run: pip install -r requirements.txt
+      - name: Старт бота (60 c) + воркера (один проход)
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ADMIN_BOT_TOKEN: ${{ secrets.ADMIN_BOT_TOKEN }}
+          WORKER_INTERVAL_MIN: "999"
+          HIRIFY_ENABLED: "false"
+        run: |
+          set -e
+          timeout -s INT 60 python -m app.runner &
+          RUNNER_PID=$!
+          sleep 20
+          # воркер делает один проход по каналам и завершается интервалом
+          timeout -s INT 40 python -m worker.main &
+          WORKER_PID=$!
+          wait $RUNNER_PID || (code=$?; if [ $code -ne 124 ] && [ $code -ne 0 ]; then exit $code; fi)
+          wait $WORKER_PID || (code=$?; if [ $code -ne 124 ] && [ $code -ne 0 ]; then exit $code; fi)
+          echo "SMOKE OK: оба сервиса прожили отведённое время без падений"

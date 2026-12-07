@@ -1,0 +1,217 @@
+"""Воркер OpenToWork: парсинг ТГ-каналов + hirify + уборка старых вакансий.
+
+Отдельный сервис (второй контейнер Railway): в Telegram не ходит, только
+пишет в общую БД. Бот-сервис забирает из очереди `pending` и показывает
+админу в предложке.
+
+Запуск: python -m worker.main
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app import repo
+from app.config import Config, load_config
+from app.db import init_db, make_engine, make_session_factory
+from app.parsing import looks_russian
+from app.textparse import looks_like_vacancy, parse_vacancy_text
+from app.tg_channels import ChannelClient
+from worker.hirify import (
+    Card, HirifyClient, HirifyError, HirifyNoFreeContacts,
+    HirifySessionExpired, card_to_parsed, worth_taking,
+)
+
+log = logging.getLogger("otw.worker")
+
+# Разделы каталога hirify → параметры публичного GET /api/vacancies
+HIRIFY_FEED_PARAMS = {
+    "remote": "work_format=remote",
+    "crypto": "search=crypto",
+    "global": "worldwide_remote=true",
+    "all": "",
+}
+
+
+def _parse_iso(raw: str) -> datetime | None:
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+class Worker:
+    def __init__(self, cfg: Config, channel_pause: float = 2.0) -> None:
+        self.cfg = cfg
+        self.engine = make_engine(cfg.database_url)
+        self.sessions = make_session_factory(self.engine)
+        self.channels = ChannelClient()
+        self.channel_pause = channel_pause
+        self._last_cleanup: datetime | None = None
+        self._hirify: HirifyClient | None = None
+
+    async def start(self) -> None:
+        await init_db(self.engine)
+        log.info("Воркер запущен: интервал %d мин, TTL вакансий %d дней",
+                 self.cfg.worker_interval_min, self.cfg.vacancy_ttl_days)
+        while True:
+            try:
+                await self.run_once()
+            except Exception:  # noqa: BLE001 — воркер не умирает от одного прохода
+                log.exception("Проход воркера упал — продолжаю по расписанию")
+            await asyncio.sleep(self.cfg.worker_interval_min * 60)
+
+    async def stop(self) -> None:
+        await self.channels.close()
+        if self._hirify:
+            await self._hirify.close()
+        await self.engine.dispose()
+
+    # ------------------------------------------------------------ проходы
+
+    async def run_once(self) -> None:
+        async with self.sessions() as s:
+            await self.channels_pass(s)
+            if self.cfg.hirify_enabled and (self.cfg.hirify_cookie or self.cfg.hirify_password):
+                await self.hirify_pass(s)
+            await self.cleanup_pass(s)
+            await s.commit()
+
+    async def channels_pass(self, s: AsyncSession) -> None:
+        """Новые посты включённых каналов → pending-вакансии с контактами."""
+        fresh_border = datetime.now(timezone.utc) - timedelta(days=self.cfg.channel_fresh_days)
+        for ch in await repo.list_channels(s, enabled=True):
+            try:
+                posts = await self.channels.fetch_posts(ch.name)
+            except Exception as e:  # noqa: BLE001
+                log.warning("Канал %s не прочитан: %s", ch.name, e)
+                continue
+            new_posts = [p for p in posts if p["id"] > (ch.last_post_id or 0)]
+            inserted = 0
+            for post in new_posts:
+                created = _parse_iso(post.get("created_at", ""))
+                if created and created < fresh_border:
+                    continue  # старьё: окно свежести
+                if not looks_like_vacancy(post.get("text", "")):
+                    continue
+                if not looks_russian(post.get("text", "")):
+                    continue
+                pv = parse_vacancy_text(
+                    post["text"],
+                    source=f"channel:{ch.name}",
+                    external_id=f"tg:{ch.name}/{post['id']}",
+                    posted_at_iso=(post.get("created_at") or "")[:19],
+                )
+                if not pv.has_direct_contact:
+                    continue  # прямой контакт рекрутера — обязательное требование
+                if await repo.insert_parsed_vacancy(s, pv):
+                    inserted += 1
+            if new_posts:
+                await repo.set_channel_cursor(s, ch.name, max(p["id"] for p in new_posts))
+            if inserted:
+                log.info("Канал %s: +%d вакансий в модерацию", ch.name, inserted)
+            if self.channel_pause:
+                await asyncio.sleep(self.channel_pause)  # пауза между каналами
+
+    async def hirify_pass(self, s: AsyncSession) -> None:
+        """Каталог hirify → только telegram-источники с бесплатными контактами."""
+        client = self._ensure_hirify()
+        cards: dict[int, Card] = {}
+        for feed in (self.cfg.hirify_feeds.split(",") or ["remote"]):
+            feed = feed.strip()
+            params = HIRIFY_FEED_PARAMS.get(feed, HIRIFY_FEED_PARAMS["remote"])
+            try:
+                for card in await client.fetch_catalog(params):
+                    cards[card.vacancy_id] = card
+            except Exception as e:  # noqa: BLE001
+                log.warning("Hirify: фид %s не прочитан: %s", feed, e)
+        log.info("Hirify: карточек в каталоге %d (все фиды)", len(cards))
+
+        inserted = skipped = 0
+        for card in cards.values():
+            if not worth_taking(card):
+                skipped += 1
+                continue
+            # дедуп: уже брали эту вакансию — детали не дёргаем повторно
+            if await repo.vacancy_exists(s, f"hirify:{card.vacancy_id}"):
+                continue
+            try:
+                detail = await client.fetch_detail(card.slug)
+                text = str(detail.get("clear_text") or detail.get("text") or "")
+                res = await client.fetch_contacts(card.slug)
+                if not res.contacts:
+                    skipped += 1
+                    continue
+                pv = card_to_parsed(card, text, res.contacts)
+                if await repo.insert_parsed_vacancy(s, pv):
+                    inserted += 1
+            except HirifyNoFreeContacts:
+                log.warning("Hirify: бесплатные контакты исчерпаны — остаток пропускаю")
+                break
+            except HirifySessionExpired:
+                log.warning("Hirify: сессия протухла — пробую перелогиниться")
+                if await self._relogin(client):
+                    continue  # следующая вакансия с новой сессией
+                break
+            except HirifyError as e:
+                log.warning("Hirify: вакансия %s пропущена: %s", card.slug, e)
+                continue
+            await asyncio.sleep(3.0)  # «человеческий» темп
+        if inserted:
+            log.info("Hirify: +%d вакансий в модерацию (пропущено %d)",
+                     inserted, skipped)
+
+    async def cleanup_pass(self, s: AsyncSession) -> None:
+        """Раз в сутки: вакансии старше TTL удаляются вместе с хвостами."""
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        if self._last_cleanup and (now - self._last_cleanup) < timedelta(hours=20):
+            return
+        removed = await repo.delete_expired_vacancies(s, self.cfg.vacancy_ttl_days)
+        self._last_cleanup = now
+        if removed:
+            log.info("Уборка: удалено %d вакансий старше %d дней",
+                     removed, self.cfg.vacancy_ttl_days)
+
+    # ------------------------------------------------------------ сессия hirify
+
+    def _ensure_hirify(self) -> HirifyClient:
+        if self._hirify is None:
+            self._hirify = HirifyClient(cookie=self.cfg.hirify_cookie)
+        return self._hirify
+
+    async def _relogin(self, client: HirifyClient) -> bool:
+        if not (self.cfg.hirify_email and self.cfg.hirify_password):
+            log.error("Hirify: сессия протухла, а кредов нет (HIRIFY_EMAIL/PASSWORD)")
+            return False
+        try:
+            cookie = await client.login(self.cfg.hirify_email, self.cfg.hirify_password)
+            log.info("Hirify: перелогин успешен (cookie %d симв.)", len(cookie))
+            return True
+        except HirifyError as e:
+            log.error("Hirify: перелогин не удался: %s", e)
+            return False
+
+
+async def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    cfg = load_config()
+    worker = Worker(cfg)
+    try:
+        await worker.start()
+    finally:
+        await worker.stop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

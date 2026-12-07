@@ -1,0 +1,541 @@
+"""Контур рекрутера: профиль, публикация вакансии, поиск кандидатов, избранное."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import zlib
+
+from aiogram import F, Router, html
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import CallbackQuery, Message
+
+from app import repo, texts
+from app.distribution import Ctx, send_candidate_card, send_cv
+from app.keyboards import (
+    REPORT_REASONS, format_kb, pager_kb, report_reasons_kb, search_filters_kb,
+    vac_level_kb,
+)
+from app.parsing import TGContact
+from app.roles import ROLES_BY_SLUG
+from app.textparse import parse_vacancy_text
+
+log = logging.getLogger("otw.recruiter")
+
+router = Router(name="recruiter")
+
+
+class RecW(StatesGroup):
+    name = State()
+    company = State()
+    about = State()
+    contact = State()
+
+
+class VacW(StatesGroup):
+    title = State()
+    company = State()
+    salary = State()
+    location = State()
+    format = State()
+    level = State()
+    desc = State()
+    contact = State()
+    confirm = State()
+
+
+class Search(StatesGroup):
+    query = State()
+    results = State()
+
+
+# ---------------------------------------------------------------- профиль рекрутера
+
+
+@router.message(RecW.name, F.text)
+async def rec_name(m: Message, state: FSMContext):
+    await state.update_data(rec_name=m.text.strip()[:120])
+    await state.set_state(RecW.company)
+    await m.answer(texts.REC_COMPANY)
+
+
+@router.message(RecW.company, F.text)
+async def rec_company(m: Message, state: FSMContext):
+    text = (m.text or "").strip()
+    if text and not text.startswith("/skip"):
+        await state.update_data(rec_company=text[:120])
+    await state.set_state(RecW.about)
+    await m.answer(texts.REC_ABOUT)
+
+
+@router.message(RecW.about, F.text)
+async def rec_about(m: Message, state: FSMContext):
+    text = (m.text or "").strip()
+    if text and not text.startswith("/skip"):
+        await state.update_data(rec_about=text[:2000])
+    await state.set_state(RecW.contact)
+    current = f"@{m.from_user.username}" if m.from_user.username else "—"
+    await m.answer(texts.REC_CONTACT.format(current=current))
+
+
+@router.message(RecW.contact, F.text)
+async def rec_contact(m: Message, state: FSMContext, session, ctx: Ctx):
+    contact = (m.text or "").strip()
+    if contact.startswith("/skip"):
+        contact = f"@{m.from_user.username}" if m.from_user.username else ""
+    if not contact:
+        await m.answer("Нужен контакт: @username, на который кандидаты будут писать.")
+        return
+    if not (contact.startswith("@") or contact.startswith("http")):
+        contact = "@" + contact.lstrip("@")
+    data = await state.get_data()
+    await repo.set_recruiter(
+        session, m.from_user.id,
+        display_name=data.get("rec_name", ""),
+        company=data.get("rec_company", ""),
+        about=data.get("rec_about", ""),
+        contact=contact[:120])
+    await state.clear()
+    await m.answer(texts.REC_DONE)
+
+
+# ---------------------------------------------------------------- публикация вакансии
+
+
+@router.message(Command("post"))
+async def cmd_post(m: Message, state: FSMContext, session):
+    rec = await repo.get_recruiter(session, m.from_user.id)
+    if not rec:
+        await state.set_state(RecW.name)
+        await m.answer("Сначала короткий профиль рекрутера.\n\n" + texts.REC_NAME)
+        return
+    await state.set_state(VacW.title)
+    await m.answer(texts.VAC_TITLE)
+
+
+@router.message(VacW.title, F.text)
+async def vac_title(m: Message, state: FSMContext):
+    await state.update_data(v_title=m.text.strip()[:200])
+    await state.set_state(VacW.company)
+    await m.answer(texts.VAC_COMPANY)
+
+
+@router.message(VacW.company, F.text)
+async def vac_company(m: Message, state: FSMContext):
+    text = (m.text or "").strip()
+    if text and not text.startswith("/skip"):
+        await state.update_data(v_company=text[:120])
+    await state.set_state(VacW.salary)
+    await m.answer(texts.VAC_SALARY)
+
+
+@router.message(VacW.salary, F.text)
+async def vac_salary(m: Message, state: FSMContext):
+    text = (m.text or "").strip()
+    if text and not text.startswith("/skip"):
+        await state.update_data(v_salary=text[:120])
+    await state.set_state(VacW.location)
+    await m.answer(texts.VAC_LOCATION)
+
+
+@router.message(VacW.location, F.text)
+async def vac_location(m: Message, state: FSMContext):
+    text = (m.text or "").strip()
+    if text and not text.startswith("/skip"):
+        await state.update_data(v_location=text[:120])
+    await state.set_state(VacW.format)
+    await m.answer(texts.VAC_FORMAT, reply_markup=format_kb())
+
+
+@router.callback_query(VacW.format, F.data.startswith("vfm:"))
+async def vac_format(cb: CallbackQuery, state: FSMContext):
+    fmt = cb.data.split(":")[1]
+    if fmt != "skip":
+        await state.update_data(v_format=fmt)
+    await state.set_state(VacW.level)
+    await cb.answer()
+    await cb.message.answer(texts.VAC_LEVEL, reply_markup=vac_level_kb())
+
+
+@router.callback_query(VacW.level, F.data.startswith("vlv:"))
+async def vac_level(cb: CallbackQuery, state: FSMContext):
+    grade = cb.data.split(":")[1]
+    if grade != "skip":
+        await state.update_data(v_grade=grade)
+    await state.set_state(VacW.desc)
+    await cb.answer()
+    await cb.message.answer(texts.VAC_DESC)
+
+
+@router.message(VacW.desc, F.text)
+async def vac_desc(m: Message, state: FSMContext, session):
+    if len(m.text.strip()) < 100:
+        await m.answer("Описание слишком короткое — кандидаты хотят подробностей "
+                       "(минимум 100 символов).")
+        return
+    rec = await repo.get_recruiter(session, m.from_user.id)
+    data = await state.get_data()
+    data["v_desc"] = m.text.strip()[:6000]
+    await state.set_data(data)
+    await state.set_state(VacW.contact)
+    await m.answer(texts.VAC_CONTACT.format(current=rec.contact if rec else "—"))
+
+
+@router.message(VacW.contact, F.text)
+async def vac_contact(m: Message, state: FSMContext, session):
+    contact = (m.text or "").strip()
+    rec = await repo.get_recruiter(session, m.from_user.id)
+    if contact.startswith("/skip"):
+        contact = rec.contact if rec else ""
+    if not contact:
+        await m.answer("Нужен контакт для откликов (@username).")
+        return
+    if not (contact.startswith("@") or contact.startswith("http")):
+        contact = "@" + contact.lstrip("@")
+    data = await state.get_data()
+    data["v_contact"] = contact[:120]
+    await state.set_data(data)
+    await state.clear()
+    await _submit_vacancy(m, session, m.from_user.id, data)
+
+
+async def _submit_vacancy(m: Message, session, user_id: int, data: dict):
+    """Сборка вакансии рекрутера и постановка в очередь модерации."""
+    digest = zlib.crc32(
+        f"{data.get('v_title', '')}{data.get('v_desc', '')}".encode("utf-8")) & 0xFFFFFFF
+    body = data.get("v_desc", "")
+    title = data.get("v_title", "")
+    lines = [title]
+    if data.get("v_company"):
+        lines.append(f"Компания: {data['v_company']}")
+    if data.get("v_salary"):
+        lines.append(f"Зарплата: {data['v_salary']}")
+    if data.get("v_location"):
+        lines.append(f"Локация: {data['v_location']}")
+    lines.append("")
+    lines.append(body)
+    lines.append("")
+    lines.append(f"Контакт: {data.get('v_contact', '')}")
+
+    pv = parse_vacancy_text(
+        "\n".join(lines),
+        source="recruiter",
+        external_id=f"recruiter:{user_id}:{digest:08x}",
+    )
+    pv.title = title
+    if data.get("v_company"):
+        pv.company = data["v_company"]
+    if data.get("v_format"):
+        pv.work_format = data["v_format"]
+    if data.get("v_grade"):
+        pv.grade = data["v_grade"]
+    if data.get("v_location"):
+        pv.location = data["v_location"]
+    pv.contacts = [TGContact("username", data.get("v_contact", "").lstrip("@"),
+                              data.get("v_contact", ""),
+                              f"https://t.me/{data.get('v_contact', '').lstrip('@')}")]
+    v = await repo.insert_parsed_vacancy(session, pv)
+    if v:
+        v.author_user_id = user_id
+        await session.flush()
+        await m.answer(texts.VAC_SUBMITTED)
+    else:
+        await m.answer("Такая вакансия уже отправлена ранее.")
+
+
+# ---------------------------------------------------------------- мои вакансии
+
+
+@router.message(Command("myvacancies"))
+@router.callback_query(F.data == "myvac:open")
+async def my_vacancies(event, session):
+    from sqlalchemy import select
+    from app.models import Vacancy
+
+    m = event.message if isinstance(event, CallbackQuery) else event
+    if isinstance(event, CallbackQuery):
+        await event.answer()
+    q = (select(Vacancy).where(Vacancy.author_user_id == event.from_user.id)
+         .order_by(Vacancy.created_at.desc()).limit(10))
+    rows = list(await session.scalars(q))
+    if not rows:
+        await m.answer(texts.MYVAC_EMPTY)
+        return
+    status_map = {"pending": "⏳ на модерации", "approved": "✅ опубликована",
+                  "rejected": "❌ отклонена"}
+    lines = ["📂 <b>Мои вакансии</b>\n"]
+    for v in rows:
+        lines.append(f"• {html.quote(v.title[:60])} — {status_map.get(v.status, v.status)}")
+    await m.answer("\n".join(lines))
+
+
+# ---------------------------------------------------------------- поиск кандидатов
+
+
+@router.message(Command("search"))
+async def cmd_search(m: Message, state: FSMContext, session):
+    rec = await repo.get_recruiter(session, m.from_user.id)
+    if not rec:
+        await state.set_state(RecW.name)
+        await m.answer("Поиск кандидатов доступен рекрутерам. Сначала короткий "
+                       "профиль.\n\n" + texts.REC_NAME)
+        return
+    await state.set_state(Search.query)
+    await state.update_data(f_role="", f_level="", f_photo=False)
+    await m.answer(texts.SEARCH_ASK, reply_markup=search_filters_kb())
+
+
+@router.callback_query(F.data == "search:start")
+async def search_start(cb: CallbackQuery, state: FSMContext, session):
+    await cb.answer()
+    rec = await repo.get_recruiter(session, cb.from_user.id)
+    if not rec:
+        await state.set_state(RecW.name)
+        await cb.message.answer("Поиск кандидатов доступен рекрутерам. Сначала "
+                                "короткий профиль.\n\n" + texts.REC_NAME)
+        return
+    await state.set_state(Search.query)
+    await state.update_data(f_role="", f_level="", f_photo=False)
+    await cb.message.answer(texts.SEARCH_ASK, reply_markup=search_filters_kb())
+
+
+@router.callback_query(Search.query, F.data.startswith("sf:"))
+async def search_filter(cb: CallbackQuery, state: FSMContext):
+    action = cb.data.split(":")[1]
+    data = await state.get_data()
+    if action == "photo":
+        data["f_photo"] = not data.get("f_photo", False)
+        await state.update_data(f_photo=data["f_photo"])
+        await cb.answer("Только с фото: " + ("да" if data["f_photo"] else "нет"))
+        return
+    if action == "reset":
+        await state.update_data(f_role="", f_level="", f_photo=False)
+        await cb.answer("Фильтры сброшены")
+        return
+    if action == "role":
+        await cb.answer()
+        await cb.message.answer(
+            "Выберите роль (внутри поиска фильтр один — повторный тап снимает):",
+            reply_markup=_single_roles_kb(data.get("f_role", "")))
+        return
+    await cb.answer()
+    await cb.message.answer(
+        "Выберите уровень:", reply_markup=_single_levels_kb(data.get("f_level", "")))
+
+
+def _single_roles_kb(selected: str):
+    from app.keyboards import _kb, cb as _cbb
+    from app.roles import ROLES
+    rows = []
+    row = []
+    for r in ROLES:
+        mark = "✓ " if r.slug == selected else ""
+        row.append(_cbb(mark + r.title, f"sfr:{r.slug}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return _kb(rows)
+
+
+def _single_levels_kb(selected: str):
+    from app.keyboards import _kb, cb as _cbb
+    from app.parsing import GRADE_TITLES
+    rows = []
+    row = []
+    for code, title in GRADE_TITLES.items():
+        mark = "✓ " if code == selected else ""
+        row.append(_cbb(mark + title, f"sfl:{code}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return _kb(rows)
+
+
+@router.callback_query(F.data.startswith("sfr:"))
+async def sf_role(cb: CallbackQuery, state: FSMContext):
+    slug = cb.data.split(":")[1]
+    data = await state.get_data()
+    current = data.get("f_role", "")
+    await state.update_data(f_role="" if current == slug else slug)
+    await cb.answer("Роль-фильтр: " + (ROLES_BY_SLUG[slug].title if slug != current else "снят"))
+    await cb.message.edit_reply_markup(reply_markup=_single_roles_kb(
+        "" if current == slug else slug))
+
+
+@router.callback_query(F.data.startswith("sfl:"))
+async def sf_level(cb: CallbackQuery, state: FSMContext):
+    code = cb.data.split(":")[1]
+    data = await state.get_data()
+    current = data.get("f_level", "")
+    await state.update_data(f_level="" if current == code else code)
+    await cb.answer()
+    await cb.message.edit_reply_markup(reply_markup=_single_levels_kb(
+        "" if current == code else code))
+
+
+@router.message(Search.query, F.text)
+async def search_run(m: Message, state: FSMContext, ctx: Ctx, session):
+    data = await state.get_data()
+    words = [w for w in (m.text or "").lower().replace(",", " ").split() if len(w) >= 2]
+    cands = await repo.search_candidates(
+        session, words,
+        role=data.get("f_role", ""),
+        level=data.get("f_level", ""),
+        only_photo=data.get("f_photo", False),
+        limit=100)
+    if not cands:
+        await m.answer(texts.SEARCH_EMPTY)
+        return
+    ids = [c.user_id for c in cands]
+    await state.set_state(Search.results)
+    await state.update_data(result_ids=ids, offset=0)
+    await _show_search_page(m, ctx, session, m.from_user.id, state, len(ids))
+
+
+async def _show_search_page(m: Message, ctx: Ctx, session, user_id: int,
+                            state: FSMContext, total: int):
+    data = await state.get_data()
+    ids: list[int] = data.get("result_ids", [])
+    offset: int = data.get("offset", 0)
+    page_ids = ids[offset:offset + ctx.cfg.search_page_size]
+    for cid in page_ids:
+        c = await repo.get_candidate(session, cid)
+        if c:
+            await send_candidate_card(ctx.bot, session, user_id, c, user_id)
+            await asyncio.sleep(ctx.cfg.send_delay)
+    if offset + ctx.cfg.search_page_size < total:
+        await m.answer(
+            f"Найдено анкет: {total}",
+            reply_markup=pager_kb("spg", offset, ctx.cfg.search_page_size, total))
+    else:
+        await m.answer(f"Найдено анкет: {total} — это всё. /search — новый поиск.")
+
+
+@router.callback_query(Search.results, F.data.startswith("spg:"))
+async def spg_page(cb: CallbackQuery, ctx: Ctx, session, state: FSMContext):
+    offset = int(cb.data.split(":")[1])
+    data = await state.get_data()
+    ids: list[int] = data.get("result_ids", [])
+    await state.update_data(offset=offset)
+    await cb.answer()
+    await _show_search_page(cb.message, ctx, session, cb.from_user.id, state, len(ids))
+
+
+# ---------------------------------------------------------------- избранное
+
+
+@router.message(Command("favorites"))
+@router.callback_query(F.data.startswith("fav:"))
+async def favorites(event, ctx: Ctx, session, state: FSMContext):
+    m = event.message if isinstance(event, CallbackQuery) else event
+    offset = 0
+    if isinstance(event, CallbackQuery):
+        await event.answer()
+        offset = int(event.data.split(":")[1]) if ":" in event.data else 0
+    cands = await repo.my_favorites(session, event.from_user.id)
+    if not cands:
+        await m.answer(texts.FAVORITES_EMPTY)
+        return
+    await state.set_state(Search.results)  # пагинация избранного тем же состоянием
+    await state.update_data(result_ids=[c.user_id for c in cands], offset=offset)
+    page = cands[offset:offset + ctx.cfg.search_page_size]
+    for c in page:
+        await send_candidate_card(ctx.bot, session, event.from_user.id, c,
+                                  event.from_user.id)
+        await asyncio.sleep(ctx.cfg.send_delay)
+    if offset + ctx.cfg.search_page_size < len(cands):
+        await m.answer(
+            f"В избранном: {len(cands)}",
+            reply_markup=pager_kb("spg", offset, ctx.cfg.search_page_size, len(cands)))
+
+
+# ---------------------------------------------------------------- карточка кандидата: лайк / CV / репорт
+
+
+@router.callback_query(F.data.startswith("liker:"))
+async def like_resume(cb: CallbackQuery, ctx: Ctx, session):
+    cid = int(cb.data.split(":")[1])
+    cand = await repo.get_candidate(session, cid)
+    if cand is None:
+        await cb.answer("Анкета недоступна", show_alert=True)
+        return
+    liked, count = await repo.toggle_resume_like(session, cb.from_user.id, cid)
+    if liked:
+        # уведомление кандидату: «ваш профиль лайкнули»
+        rec = await repo.get_recruiter(session, cb.from_user.id)
+        who = (rec.display_name if rec and rec.display_name
+               else (cb.from_user.first_name or "Рекрутер"))
+        company = f" ({rec.company})" if rec and rec.company else ""
+        try:
+            await ctx.bot.send_message(
+                cid, texts.NOTIFY_RESUME_LIKE.format(
+                    who=html.quote(who), company=html.quote(company)),
+                parse_mode="HTML")
+        except Exception as e:  # noqa: BLE001 — кандидат мог заблокировать бота
+            log.debug("Уведомление о лайке не дошло: %s", e)
+    await cb.answer(f"❤️ {count}" if liked else "💔 Убрано из избранного")
+    await _edit_resume_kb(cb, ctx, session, cid, count, liked)
+
+
+@router.callback_query(F.data.startswith("cv:"))
+async def get_cv(cb: CallbackQuery, ctx: Ctx, session):
+    cid = int(cb.data.split(":")[1])
+    cand = await repo.get_candidate(session, cid)
+    if cand is None:
+        await cb.answer("Анкета недоступна", show_alert=True)
+        return
+    await cb.answer(texts.CV_SENT)
+    await send_cv(ctx.bot, session, cb.from_user.id, cand)
+
+
+@router.callback_query(F.data.startswith("report:r:"))
+async def repr_start(cb: CallbackQuery):
+    cid = int(cb.data.split(":")[2])
+    await cb.answer()
+    await cb.message.edit_reply_markup(reply_markup=report_reasons_kb("r", cid))
+
+
+@router.callback_query(F.data.startswith("repr:"))
+async def reprr_reason(cb: CallbackQuery, ctx: Ctx, session):
+    _, cid_s, code = cb.data.split(":", 2)
+    cid = int(cid_s)
+    reason = REPORT_REASONS.get(code, code)
+    await repo.add_resume_report(session, cb.from_user.id, cid, reason)
+    cand = await repo.get_candidate(session, cid)
+    await cb.answer(texts.REPORT_THANKS)
+    try:
+        await ctx.admin_bot.send_message(
+            ctx.cfg.admin_chat_id,
+            texts.ALERT_NEW_REPORT.format(
+                rid=cid, reporter=f"@{cb.from_user.username or cb.from_user.id}",
+                target="анкета кандидата",
+                reason=html.quote(reason),
+                card=f"<b>{html.quote(cand.display_name if cand else '')} — "
+                     f"{html.quote(cand.title if cand else '')}</b>"),
+            parse_mode="HTML")
+    except Exception as e:  # noqa: BLE001
+        log.warning("Алерт о репорте анкеты не ушёл: %s", e)
+
+
+async def _edit_resume_kb(cb: CallbackQuery, ctx: Ctx, session, cid: int,
+                          likes: int, liked: bool):
+    cand = await repo.get_candidate(session, cid)
+    if cand is None:
+        return
+    from app.keyboards import candidate_actions_kb
+    contact_url = ""
+    if cand.contact.startswith("@"):
+        contact_url = f"https://t.me/{cand.contact.lstrip('@')}"
+    elif cand.contact.startswith("http"):
+        contact_url = cand.contact
+    has_cv = bool(cand.cv_blob or cand.cv_file_id)
+    try:
+        await cb.message.edit_reply_markup(reply_markup=candidate_actions_kb(
+            cid, contact_url, likes, liked, has_cv))
+    except Exception:  # noqa: BLE001
+        pass

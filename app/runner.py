@@ -1,0 +1,164 @@
+"""Сервис бота OpenToWork: два бота (основной + предложка) + планировщики.
+
+Запуск: python -m app.runner
+
+Потоки обслуживания (все — asyncio-задачи в одном процессе):
+  · pump_moderation — каждые 20 с: pending-вакансии, не показанные админу,
+    уходят карточками в предложку с кнопками «Одобрить / Отклонить»;
+  · digests_tick — раз в минуту смотрит на часы: 10:00 МСК (07:00 UTC) —
+    ежедневный дайджест, понедельник — еженедельный;
+  · cleanup_tick — подстраховка уборки вакансий старше 3 недель
+    (основная уборка — в воркере).
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from datetime import datetime, timezone
+
+from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from aiogram.fsm.storage.memory import MemoryStorage
+
+from app import repo
+from app.adminbot import render_moderation_card, router as adminbot_router
+from app.config import load_config
+from app.db import init_db, make_engine, make_session_factory
+from app.distribution import Ctx, run_digests
+from app.gate import Gate
+from app.handlers.admin import router as admin_router
+from app.handlers.candidate import router as candidate_router
+from app.handlers.common import access_middleware, router as common_router
+from app.handlers.recruiter import router as recruiter_router
+from app.keyboards import moderation_kb
+from app.models import utcnow
+
+log = logging.getLogger("otw.runner")
+
+MODERATION_PUMP_SEC = 20
+TICK_SEC = 60
+
+
+def build_dispatcher(ctx: Ctx, gate: Gate) -> Dispatcher:
+    dp = Dispatcher(storage=MemoryStorage())
+    dp["ctx"] = ctx
+    dp["gate"] = gate
+    # порядок: админ → рекрутер → кандидат → общий (стейтные хендлеры в своих)
+    dp.include_router(admin_router)
+    dp.include_router(recruiter_router)
+    dp.include_router(candidate_router)
+    dp.include_router(common_router)
+    for observer in (dp.message, dp.callback_query):
+        observer.outer_middleware(access_middleware)
+    return dp
+
+
+def build_admin_dispatcher(ctx: Ctx) -> Dispatcher:
+    dp = Dispatcher(storage=MemoryStorage())
+    dp["ctx"] = ctx
+    dp.include_router(adminbot_router)
+    return dp
+
+
+async def pump_moderation(ctx: Ctx) -> None:
+    """pending-вакансии → карточки админу в предложку (одноразово)."""
+    while True:
+        try:
+            async with ctx.sessions() as s:
+                vacs = await repo.pending_unpushed(s, limit=10)
+                for v in vacs:
+                    text = await render_moderation_card(v)
+                    try:
+                        await ctx.admin_bot.send_message(
+                            ctx.cfg.admin_chat_id, text, parse_mode="HTML",
+                            disable_web_page_preview=True,
+                            reply_markup=moderation_kb(v.id))
+                        v.pushed_at = utcnow()
+                    except Exception as e:  # noqa: BLE001 — не теряем остальные
+                        log.warning("Предложка: вакансия %s не ушла админу: %s", v.id, e)
+                await s.commit()
+        except Exception:  # noqa: BLE001 — насос не умирает
+            log.exception("Насос модерации споткнулся — продолжаю")
+        await asyncio.sleep(MODERATION_PUMP_SEC)
+
+
+async def schedulers_tick(ctx: Ctx) -> None:
+    """Минутный тик: дайджесты по расписанию + страховочная уборка."""
+    last_digest_day: str = ""
+    last_cleanup_day: str = ""
+    while True:
+        try:
+            now = datetime.now(timezone.utc)
+            # дайджесты — в digest_hour_msk по Москве (UTC+3); еженедельный —
+            # строго по своему дню недели (weekly_weekday, 0=пн)
+            msk_hour = (now.hour + 3) % 24
+            due_hour = msk_hour == ctx.cfg.digest_hour_msk
+            today = now.strftime("%Y-%m-%d")
+            if due_hour and last_digest_day != today:
+                last_digest_day = today
+                report = await run_digests(
+                    ctx, weekly=now.weekday() == ctx.cfg.weekly_weekday)
+                log.info("Дайджесты: %s", report)
+            # страховочная уборка (основная — воркер; здесь — на случай его простоя)
+            if last_cleanup_day != today and now.hour == 12:
+                last_cleanup_day = today
+                async with ctx.sessions() as s:
+                    removed = await repo.delete_expired_vacancies(
+                        s, ctx.cfg.vacancy_ttl_days)
+                    await s.commit()
+                if removed:
+                    log.info("Уборка (бот): удалено %d старых вакансий", removed)
+        except Exception:  # noqa: BLE001
+            log.exception("Тик планировщика споткнулся — продолжаю")
+        await asyncio.sleep(TICK_SEC)
+
+
+async def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    cfg = load_config()
+    if not cfg.bot_token or not cfg.admin_bot_token:
+        raise SystemExit("Нужны BOT_TOKEN и ADMIN_BOT_TOKEN (см. .env.example)")
+
+    engine = make_engine(cfg.database_url)
+    await init_db(engine)
+    sessions = make_session_factory(engine)
+
+    bot = Bot(cfg.bot_token,
+              default=DefaultBotProperties(parse_mode="HTML"))
+    admin_bot = Bot(cfg.admin_bot_token,
+                    default=DefaultBotProperties(parse_mode="HTML"))
+    ctx = Ctx(cfg=cfg, sessions=sessions, bot=bot, admin_bot=admin_bot)
+    gate = Gate(cfg.gate_channel, cfg.gate_chat, cfg.gate_cache_sec)
+
+    dp = build_dispatcher(ctx, gate)
+    adp = build_admin_dispatcher(ctx)
+
+    me = await bot.me()
+    log.info("Основной бот: @%s", me.username)
+    ame = await admin_bot.me()
+    log.info("Предложка: @%s", ame.username)
+    log.info("Админ-чат модерации: %s", cfg.admin_chat_id)
+
+    pump = asyncio.create_task(pump_moderation(ctx))
+    tick = asyncio.create_task(schedulers_tick(ctx))
+    try:
+        await asyncio.gather(
+            dp.start_polling(bot),
+            adp.start_polling(admin_bot),
+        )
+    finally:
+        pump.cancel()
+        tick.cancel()
+        for t in (pump, tick):
+            with contextlib.suppress(asyncio.CancelledError):
+                await t
+        await bot.session.close()
+        await admin_bot.session.close()
+        await engine.dispose()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

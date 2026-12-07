@@ -1,0 +1,305 @@
+"""Разбор свободного текста вакансии → ParsedVacancy (посты каналов, ввод рекрутера).
+
+Портировано из проекта А (textparse.py): заголовок/компания/зарплата/грейд/
+формат/скиллы/контакты из как-угодно отформатированного текста. Никогда не
+бросает исключение по содержимому.
+"""
+from __future__ import annotations
+
+import re
+import zlib
+from datetime import date
+
+from .parsing import (
+    MENTION_BLOCKLIST, MENTION_RE, TELEGRAM_LINK_RE,
+    TG_RESOLVE_RE, TG_SERVICE_PATHS, TG_USER_RE, TGContact, ParsedVacancy,
+    detect_grade, detect_work_format, is_counter_line,
+    list_items_after, parse_salary,
+)
+
+# ---------------------------------------------------------------- заголовок
+
+_LABEL_RE = {
+    "title": re.compile(r"(?i)^\s*(?:должность|позиция|вакансия|title|position|role)\s*[::]\s*(.+)$"),
+    "company": re.compile(r"(?i)^\s*(?:компания|работодатель|company|employer|от\s+компании)\s*[::]\s*(.+)$"),
+    "location": re.compile(r"(?i)^\s*(?:📍|🌍|🗺)?\s*(?:локация|город|место|location|city|place)\s*[::]\s*(.+)$"),
+}
+_COMPANY_INLINE_RE = re.compile(r"(?i)(?:в|от)\s+компани[июя]\s+([A-Za-zА-Яа-яЁё0-9&.\- ]{2,40})")
+_HEADER_SPLIT_RE = re.compile(r"\s*(?:\||@|—|–|·)\s*")
+_TITLE_STOP_RE = re.compile(
+    r"(?i)\d|remote|удал|офис|гибрид|hybrid| onsite|зарплат|salary|удалённ")
+_MD_TITLE_RE = re.compile(r"^(?:\*{2}(?P<b>[^*]+?)\*{2}|#{1,4}\s+(?P<h>.+?))\s*(?P<rest>.*)$")
+
+_EMPLOYMENT_TOKENS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"(?i)\b(?:full[-\s]?time|полн\w*\s+занят\w*|fulltime)\b"), "Full-time"),
+    (re.compile(r"(?i)\b(?:part[-\s]?time|частичн\w*\s+занят\w*|parttime)\b"), "Part-time"),
+    (re.compile(r"(?i)\b(?:contract|контракт\w*|подряд)\b"), "Contract"),
+    (re.compile(r"(?i)\b(?:internship|стажировка)\b"), "Internship"),
+]
+
+# ---------------------------------------------------------------- скиллы
+
+_SKILLS: list[str] = [
+    "solidity", "vyper", "rust", "golang", "foundry", "hardhat",
+    "ethers.js", "web3.js", "evm", "solana", "polygon", "arbitrum",
+    "defi", "dao", "nft", "dex", "cex", "tron", "ton",
+    "smart contracts", "tokenomics", "trading", "market making", "quant",
+    "python", "javascript", "typescript", "react", "vue", "next.js", "node.js",
+    "nestjs", "express", "fastapi", "django", "flask", "php", "laravel",
+    "java", "kotlin", "swift", "flutter", "react native", "c#", "c++", "go",
+    "postgres", "postgresql", "mysql", "mongodb", "redis", "kafka", "rabbitmq",
+    "grpc", "graphql", "docker", "kubernetes", "terraform", "aws", "gcp",
+    "azure", "ci/cd", "linux", "bash", "nginx",
+    "devops", "sre", "qa", "selenium", "playwright", "cypress",
+    "ml", "pytorch", "tensorflow", "figma", "css", "html", "unity",
+    "analytics", "bi", "tableau", "power bi", "sql", "1c",
+]
+_SKILL_RE = {s: re.compile(rf"(?i)(?<![\w#+]){re.escape(s)}(?![\w#+])") for s in _SKILLS}
+_HASHTAG_RE = re.compile(r"(?<!\w)#([a-zA-Zа-яА-ЯёЁ][\w-]{1,30})")
+
+
+def _extract_skills(text: str, title: str) -> list[str]:
+    found: list[tuple[int, str]] = []
+    for skill, rx in _SKILL_RE.items():
+        m = rx.search(title) or rx.search(text)
+        if m:
+            found.append((m.start(), skill))
+    for m in _HASHTAG_RE.finditer(text):
+        tag = m.group(1)
+        if len(tag) >= 3 and tag.lower() not in {"вакансия", "работа", "job", "hiring"}:
+            found.append((m.start(), tag))
+    found.sort(key=lambda p: p[0])
+    out: list[str] = []
+    seen: set[str] = set()
+    for _, s in found:
+        k = s.lower()
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(s)
+        if len(out) >= 10:
+            break
+    return out
+
+
+# ---------------------------------------------------------------- контакты
+
+
+def collect_contacts(text: str, *, blocklist: frozenset[str] = frozenset()) -> list[TGContact]:
+    """TG-контакты из текста: t.me/ссылки, tg://…, @упоминания (приоритет: ссылки)."""
+    contacts: list[TGContact] = []
+    seen: set[str] = set()
+
+    def _add(c: TGContact) -> None:
+        key = f"{c.kind}:{c.value.lower()}"
+        if key in seen:
+            return
+        seen.add(key)
+        contacts.append(c)
+
+    for m in TG_RESOLVE_RE.finditer(text):
+        u = m.group(1).strip().lstrip("@")
+        if u.lower() in MENTION_BLOCKLIST or u.lower() in blocklist:
+            continue
+        _add(TGContact("username", u, f"@{u}", f"https://t.me/{u}", "body"))
+
+    for m in TG_USER_RE.finditer(text):
+        uid = m.group(1)
+        _add(TGContact("user_id", uid, f"tg://user?id={uid}", f"tg://user?id={uid}", "body"))
+
+    for m in TELEGRAM_LINK_RE.finditer(text):
+        username = m.group(1).strip().lstrip("@")
+        rest = (m.group(2) or "").strip()
+        low = username.lower()
+        if low in TG_SERVICE_PATHS or low in MENTION_BLOCKLIST or low in blocklist:
+            continue
+        if username.startswith("+"):
+            continue
+        if rest:  # t.me/channel/123 — пост в канале
+            _add(TGContact("channel", username + rest, f"{username}{rest}",
+                           f"https://t.me/{username}{rest}", "body"))
+        else:
+            _add(TGContact("username", username, f"@{username}", f"https://t.me/{username}", "body"))
+
+    for m in MENTION_RE.finditer(text):
+        u = m.group(1).strip().lstrip("@")
+        low = u.lower()
+        if low in MENTION_BLOCKLIST or low in TG_SERVICE_PATHS or low in blocklist or len(u) < 4:
+            continue
+        _add(TGContact("username", u, f"@{u}", f"https://t.me/{u}", "mention"))
+
+    return contacts
+
+
+# ---------------------------------------------------------------- сборка
+
+
+def _clean_lines(text: str) -> list[str]:
+    out: list[str] = []
+    for ln in text.splitlines():
+        ln = re.sub(r"\*{1,2}(.+?)\*{1,2}", r"\1", ln)
+        ln = re.sub(r"(?<=\s)_{1,2}(\S(?:[^_]*?\S)?)_{1,2}(?=\s|$)", r"\1", ln)
+        ln = ln.rstrip()
+        if ln or (out and out[-1] != ""):
+            out.append(ln)
+    while out and out[-1] == "":
+        out.pop()
+    return out
+
+
+def _is_header_like(line: str) -> bool:
+    s = line.strip()
+    return 0 < len(s) <= 90 and not re.search(r"[.!?](\s|$)", s[:-1] or s)
+
+
+def _split_title_company(header: str) -> tuple[str, str]:
+    parts = [p.strip() for p in _HEADER_SPLIT_RE.split(header) if p.strip()]
+    if len(parts) >= 2 and not _TITLE_STOP_RE.search(parts[1]) and len(parts[1]) <= 40:
+        return parts[0], parts[1]
+    return header, ""
+
+
+def parse_vacancy_text(
+    text: str,
+    *,
+    source: str = "manual",
+    external_id: str = "",
+    posted_at_iso: str = "",
+) -> ParsedVacancy:
+    """Собирает ParsedVacancy из произвольного текста. Не бросает исключений."""
+    lines = _clean_lines(text)
+    body = "\n".join(lines)
+    title, company, location = "", "", ""
+    desc_lines = list(lines)
+
+    # 1) явные метки «Поле: значение»
+    for key, rx in _LABEL_RE.items():
+        for i, ln in enumerate(desc_lines):
+            m = rx.match(ln)
+            if not m:
+                continue
+            val = m.group(1).strip()[:60]
+            if key == "title" and not title:
+                title = val
+            elif key == "company" and not company:
+                company = val
+            elif key == "location" and not location:
+                location = val
+            desc_lines[i] = ""
+            break
+
+    # 2) маркдаун-заголовок в исходной первой строке
+    if not title:
+        first_raw = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+        m = _MD_TITLE_RE.match(first_raw)
+        if m:
+            title = (m.group("b") or m.group("h") or "").strip()[:90]
+            rest = (m.group("rest") or "").strip()
+            for i, ln in enumerate(desc_lines):
+                if ln.strip():
+                    desc_lines[i] = rest
+                    break
+
+    # 2б) заголовок из первой содержательной строки (счётчики канала пропускаем)
+    if not title and desc_lines:
+        for i, ln in enumerate(desc_lines):
+            if not ln.strip():
+                continue
+            if is_counter_line(ln):
+                desc_lines[i] = ""
+                continue
+            if _is_header_like(ln):
+                t, c = _split_title_company(ln)
+                title, company = t or title, c or company
+                desc_lines[i] = ""
+                if title.endswith(":"):
+                    extra = list_items_after(desc_lines, i + 1)
+                    if extra:
+                        title = title.rstrip(": ") + ": " + extra
+            break
+
+    # 3) «в компанию X» внутри текста
+    if not company:
+        m = _COMPANY_INLINE_RE.search(body)
+        if m:
+            company = m.group(1).strip().rstrip(",.")[:40]
+
+    if not title:
+        first = next((ln for ln in lines if ln.strip() and not is_counter_line(ln)), "")
+        title = first.strip()[:60].rstrip(" ,;:-|") or "Вакансия"
+
+    grade = detect_grade(body, title)
+    employment = ""
+    for rx, canon in _EMPLOYMENT_TOKENS:
+        if rx.search(body):
+            employment = canon
+            break
+
+    description = "\n".join(desc_lines).strip() or body.strip()
+    contacts = collect_contacts(body)
+    digest = zlib.crc32(body.encode("utf-8")) & 0xFFFFFFF
+
+    return ParsedVacancy(
+        source=source,
+        external_id=external_id or f"manual:{digest:08x}",
+        title=title.strip()[:90],
+        company=company.strip()[:40],
+        salary=parse_salary(body),
+        work_format=detect_work_format(body),
+        employment=employment,
+        grade=grade,
+        location=location[:60],
+        description=description,
+        skills=_extract_skills(body, title),
+        contacts=contacts,
+        posted_at_iso=posted_at_iso or date.today().isoformat(),
+    )
+
+
+# ---------------------------------------------------------------- авто-детект
+
+_ROLE_WORDS = re.compile(
+    r"(?i)\b(?:"
+    r"engineer|developer|manager|designer|analyst|architect|consultant|"
+    r"specialist|administrator|coordinator|recruiter|mentor|"
+    r"qa|devops|sre|intern|junior|middle|senior|lead|principal|"
+    r"инженер|разработчик|менеджер|дизайнер|аналитик|архитектор|специалист|"
+    r"администратор|координатор|консультант|наставник|рекрутер|директор|"
+    r"руководитель|должность|вакан(?:сия|ции)|position|vacancy|hiring"
+    r")\b")
+_FORMAT_WORDS = re.compile(r"(?i)(удал[её]нн|гибрид|офис|remote|hybrid|onsite|on-site)")
+_LABEL_WORDS = re.compile(
+    r"(?i)(должность|position|компани[ия]|company|зарплата|salary|вилка|зп\b|"
+    r"доход|опыт\s|experience|стек|stack|навыки|обязанности|требования|условия|"
+    r"оформление|график|занятость)")
+_SEEKER_WORDS = re.compile(
+    r"(?i)\b(?:ищу\s+(?:работу|вакансию|проект)|(?:мо[её]|сво[её])\s+резюме|"
+    r"резюме\s+(?:в|ниже)|my\s+(?:cv|resume)|"
+    r"рассматриваю\s+(?:вакансии|предложения)|open\s+to\s+work)\b")
+AUTOCARD_MIN_CHARS = 80
+
+
+def looks_like_vacancy(text: str) -> bool:
+    """Похоже ли сообщение на вакансию (для авто-детекта постов каналов).
+
+    Порог — 3 маяка, зарплата и TG-контакт весят по 2.
+    """
+    if not text:
+        return False
+    body = text.strip()
+    if len(body) < AUTOCARD_MIN_CHARS:
+        return False
+    if _SEEKER_WORDS.search(body):
+        return False
+    score = 0
+    if parse_salary(body):
+        score += 2
+    if MENTION_RE.search(body) or TELEGRAM_LINK_RE.search(body):
+        score += 2
+    if _ROLE_WORDS.search(body):
+        score += 1
+    if _FORMAT_WORDS.search(body):
+        score += 1
+    if _LABEL_WORDS.search(body):
+        score += 1
+    return score >= 3

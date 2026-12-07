@@ -1,0 +1,44 @@
+# Локальный запуск полного стека: PostgreSQL + бот + воркер.
+#   docker compose up --build
+# Секреты берутся из .env (см. .env.example).
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: otw
+      POSTGRES_PASSWORD: otw
+      POSTGRES_DB: opentowork
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U otw -d opentowork"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  bot:
+    build: .
+    command: python -m app.runner
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://otw:otw@postgres:5432/opentowork
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    build: .
+    command: python -m worker.main
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://otw:otw@postgres:5432/opentowork
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:

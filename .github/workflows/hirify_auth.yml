@@ -1,0 +1,28 @@
+name: hirify-auth
+
+# Регистрация аккаунта hirify.me (email-OTP) и запись сессии в секреты.
+# Запускается вручную ПОСЛЕ задания секретов PAT_TOKEN (+ REG_EMAIL/
+# REG_MAILTOKEN при необходимости). Воркер после этого получает
+# HIRIFY_EMAIL/HIRIFY_PASSWORD/HIRIFY_COOKIE автоматически.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 5 2 * *"   # ежемесячно 2-го числа: свежая регистрация
+
+jobs:
+  register:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Установка зависимостей
+        run: pip install -r requirements.txt pynacl
+      - name: Регистрация аккаунта hirify.me + cookie в секреты
+        env:
+          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
+          REG_EMAIL: ${{ secrets.REG_EMAIL }}
+          REG_MAILTOKEN: ${{ secrets.REG_MAILTOKEN }}
+        run: python tools/register_hirify.py

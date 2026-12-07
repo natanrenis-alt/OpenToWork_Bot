@@ -1,0 +1,22 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# --- Локальные данные и секреты ---
+.env
+.env.*
+!.env.example
+data/
+*.db
+*.sqlite3
+
+# --- IDE/OS ---
+.idea/
+.vscode/
+.DS_Store

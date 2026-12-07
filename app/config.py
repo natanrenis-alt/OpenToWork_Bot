@@ -1,0 +1,135 @@
+"""Конфигурация OpenToWork (проект X) из переменных окружения.
+
+Переменные читаются один раз при старте сервиса (бот или воркер). Все
+значения имеют безопасные дефолты для локальной разработки и тестов:
+SQLite в ./data, без токенов (тесты ходят в моки, а не в Telegram).
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+try:  # .env рядом с проектом — удобно для локального запуска
+    from dotenv import load_dotenv
+
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+except ImportError:  # pragma: no cover - dotenv обязателен в requirements
+    pass
+
+
+def _env(key: str, default: str = "") -> str:
+    return (os.getenv(key, default) or "").strip()
+
+
+def _env_int(key: str, default: int) -> int:
+    raw = _env(key)
+    try:
+        return int(raw) if raw else default
+    except ValueError:
+        return default
+
+
+def _env_float(key: str, default: float) -> float:
+    raw = _env(key)
+    try:
+        return float(raw) if raw else default
+    except ValueError:
+        return default
+
+
+def _env_bool(key: str, default: bool) -> bool:
+    raw = _env(key).lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on", "да")
+
+
+# ---------------------------------------------------------------- каналы
+
+# Стартовый список ТГ-каналов парсинга (проверены живыми 08.12.2026:
+# свежие посты, вакансии на русском с прямым контактом). Управляется
+# админом на лету: /add_channel, /del_channel — эта строка лишь seed.
+SEED_CHANNELS: tuple[str, ...] = (
+    # ядро iGaming / гемблинг / беттинг (из проекта А, обкатаны)
+    "cpa_people", "opento_igaming", "IT_iGaming", "betting_job",
+    "igaming_work", "igcwork", "HRCPAgram", "holder_job_devs",
+    "iGamingoffice", "gambling_vacancy", "roi_hunters",
+    # крипта / финтех
+    "cryptoheadhunter", "fintech_vacancy", "fintech_work", "workingincrypto",
+    # широкий IT / удалёнка (добавлены в проекте X)
+    "remote_job_ru", "jobs_in_it_remoute", "it_vakansii_jobs",
+    "remocate", "r2bwork",
+)
+
+
+def _env_db_url(default: str) -> str:
+    """DATABASE_URL с защитой: принимаем только postgres*/sqlite* схемы.
+
+    В некоторых окружениях (CI-песочницы) переменная занята чужим значением
+    вроде file:/path — такое игнорируем и сидим на дефолте.
+    """
+    raw = _env("DATABASE_URL")
+    if raw.startswith(("postgres://", "postgresql://", "postgresql+", "sqlite")):
+        return raw
+    return default
+
+
+@dataclass(frozen=True)
+class Config:
+    """Все настройки сервиса. frozen — конфиг меняется только рестартом."""
+
+    # --- Telegram ---
+    bot_token: str = field(default_factory=lambda: _env("BOT_TOKEN"))
+    admin_bot_token: str = field(default_factory=lambda: _env("ADMIN_BOT_TOKEN"))
+    # Telegram ID владельца (8111750343 — из проекта А) + кого добавят позже
+    admin_ids: tuple[int, ...] = field(default_factory=lambda: tuple(
+        int(x) for x in _env("ADMIN_IDS", "8111750343").replace(",", " ").split()
+        if x.strip().isdigit()
+    ))
+
+    # --- гейт подписки: канал + чат, без них бот не пускает ---
+    gate_channel: str = field(default_factory=lambda: _env("GATE_CHANNEL", "Gambleworkvac"))
+    gate_chat: str = field(default_factory=lambda: _env("GATE_CHAT", "gambleworkchat"))
+
+    # --- БД: PostgreSQL на Railway (DATABASE_URL), SQLite для локали/тестов ---
+    database_url: str = field(default_factory=lambda: _env_db_url(
+        "sqlite+aiosqlite:///./data/opentowork.db"))
+
+    # --- воркер ---
+    worker_interval_min: int = field(default_factory=lambda: _env_int("WORKER_INTERVAL_MIN", 15))
+    channel_fresh_days: int = field(default_factory=lambda: _env_int("CHANNEL_FRESH_DAYS", 7))
+    vacancy_ttl_days: int = field(default_factory=lambda: _env_int("VACANCY_TTL_DAYS", 21))
+    hirify_enabled: bool = field(default_factory=lambda: _env_bool("HIRIFY_ENABLED", True))
+
+    # --- hirify.me (аккаунт создаёт .github/workflows/hirify_auth.yml) ---
+    hirify_email: str = field(default_factory=lambda: _env("HIRIFY_EMAIL"))
+    hirify_password: str = field(default_factory=lambda: _env("HIRIFY_PASSWORD"))
+    hirify_cookie: str = field(default_factory=lambda: _env("HIRIFY_COOKIE"))
+    hirify_feeds: str = field(default_factory=lambda: _env(
+        "HIRIFY_FEEDS", "remote,crypto,global"))
+
+    # --- рассылки ---
+    send_delay: float = field(default_factory=lambda: _env_float("SEND_DELAY", 0.05))
+    broadcast_delay: float = field(default_factory=lambda: _env_float("BROADCAST_DELAY", 0.06))
+    digest_hour_msk: int = field(default_factory=lambda: _env_int("DIGEST_HOUR_MSK", 10))
+    weekly_weekday: int = field(default_factory=lambda: _env_int("WEEKLY_WEEKDAY", 0))  # 0=пн
+    digest_page_size: int = field(default_factory=lambda: _env_int("DIGEST_PAGE_SIZE", 10))
+    browse_page_size: int = field(default_factory=lambda: _env_int("BROWSE_PAGE_SIZE", 5))
+    search_page_size: int = field(default_factory=lambda: _env_int("SEARCH_PAGE_SIZE", 4))
+
+    # --- прочее ---
+    gate_cache_sec: int = field(default_factory=lambda: _env_int("GATE_CACHE_SEC", 300))
+    log_level: str = field(default_factory=lambda: _env("LOG_LEVEL", "INFO"))
+
+    @property
+    def admin_chat_id(self) -> int:
+        """Кому предложка шлёт карточки на модерацию — первый админ."""
+        return self.admin_ids[0] if self.admin_ids else 0
+
+    def is_admin(self, user_id: int) -> bool:
+        return user_id in self.admin_ids
+
+
+def load_config() -> Config:
+    return Config()
