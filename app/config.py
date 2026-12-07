@@ -121,6 +121,7 @@ class Config:
 
     # --- прочее ---
     gate_cache_sec: int = field(default_factory=lambda: _env_int("GATE_CACHE_SEC", 300))
+    gate_neg_cache_sec: int = field(default_factory=lambda: _env_int("GATE_NEG_CACHE_SEC", 10))
     log_level: str = field(default_factory=lambda: _env("LOG_LEVEL", "INFO"))
 
     @property

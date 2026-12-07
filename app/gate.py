@@ -1,9 +1,10 @@
 """Гейт подписки: без канала и чата бот не работает.
 
 Проверяем getChatMember для @Gambleworkvac и @gambleworkchat (бот должен
-быть админом в обоих — иначе Telegram не отдаёт статус). Результат кэш-
-ируется на GATE_CACHE_SEC секунд: кнопочные спам-нажатия не превращаются
-в очередь API-запросов.
+быть админом в обоих — иначе Telegram не отдаёт статус). Положительный
+результат кэшируется на GATE_CACHE_SEC (300 с), отрицательный — на
+GATE_NEG_CACHE_SEC (10 с): только что подписавшийся не ждёт 5 минут.
+Ошибка Telegram API в кэш не пишется вовсе.
 """
 from __future__ import annotations
 
@@ -16,22 +17,29 @@ from aiogram.exceptions import TelegramAPIError
 log = logging.getLogger("otw.gate")
 
 _OK_STATUSES = {"member", "administrator", "creator"}
+_ADMIN_STATUSES = {"administrator", "creator"}
 
 
 class Gate:
-    def __init__(self, channel: str, chat: str, cache_sec: int = 300) -> None:
+    def __init__(self, channel: str, chat: str, cache_sec: int = 300,
+                 neg_cache_sec: int = 10) -> None:
         self.channel = channel.lstrip("@")
         self.chat = chat.lstrip("@")
         self.cache_sec = cache_sec
+        self.neg_cache_sec = neg_cache_sec
         self._cache: dict[int, tuple[float, bool]] = {}
 
     async def check(self, bot: Bot, user_id: int) -> bool:
-        """Подписан ли пользователь на канал И чат. Ошибки API → последняя кэш-запись."""
+        """Подписан ли пользователь на канал И чат.
+
+        Положительный ответ живёт cache_sec, отрицательный — neg_cache_sec.
+        При ошибке API результат в кэш не пишется: возвращаем последнюю
+        положительную запись (если была), иначе False.
+        """
         hit = self._cache.get(user_id)
         now = time.monotonic()
-        if hit and now - hit[0] < self.cache_sec:
+        if hit and now - hit[0] < (self.cache_sec if hit[1] else self.neg_cache_sec):
             return hit[1]
-        ok = False
         try:
             for target in (f"@{self.channel}", f"@{self.chat}"):
                 member = await bot.get_chat_member(target, user_id)
@@ -41,11 +49,23 @@ class Gate:
                 ok = True
         except TelegramAPIError as e:
             log.warning("Гейт: get_chat_member упал (%s) — используем прошлый результат", e)
-            if hit:
-                return hit[1]
-            ok = False
+            return bool(hit and hit[1])
         self._cache[user_id] = (now, ok)
         return ok
 
     def invalidate(self, user_id: int) -> None:
         self._cache.pop(user_id, None)
+
+    async def self_check(self, bot: Bot) -> None:
+        """Бот должен быть админом в обоих чатах — иначе getChatMember не
+        отдаёт статусы участников и гейт всегда отвечает «не подписан»."""
+        for target in (f"@{self.channel}", f"@{self.chat}"):
+            try:
+                member = await bot.get_chat_member(target, bot.id)
+                ok = member.status in _ADMIN_STATUSES
+            except TelegramAPIError as e:
+                log.warning("Гейт: self_check для @%s упал: %s", target, e)
+                ok = False
+            if not ok:
+                log.error("Бот должен быть админом в @%s — иначе гейт подписки "
+                          "не работает", target.lstrip("@"))

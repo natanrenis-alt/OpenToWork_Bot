@@ -8,13 +8,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 
 from aiogram import F, Router, html
 from aiogram.filters import CommandStart
 from aiogram.types import CallbackQuery, Message
 
-from app import repo
+from app import repo, texts
 from app.cards import vacancy_card_html
 from app.distribution import Ctx, fanout_instant
 
@@ -59,57 +60,64 @@ async def moderate(cb: CallbackQuery, ctx: Ctx):
             await cb.answer("Уже решена ранее", show_alert=False)
             return
         await s.commit()
+    # текст карточки не перередактируем (было источником message is not modified
+    # и переполнения 4096) — снимаем кнопки и статус шлём отдельным сообщением
+    with contextlib.suppress(Exception):
+        await cb.message.edit_reply_markup(reply_markup=None)
     if verdict == "ok":
         await cb.answer("Одобрено — рассылаю кандидатам…")
-        # P0-6: колбэк не блокируется рассылкой на минуты — она в фоне
-        try:
-            base_text = cb.message.html_text
-        except Exception:  # noqa: BLE001 — неспособный к html_text объект
-            base_text = cb.message.text or ""
-        try:
-            await cb.message.edit_text(
-                base_text + "\n\n✅ <b>Одобрено</b> · рассылка кандидатам запущена",
-                parse_mode="HTML", reply_markup=None)
-        except Exception:  # noqa: BLE001 — старое сообщение могло уехать
-            pass
-        task = asyncio.create_task(
-            _fanout_and_report(ctx, vid, base_text,
-                               cb.message.chat.id, cb.message.message_id))
+        status_msg = await cb.message.reply(texts.MOD_APPROVED_RUNNING)
+        # колбэк не блокируется рассылкой на минуты — она в фоне
+        task = asyncio.create_task(_fanout_and_report(ctx, vid, status_msg))
         _BG_TASKS.add(task)
         task.add_done_callback(_BG_TASKS.discard)
     else:
         await cb.answer("Отклонено")
-        try:
-            await cb.message.edit_text(
-                cb.message.html_text + "\n\n❌ <b>Отклонено</b>",
-                parse_mode="HTML", reply_markup=None)
-        except Exception:  # noqa: BLE001
-            pass
+        with contextlib.suppress(Exception):
+            await cb.message.reply(texts.MOD_REJECTED)
 
 
-async def _fanout_and_report(ctx: Ctx, vacancy_id: int, base_text: str,
-                             chat_id: int, message_id: int) -> None:
-    """Фоновый фан-аут + финальный статус в карточке модерации."""
+async def _fanout_and_report(ctx: Ctx, vacancy_id: int, status_msg: Message) -> None:
+    """Фоновый фан-аут + финальный статус в отдельном сообщении-статусе."""
     try:
         delivered = await fanout_instant(ctx, vacancy_id)
     except Exception:  # noqa: BLE001 — статус должен обновиться даже при падении
         log.exception("Фоновый фан-аут вакансии %s упал", vacancy_id)
+        with contextlib.suppress(Exception):
+            await ctx.admin_bot.edit_message_text(
+                chat_id=status_msg.chat.id, message_id=status_msg.message_id,
+                text=texts.MOD_APPROVED_FAILED)
         return
-    try:
+    # edit_text у объекта сообщения вне контекста фида не знает бота —
+    # зовём метод явно на админ-боте
+    with contextlib.suppress(Exception):
         await ctx.admin_bot.edit_message_text(
-            chat_id=chat_id, message_id=message_id,
-            text=base_text + f"\n\n✅ <b>Одобрено</b> · доставлено {delivered} кандидатам",
-            parse_mode="HTML")
-    except Exception as e:  # noqa: BLE001 — сообщение могли удалить
-        log.debug("Финальный статус модерации не записан: %s", e)
+            chat_id=status_msg.chat.id, message_id=status_msg.message_id,
+            text=texts.MOD_APPROVED_DONE.format(n=delivered))
+
+
+def _moderation_extra(v) -> str:
+    """Строка источника под карточкой: считается заранее, чтобы вместе
+    с карточкой гарантированно влезть в лимит сообщения."""
+    from html import escape as url_escape
+    from app.roles import ROLES_BY_SLUG
+
+    bits = [f"📦 Источник: <b>{html.quote(v.source)}</b>"]
+    if v.author_user_id:
+        bits.append(f"рекрутер <code>{v.author_user_id}</code>")
+    role_titles = [ROLES_BY_SLUG[r].title for r in (v.roles or []) if r in ROLES_BY_SLUG]
+    if role_titles:
+        bits.append("роли: " + html.quote(", ".join(role_titles[:4])))
+    if v.grade:
+        bits.append("уровень: " + html.quote(v.grade))
+    if v.url:
+        bits.append(f'<a href="{url_escape(v.url, quote=True)}">оригинал</a>')
+    return "\n\n" + " · ".join(bits)
 
 
 async def render_moderation_card(v) -> str:
-    """Карточка для предложки: та же вакансия + бейдж источника и автора."""
-    from app.keyboards import moderation_kb  # noqa: F401 — кнопки шлёт pump
-
-    base = vacancy_card_html(v, 0)
-    source_line = f"\n\n📦 Источник: <b>{html.quote(v.source)}</b>"
-    if v.author_user_id:
-        source_line += f" · рекрутер <code>{v.author_user_id}</code>"
-    return base + source_line
+    """Карточка для предложки: вакансия (ужатая под лимит минус строка
+    источника) + бейдж источника, ролей и ссылки на оригинал."""
+    extra = _moderation_extra(v)
+    base = vacancy_card_html(v, 0, max_len=4096 - len(extra) - 20)
+    return base + extra

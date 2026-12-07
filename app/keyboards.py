@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from . import texts
 from .roles import ROLES
 
 ROLES_PER_PAGE = 12
@@ -122,7 +123,8 @@ def vacancy_actions_kb(vacancy_id: int, likes: int, liked: bool = False) -> Inli
 
 def candidate_actions_kb(candidate_id: int, contact_url: str, likes: int,
                          liked: bool = False, has_cv: bool = True,
-                         self_view: bool = False) -> InlineKeyboardMarkup:
+                         self_view: bool = False,
+                         has_video: bool = False) -> InlineKeyboardMarkup:
     rows = []
     if contact_url and not self_view:
         rows.append([url("✉️ Написать кандидату", contact_url, style="primary")])
@@ -133,6 +135,9 @@ def candidate_actions_kb(candidate_id: int, contact_url: str, likes: int,
     if not self_view:
         actions.append(cb("🚩", f"report:r:{candidate_id}"))
     rows.append(actions)
+    if has_video:
+        # фото и видео не влезают в одно сообщение — видео отдельной кнопкой
+        rows.append([cb(texts.VIDEO_BTN, f"vid:{candidate_id}")])
     return _kb(rows)
 
 

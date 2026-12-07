@@ -5,6 +5,7 @@ import asyncio
 import logging
 
 from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramForbiddenError
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -16,8 +17,8 @@ from app.distribution import (
 )
 from app.handlers.filters import TEXT, TEXT_OR_SKIP
 from app.keyboards import (
-    REPORT_REASONS, digest_more_kb, pager_kb, report_reasons_kb, roles_kb,
-    skip_kb, vacancy_full_kb,
+    REPORT_REASONS, digest_more_kb, freq_kb, pager_kb, report_reasons_kb,
+    roles_kb, skip_kb, vacancy_full_kb,
 )
 
 log = logging.getLogger("otw.candidate")
@@ -203,16 +204,32 @@ async def _after_photo_cb(cb: CallbackQuery, state: FSMContext):
 
 
 @router.message(CandW.country, TEXT)
-async def w_country(m: Message, state: FSMContext, session):
-    data = await state.get_data()
-    await repo.set_candidate(
-        session, m.from_user.id,
+async def w_country(m: Message, state: FSMContext):
+    """Страна — в FSM. Профиль пишется в БД только после выбора периодичности,
+    иначе недозаполненные анкеты с active=True уже попадали в рассылку."""
+    await state.update_data(country=(m.text or "").strip()[:60])
+    await state.set_state(CandW.freq)
+    if not m.from_user.username:
+        await m.answer(texts.CAND_NO_USERNAME)
+    await m.answer(texts.CAND_FREQ, reply_markup=freq_kb())
+
+
+@router.message(CandW.country)
+async def w_country_invalid(m: Message):
+    await m.answer(texts.NEED_TEXT)
+
+
+async def save_candidate_from_state(ctx: Ctx, session, user, data: dict,
+                                    frequency: str):
+    """Собрать профиль кандидата из FSM-данных визарда (вызывается на fq:*)."""
+    return await repo.set_candidate(
+        session, user.id,
         display_name=data.get("name", ""),
         title=data.get("title", ""),
         about=data.get("about", ""),
-        country=(m.text or "").strip()[:60],
+        country=data.get("country", ""),
         links=data.get("links", ""),
-        contact=f"@{m.from_user.username}" if m.from_user.username else "",
+        contact=f"@{user.username}" if user.username else "",
         photo_blob=data.get("photo_blob"),
         photo_file_id=data.get("photo_file_id", ""),
         video_file_id=data.get("video_file_id", ""),
@@ -221,20 +238,8 @@ async def w_country(m: Message, state: FSMContext, session):
         cv_file_name=data.get("cv_file_name", ""),
         roles=data.get("sel_roles", []),
         levels=data.get("sel_levels", []),
+        frequency=frequency,
     )
-    await state.set_state(CandW.freq)
-    await m.answer(texts.CAND_FREQ)
-    # если у кандидата нет @username — контакт обязателен руками
-    if not m.from_user.username:
-        await m.answer(
-            "⚠️ У вашего Telegram нет @username — рекрутеры не смогут вам "
-            "написать. Установите username в настройках Telegram или "
-            "укажите контакт в профиле позже (настройки → заполнить заново).")
-
-
-@router.message(CandW.country)
-async def w_country_invalid(m: Message):
-    await m.answer(texts.NEED_TEXT)
 
 
 # ---------------------------------------------------------------- лента вакансий
@@ -289,8 +294,12 @@ async def digest_more(cb: CallbackQuery, ctx: Ctx, session):
         await cb.answer("Профиль не найден", show_alert=True)
         return
     await cb.answer()
-    delivered, total = await deliver_digest_page(
-        ctx, cb.from_user.id, mode, session)
+    try:
+        delivered, total = await deliver_digest_page(
+            ctx, cb.from_user.id, mode, session)
+    except TelegramForbiddenError:
+        # пользователь заблокировал бота — помечен blocked, тишина без ошибки
+        return
     if total > delivered:
         await cb.message.answer(
             f"⏳ В дайджесте ещё {total - delivered} вакансий",

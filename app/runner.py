@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import logging
 import signal
+import sys
 from datetime import datetime, timezone
 
 from aiogram import Bot, Dispatcher
@@ -39,6 +40,10 @@ log = logging.getLogger("otw.runner")
 
 MODERATION_PUMP_SEC = 20
 TICK_SEC = 60
+PUMP_MAX_FAILS = 5
+
+# счётчик неудач отправки по вакансии: после PUMP_MAX_FAILS снимаем с очереди
+_PUMP_FAILS: dict[int, int] = {}
 
 
 def build_dispatcher(ctx: Ctx, gate: Gate) -> Dispatcher:
@@ -95,27 +100,44 @@ async def setup_bot_commands(bot: Bot) -> None:
         [BotCommand(command=c, description=d) for c, d in BOT_COMMANDS])
 
 
-async def pump_moderation(ctx: Ctx) -> None:
-    """pending-вакансии → карточки админу в предложку (одноразово).
+async def pump_once(ctx: Ctx) -> None:
+    """Один проход насоса: pending-вакансии уходят карточками в предложку.
 
-    Темп бережный: пауза между карточками + ожидание Retry-After при
-    флуд-контроле (в одном чате нельзя пачками).
+    После PUMP_MAX_FAILS неудач подряд вакансия снимается с очереди
+    (pushed_at) — иначе переполненная карточка застревала навечно и
+    повторялась каждые 20 секунд.
     """
+    if not ctx.cfg.moderation_enabled:
+        return
+    async with ctx.sessions() as s:
+        vacs = await repo.pending_unpushed(s, limit=10)
+        for i, v in enumerate(vacs):
+            if i:
+                await asyncio.sleep(1.3)  # темп: один чат — не спринт
+            text = await render_moderation_card(v)
+            try:
+                await _send_admin_card(ctx, text, v)
+                v.pushed_at = utcnow()
+                _PUMP_FAILS.pop(v.id, None)
+            except Exception as e:  # noqa: BLE001 — не теряем остальные
+                fails = _PUMP_FAILS.get(v.id, 0) + 1
+                _PUMP_FAILS[v.id] = fails
+                if fails >= PUMP_MAX_FAILS:
+                    v.pushed_at = utcnow()
+                    _PUMP_FAILS.pop(v.id, None)
+                    log.error("Предложка: вакансия %s не ушла %d раз подряд — "
+                              "снят с очереди (%s)", v.id, fails, e)
+                else:
+                    log.warning("Предложка: вакансия %s не ушла (%d/%d): %s",
+                                v.id, fails, PUMP_MAX_FAILS, e)
+        await s.commit()
+
+
+async def pump_moderation(ctx: Ctx) -> None:
+    """Насос модерации: раз в MODERATION_PUMP_SEC пускает pump_once."""
     while True:
         try:
-            if ctx.cfg.moderation_enabled:
-                async with ctx.sessions() as s:
-                    vacs = await repo.pending_unpushed(s, limit=10)
-                    for i, v in enumerate(vacs):
-                        if i:
-                            await asyncio.sleep(1.3)  # темп: один чат — не спринт
-                        text = await render_moderation_card(v)
-                        try:
-                            await _send_admin_card(ctx, text, v)
-                            v.pushed_at = utcnow()
-                        except Exception as e:  # noqa: BLE001 — не теряем остальные
-                            log.warning("Предложка: вакансия %s не ушла админу: %s", v.id, e)
-                    await s.commit()
+            await pump_once(ctx)
         except Exception:  # noqa: BLE001 — насос не умирает
             log.exception("Насос модерации споткнулся — продолжаю")
         await asyncio.sleep(MODERATION_PUMP_SEC)
@@ -211,6 +233,7 @@ async def main() -> None:
     ame = await admin_bot.me()
     log.info("Предложка: @%s", ame.username)
     log.info("Админ-чат модерации: %s", cfg.admin_chat_id)
+    await gate.self_check(bot)
 
     await setup_bot_commands(bot)
     from aiogram.types import BotCommand
@@ -233,8 +256,12 @@ async def main() -> None:
     for sig in (signal.SIGINT, signal.SIGTERM):
         with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop.set)
+    stop_task = asyncio.create_task(stop.wait())
+    exited = False
     try:
-        await stop.wait()
+        # умер один из поллингов (например, отозван токен) — процесс должен
+        # упасть, чтобы Railway перезапустил контейнер, а не молчал часами
+        exited = await wait_services([*pollings, pump, tick], stop_task)
     finally:
         for p in pollings:
             p.cancel()
@@ -242,13 +269,31 @@ async def main() -> None:
             await asyncio.gather(*pollings)
         pump.cancel()
         tick.cancel()
-        for t in (pump, tick):
+        stop_task.cancel()
+        for t in (*pollings, pump, tick, stop_task):
             with contextlib.suppress(asyncio.CancelledError):
                 await t
         await bot.session.close()
         await admin_bot.session.close()
         await engine.dispose()
         log.info("Остановлено чисто")
+    if exited:
+        sys.exit(1)
+
+
+async def wait_services(tasks: list[asyncio.Task], stop_task: asyncio.Task) -> bool:
+    """Ждёт первый завершившийся сервис. True — упала сервисная задача
+    (не stop): логируем и просим перезапуск. False — штатная остановка."""
+    done, _ = await asyncio.wait([*tasks, stop_task],
+                                 return_when=asyncio.FIRST_COMPLETED)
+    if stop_task in done:
+        return False
+    for t in done:
+        if not t.cancelled() and t.exception() is not None:
+            log.error("Сервисная задача %s упала: %s", t.get_name(), t.exception())
+        else:
+            log.error("Сервисная задача %s завершилась раньше времени", t.get_name())
+    return True
 
 
 if __name__ == "__main__":

@@ -18,15 +18,18 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from . import repo
-from .cards import candidate_card_caption, vacancy_card_html
+from .cards import _visible_len, candidate_card_caption, vacancy_card_html
 from .config import Config
 from .keyboards import candidate_actions_kb, digest_more_kb, vacancy_full_kb
 from .models import (
-    Broadcast, CandidateProfile, RecruiterProfile, Vacancy, utcnow,
+    Broadcast, CandidateProfile, RecruiterProfile, User, Vacancy, utcnow,
 )
 from . import texts
 
 log = logging.getLogger("otw.dist")
+
+# Telegram: подпись к медиа не длиннее 1024 символов
+CAPTION_LIMIT = 1024
 
 
 @dataclass
@@ -92,8 +95,14 @@ async def resume_like_state(s: AsyncSession, candidate_id: int,
 async def send_candidate_card(bot: Bot, s: AsyncSession, chat_id: int,
                               c: CandidateProfile, viewer_id: int,
                               *, self_view: bool = False):
-    """Карточка кандидата: фото (если есть) + подпись; иначе текст."""
+    """Карточка кандидата: фото (если есть) + подпись; иначе текст.
+
+    Подпись длиннее 1024 символов Telegram не принимает к медиа — тогда
+    уходим медиа без подписи и текст карточки отдельным сообщением с
+    клавиатурой. Видео при наличии фото — отдельной кнопкой.
+    """
     likes, liked = await resume_like_state(s, c.user_id, viewer_id)
+    await ensure_blobs(s, c, "photo_blob", "cv_blob")
     caption = candidate_card_caption(c, likes)
     has_cv = bool(c.cv_blob or c.cv_file_id)
     contact_url = ""
@@ -101,17 +110,37 @@ async def send_candidate_card(bot: Bot, s: AsyncSession, chat_id: int,
         contact_url = f"https://t.me/{c.contact.lstrip('@')}"
     elif c.contact.startswith("http"):
         contact_url = c.contact
-    kb = candidate_actions_kb(c.user_id, contact_url, likes, liked, has_cv, self_view)
-    if c.photo_file_id:
-        return await bot.send_photo(chat_id, photo=c.photo_file_id, caption=caption,
-                                    parse_mode="HTML", reply_markup=kb)
-    if c.photo_blob:
-        from aiogram.types import BufferedInputFile
-        photo = BufferedInputFile(c.photo_blob, filename="photo.jpg")
-        msg = await bot.send_photo(chat_id, photo=photo, caption=caption,
-                                   parse_mode="HTML", reply_markup=kb)
-        c.photo_file_id = msg.photo[-1].file_id if msg.photo else ""
-        return msg
+    kb = candidate_actions_kb(c.user_id, contact_url, likes, liked, has_cv,
+                              self_view, has_video=bool(c.video_file_id))
+    too_long = _visible_len(caption) > CAPTION_LIMIT
+    if c.photo_file_id or c.photo_blob:
+        if not too_long:
+            if c.photo_file_id:
+                return await bot.send_photo(chat_id, photo=c.photo_file_id,
+                                            caption=caption, parse_mode="HTML",
+                                            reply_markup=kb)
+            from aiogram.types import BufferedInputFile
+            photo = BufferedInputFile(c.photo_blob, filename="photo.jpg")
+            msg = await bot.send_photo(chat_id, photo=photo, caption=caption,
+                                       parse_mode="HTML", reply_markup=kb)
+            c.photo_file_id = msg.photo[-1].file_id if msg.photo else ""
+            return msg
+        # подпись не влезает к медиа — фото отдельно, текст карточки следом
+        if c.photo_file_id:
+            await bot.send_photo(chat_id, photo=c.photo_file_id)
+        else:
+            from aiogram.types import BufferedInputFile
+            msg = await bot.send_photo(
+                chat_id, photo=BufferedInputFile(c.photo_blob, filename="photo.jpg"))
+            c.photo_file_id = msg.photo[-1].file_id if msg.photo else ""
+        return await _send(bot, chat_id, caption, kb)
+    if c.video_file_id:
+        if too_long:
+            await bot.send_video(chat_id, video=c.video_file_id)
+            return await _send(bot, chat_id, caption, kb)
+        return await bot.send_video(chat_id, video=c.video_file_id,
+                                    caption=caption, parse_mode="HTML",
+                                    reply_markup=kb)
     return await _send(bot, chat_id, caption, kb)
 
 
@@ -121,6 +150,7 @@ async def send_cv(bot: Bot, s: AsyncSession, chat_id: int, c: CandidateProfile):
 
     if c.cv_file_id:
         return await bot.send_document(chat_id, document=c.cv_file_id)
+    await ensure_blobs(s, c, "cv_blob")
     if c.cv_blob:
         msg = await bot.send_document(
             chat_id, document=BufferedInputFile(c.cv_blob, filename=c.cv_file_name or "cv.pdf"))
@@ -129,6 +159,14 @@ async def send_cv(bot: Bot, s: AsyncSession, chat_id: int, c: CandidateProfile):
         return msg
     await _send(bot, chat_id, texts.CV_EMPTY)
     return None
+
+
+async def ensure_blobs(s: AsyncSession, c: CandidateProfile, *attrs: str) -> None:
+    """Подгрузить deferred-колонки явно (фото/CV до 15 МБ больше не едут
+    в память при любом запросе кандидатов — только тут, где они нужны)."""
+    missing = [a for a in attrs if a not in c.__dict__]
+    if missing:
+        await s.refresh(c, attribute_names=missing)
 
 
 # ---------------------------------------------------------------- фан-аут
@@ -180,8 +218,9 @@ DIGEST_HEADER = {
 async def run_digests(ctx: Ctx, *, weekly: bool = True) -> dict[str, int]:
     """Ежедневные (10:00 МСК) и еженедельные (пн 10:00 МСК) дайджесты.
 
-    P0-5: last_digest_at сдвигается ТОЛЬКО когда весь backlog доставлен;
-    если вакансий больше лимита — приходит кнопка «Показать ещё N».
+    Сессия и try — на каждого пользователя: Forbidden или сбой у одного
+    чата не прерывает остальных и не сдвигает last_digest_at (окно не
+    закрывается, недоставленное добирается кнопкой «Показать ещё»).
     """
     report = {"daily": 0, "weekly": 0, "leftover": 0}
     modes = (("daily", timedelta(hours=24)),)
@@ -190,47 +229,67 @@ async def run_digests(ctx: Ctx, *, weekly: bool = True) -> dict[str, int]:
     for mode, window in modes:
         header = DIGEST_HEADER[mode]
         async with ctx.sessions() as s:
-            due = await repo.digest_due_candidates(s, mode)
-            for c in due:
-                since = c.last_digest_at or (utcnow() - window)
-                vacs, total = await repo.digest_vacancies(
-                    s, c, since, ctx.cfg.digest_page_size)
-                delivered = 0
-                if vacs:
-                    try:
-                        await _send(ctx.bot, c.user_id,
-                                    f"{header}\nПодходящих вакансий: {total}")
-                        for v in vacs:
-                            await send_vacancy_card(ctx.bot, s, c.user_id, v, c.user_id)
-                            await repo.add_sent(s, c.user_id, v.id, mode)
-                            delivered += 1
-                            await asyncio.sleep(ctx.cfg.send_delay)
-                        report[mode] += 1
-                    except TelegramForbiddenError:
-                        await repo.mark_blocked(s, c.user_id)
-                    except Exception as e:  # noqa: BLE001
-                        log.warning("Дайджест %s: чат %s пропущен: %s",
-                                    mode, c.user_id, e)
-                if delivered and total > delivered:
-                    # есть ещё — дайджест не закрываем, остаток доберётся кнопкой
-                    await _send(ctx.bot, c.user_id,
-                                f"⏳ В дайджесте ещё {total - delivered} вакансий",
-                                digest_more_kb(mode, total - delivered))
-                    report["leftover"] += total - delivered
-                else:
-                    await repo.mark_digest_done(s, [c.user_id])
-                await s.commit()
+            due = [c.user_id for c in await repo.digest_due_candidates(s, mode)]
+        for uid in due:
+            await _run_one_digest(ctx, mode, header, window, uid, report)
     return report
+
+
+async def _run_one_digest(ctx: Ctx, mode: str, header: str, window: timedelta,
+                          uid: int, report: dict[str, int]) -> None:
+    """Дайджест одному пользователю: своя сессия, всё тело — в одном try."""
+    async with ctx.sessions() as s:
+        cand = await repo.get_candidate(s, uid)
+        if cand is None:
+            return
+        since = cand.last_digest_at or (utcnow() - window)
+        vacs, total = await repo.digest_vacancies(
+            s, cand, since, ctx.cfg.digest_page_size)
+        if not vacs:
+            await repo.mark_digest_done(s, [uid])
+            await s.commit()
+            return
+        failed = False
+        delivered = 0
+        try:
+            await _send(ctx.bot, uid, f"{header}\nПодходящих вакансий: {total}")
+            for v in vacs:
+                await send_vacancy_card(ctx.bot, s, uid, v, uid)
+                await repo.add_sent(s, uid, v.id, mode)
+                await s.commit()  # карточка доставлена — фиксируем сразу
+                delivered += 1
+                await asyncio.sleep(ctx.cfg.send_delay)
+            report[mode] += 1
+            if total > delivered:
+                await _send(ctx.bot, uid,
+                            f"⏳ В дайджесте ещё {total - delivered} вакансий",
+                            digest_more_kb(mode, total - delivered))
+                report["leftover"] += total - delivered
+        except TelegramForbiddenError:
+            failed = True
+            await repo.mark_blocked(s, uid)
+            await s.commit()
+        except Exception as e:  # noqa: BLE001 — один чат не роняет дайджест
+            failed = True
+            log.warning("Дайджест %s: чат %s пропущен: %s", mode, uid, e)
+            await s.rollback()
+        # окно закрывается только при полной доставке без сбоев: остаток
+        # добирается кнопкой «Показать ещё» (она закроет окно сама), а при
+        # сбое окно остаётся открытым — недоставленное не теряется
+        if not failed and total <= delivered:
+            await repo.mark_digest_done(s, [uid])
+            await s.commit()
 
 
 async def deliver_digest_page(ctx: Ctx, user_id: int, mode: str,
                               session: AsyncSession) -> tuple[int, int]:
-    """Страница остатка дайджеста по кнопке «Показать ещё» (P0-5).
+    """Страница остатка дайджеста по кнопке «Показать ещё».
 
     Возвращает (доставлено, всего было в остатке). Выборка уже исключает
     отправленное (NOT EXISTS), поэтому offset не нужен: каждая доставленная
     карточка выпадает из следующей выборки. Окно берётся из last_digest_at —
-    он сдвигается только когда всё доставлено.
+    он сдвигается только когда всё доставлено. Forbidden помечает пользователя
+    blocked и пробрасывается наверх — остаток остаётся в очереди.
     """
     cand = await repo.get_candidate(session, user_id)
     if cand is None:
@@ -238,22 +297,42 @@ async def deliver_digest_page(ctx: Ctx, user_id: int, mode: str,
     since = cand.last_digest_at or (utcnow() - timedelta(days=7))
     vacs, total = await repo.digest_vacancies(
         session, cand, since, ctx.cfg.digest_page_size)
-    for v in vacs:
-        await send_vacancy_card(ctx.bot, session, user_id, v, user_id)
-        await repo.add_sent(session, user_id, v.id, mode)
-        await asyncio.sleep(ctx.cfg.send_delay)
-    return len(vacs), total
+    delivered = 0
+    try:
+        for v in vacs:
+            await send_vacancy_card(ctx.bot, session, user_id, v, user_id)
+            await repo.add_sent(session, user_id, v.id, mode)
+            await session.commit()
+            delivered += 1
+            await asyncio.sleep(ctx.cfg.send_delay)
+    except TelegramForbiddenError:
+        await repo.mark_blocked(session, user_id)
+        await session.commit()
+        raise
+    return delivered, total
 
 
 # ---------------------------------------------------------------- рассылка
 
 async def broadcast_targets(s: AsyncSession, target: str) -> list[int]:
+    """Аудитория рассылки. Заблокировавшие бот (blocked) и забаненные (banned)
+    исключаются — отправка им всё равно не доходит."""
     if target == "cand":
-        return list(await s.scalars(
-            select(CandidateProfile.user_id).where(CandidateProfile.active.is_(True))))
+        q = (
+            select(CandidateProfile.user_id)
+            .join(User, User.id == CandidateProfile.user_id)
+            .where(CandidateProfile.active.is_(True),
+                   User.blocked.is_(False), User.banned.is_(False))
+        )
+        return list(await s.scalars(q))
     if target == "rec":
-        return list(await s.scalars(
-            select(RecruiterProfile.user_id).where(RecruiterProfile.active.is_(True))))
+        q = (
+            select(RecruiterProfile.user_id)
+            .join(User, User.id == RecruiterProfile.user_id)
+            .where(RecruiterProfile.active.is_(True),
+                   User.blocked.is_(False), User.banned.is_(False))
+        )
+        return list(await s.scalars(q))
     return await repo.all_user_ids(s)
 
 

@@ -2,7 +2,7 @@
 import asyncio
 
 from aiogram.exceptions import TelegramForbiddenError
-from aiogram.methods import EditMessageText, SendMessage
+from aiogram.methods import EditMessageReplyMarkup, EditMessageText, SendMessage
 
 from app import repo
 from app.distribution import fanout_instant
@@ -90,9 +90,10 @@ class TestModerationInBackground:
         await adp.feed_update(env.admin_bot, upd(
             1, callback_query=cbq(f"mod:{vid}:ok", admin, message=card)))
         # колбэк завершился, рассылка ещё могла не успеть: главное —
-        # статус «Одобрено» уже уходит, фоновая задача добьёт остальное
-        edits = tgmock.calls_of(env.admin_bot, EditMessageText)
-        assert any("рассылка" in (e.text or "") for e in edits)
+        # кнопки сняты и статус «Одобрено» ушёл отдельным сообщением
+        assert tgmock.calls_of(env.admin_bot, EditMessageReplyMarkup)
+        statuses = [c.text for c in tgmock.calls_of(env.admin_bot, SendMessage)]
+        assert any("рассылка запущена" in t for t in statuses)
         # фоновая задача доставляет карточки обоим кандидатам
         for _ in range(20):
             if len(tgmock.calls_of(env.main_bot, SendMessage)) >= n_before + 2:
@@ -102,7 +103,7 @@ class TestModerationInBackground:
         async with env.sessions() as s:
             v = await repo.get_vacancy(s, vid)
             assert v.status == "approved"
-        # финальный статус с числом доставленных
+        # финальный статус с числом доставленных (эдит сообщения-статуса)
         finals: list[EditMessageText] = []
         for _ in range(20):
             finals = [e for e in tgmock.calls_of(env.admin_bot, EditMessageText)

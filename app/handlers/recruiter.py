@@ -148,8 +148,13 @@ async def _go_rec_about_cb(cb: CallbackQuery, state: FSMContext):
 
 
 async def _wizard_busy(m: Message, state: FSMContext) -> bool:
-    """Пользователь посреди другой анкеты? Не hijack'аем её новой (P0-2)."""
-    if await state.get_state() is None:
+    """Посреди визарда? Не hijack'аем его новой анкетой.
+
+    Состояния Search.* занятостью не считаются: после поиска или «Избранного»
+    они остаются висеть и раньше блокировали /post, /search и меню.
+    """
+    current = await state.get_state()
+    if current is None or current in (Search.query.state, Search.results.state):
         return False
     await m.answer(texts.WIZARD_BUSY)
     return True
@@ -651,6 +656,18 @@ async def get_cv(cb: CallbackQuery, ctx: Ctx, session):
         return
     await cb.answer(texts.CV_SENT)
     await send_cv(ctx.bot, session, cb.from_user.id, cand)
+
+
+@router.callback_query(F.data.startswith("vid:"))
+async def get_video(cb: CallbackQuery, ctx: Ctx, session):
+    """Видео из карточки кандидата (фото + видео не влезают в одно сообщение)."""
+    cid = int(cb.data.split(":")[1])
+    cand = await repo.get_candidate(session, cid)
+    if cand is None or not cand.video_file_id:
+        await cb.answer("Анкета недоступна", show_alert=True)
+        return
+    await cb.answer()
+    await ctx.bot.send_video(cb.from_user.id, video=cand.video_file_id)
 
 
 @router.callback_query(F.data.startswith("report:r:"))

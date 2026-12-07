@@ -1,6 +1,6 @@
-"""P0-2: команды не «съедаются» визардами (Dispatcher.feed_update + моки)."""
+"""Команды не «съедаются» визардами (Dispatcher.feed_update + моки)."""
 
-from app import texts
+from app import repo, texts
 from app.handlers.candidate import CandW
 from app.handlers.recruiter import RecW, Search, VacW
 from tests import tgmock
@@ -58,16 +58,26 @@ class TestWizardCommandProtection:
         await feed(env, upd(1, message=msg("/favorites", 42)))
         assert await get_state(env, 42) == RecW.name.state
 
-    async def test_search_query_rejects_command(self, env):
-        await set_state(env, 42, Search.query)
+    async def test_post_after_search_starts_new_wizard(self, env, sessions):
+        """Состояние Search.results не считается визардом: поиск → /post
+        стартует анкету вакансии, а не отвечает «сначала завершите анкету»."""
+        async with sessions() as s:
+            await repo.set_recruiter(s, 42, display_name="Натан",
+                                     company="ACME", contact="@natan_hr")
+            await s.commit()
+        await set_state(env, 42, Search.results, {"result_ids": [7], "offset": 0})
         await feed(env, upd(1, message=msg("/post", 42)))
-        # команда не запустила поиск и не была записана как запрос;
-        # /post не hijack'ает поиск — приходит подсказка «завершите анкету»
+        assert await get_state(env, 42) == VacW.title.state
+        assert texts.VAC_TITLE in await answer_texts(env)
+
+    async def test_search_restart_from_results(self, env, sessions):
+        """При активном поиске /search просто начинает новый."""
+        async with sessions() as s:
+            await repo.set_recruiter(s, 42, display_name="Натан", contact="@n")
+            await s.commit()
+        await set_state(env, 42, Search.results, {"result_ids": [7], "offset": 0})
+        await feed(env, upd(1, message=msg("/search", 42)))
         assert await get_state(env, 42) == Search.query.state
-        fsm = await set_state(env, 42, None)
-        assert "result_ids" not in await fsm.get_data()
-        assert texts.WIZARD_BUSY in await answer_texts(env)
-        assert not any("Найдено анкет" in t for t in await answer_texts(env))
 
     async def test_photo_at_name_step_gets_hint(self, env):
         await set_state(env, 42, CandW.name)

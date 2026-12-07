@@ -104,10 +104,12 @@ def tg_user(uid: int = 42, username: str = "u42",
     return User(id=uid, is_bot=False, username=username, first_name=first_name)
 
 
-def msg(text: str, uid: int = 42, mid: int = 1) -> Message:
+def msg(text: str, uid: int = 42, mid: int = 1,
+        username: str | None = "u42") -> Message:
     return Message(
         message_id=mid, date=_now(), text=text,
-        chat=Chat(id=uid, type="private"), from_user=tg_user(uid))
+        chat=Chat(id=uid, type="private"),
+        from_user=tg_user(uid, username=username))
 
 
 def photo_msg(uid: int = 42, mid: int = 1) -> Message:

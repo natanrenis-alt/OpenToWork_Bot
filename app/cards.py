@@ -84,14 +84,16 @@ def _vac_facts(v: Vacancy) -> list[tuple[str, str]]:
     return rows
 
 
-def vacancy_card_html(v: Vacancy, likes: int = 0, desc_limit: int | None = None) -> str:
-    """HTML-карточка вакансии (parse_mode=HTML, до 4096 видимых символов)."""
+def vacancy_card_html(v: Vacancy, likes: int = 0, desc_limit: int | None = None,
+                      max_len: int = CLASSIC_TEXT_LIMIT) -> str:
+    """HTML-карточка вакансии. max_len — видимый потолок (у moderation-карточки
+    он меньше: строка источника дописывается после ужатия)."""
     limit = 2600 if desc_limit is None else desc_limit
     text = _vacancy_impl(v, likes, limit)
     if desc_limit is None:
-        while _visible_len(text) > CLASSIC_TEXT_LIMIT and limit > 200:
+        while _visible_len(text) > max_len and limit > 200:
             visible = _visible_len(text)
-            limit = max(200, int(limit * (CLASSIC_TEXT_LIMIT / visible) * 0.97))
+            limit = max(200, int(limit * (max_len / visible) * 0.97))
             text = _vacancy_impl(v, likes, limit)
     return text
 

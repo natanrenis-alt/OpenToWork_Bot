@@ -72,32 +72,35 @@ async def access_middleware(handler, event, data):
             await text_event.answer(texts.VERIFY_ASK.format(question=task.question))
 
         if not is_admin:
-            # 1) гейт подписки (кроме /start — там приветствие с кнопками)
+            # 1) первичный флоу (/start и «Проверить подписку») идёт мимо
+            # гейта и верификации — cmd_start/gate_check сами показывают
+            # приветствие или задают пример (раньше они были недостижимы)
             is_start = (isinstance(event, Message)
                         and (event.text or "").startswith("/start"))
             is_gate_cb = (isinstance(event, CallbackQuery)
                           and event.data == "gate:check")
-            if not is_start and not is_gate_cb and not await gate.check(ctx.bot, tg_user.id):
-                if is_gate_cb:
-                    await event.answer()
-                await text_event.answer(texts.GATE_FAIL, reply_markup=gate_kb(
-                    ctx.cfg.gate_channel, ctx.cfg.gate_chat))
-                return
-
-            # 2) верификация «человек»
-            current = await state.get_state() if state else None
-            if not dbuser.verified_at and current != Verify.waiting_answer:
-                await _ask_verify()
-                return
-            # команды посреди верификации не уводят из проверки (кроме /start,
-            # который сам разрулит первичный флоу) — иначе /post и др. давали
-            # бы доступ без верификации
-            if (not dbuser.verified_at and current == Verify.waiting_answer
-                    and isinstance(event, Message)
-                    and (event.text or "").startswith("/")
-                    and not (event.text or "").startswith("/start")):
-                await _ask_verify()
-                return
+            if not (is_start or is_gate_cb):
+                # гейт подписки
+                if not await gate.check(ctx.bot, tg_user.id):
+                    if isinstance(event, CallbackQuery):
+                        await event.answer()
+                    await text_event.answer(texts.GATE_FAIL, reply_markup=gate_kb(
+                        ctx.cfg.gate_channel, ctx.cfg.gate_chat))
+                    return
+                # 2) верификация «человек»
+                current = await state.get_state() if state else None
+                if not dbuser.verified_at and current != Verify.waiting_answer:
+                    await _ask_verify()
+                    return
+                # команды посреди верификации не уводят из проверки (кроме /start,
+                # который сам разрулит первичный флоу) — иначе /post и др. давали
+                # бы доступ без верификации
+                if (not dbuser.verified_at and current == Verify.waiting_answer
+                        and isinstance(event, Message)
+                        and (event.text or "").startswith("/")
+                        and not (event.text or "").startswith("/start")):
+                    await _ask_verify()
+                    return
 
         data["dbuser"] = dbuser
         data["session"] = session
@@ -133,13 +136,27 @@ async def on_my_chat_member(event: ChatMemberUpdated, ctx: Ctx):
 
 
 @router.message(CommandStart())
-async def cmd_start(m: Message, state: FSMContext, ctx: Ctx, dbuser, session):
+async def cmd_start(m: Message, state: FSMContext, ctx: Ctx, gate: Gate,
+                   dbuser, session):
+    """Первичный флоу: подписка → верификация → меню.
+
+    Сюда попадают и не подписанные (middleware пропускает /start) — поэтому
+    гейт проверяется самим хендлером: отписался — снова приветствие с кнопками.
+    """
     await state.clear()
-    if not dbuser.is_admin and not dbuser.verified_at:
-        # первичный флоу: подписка → верификация → роль
-        await m.answer(texts.WELCOME, reply_markup=gate_kb(
-            ctx.cfg.gate_channel, ctx.cfg.gate_chat))
-        return
+    if not dbuser.is_admin:
+        subscribed = await gate.check(ctx.bot, m.from_user.id)
+        if not subscribed:
+            await m.answer(texts.WELCOME, reply_markup=gate_kb(
+                ctx.cfg.gate_channel, ctx.cfg.gate_chat))
+            return
+        if not dbuser.verified_at:
+            task = make_task()
+            await state.set_state(Verify.waiting_answer)
+            await state.update_data(
+                vq=task.question, va=task.answer, attempts=MAX_ATTEMPTS)
+            await m.answer(texts.VERIFY_ASK.format(question=task.question))
+            return
     await show_main_menu(m, state, ctx, dbuser, session)
 
 
@@ -158,6 +175,9 @@ async def cmd_cancel(m: Message, state: FSMContext, ctx: Ctx, dbuser, session):
 
 @router.callback_query(F.data == "gate:check")
 async def gate_check(cb: CallbackQuery, ctx: Ctx, gate: Gate, dbuser, state: FSMContext):
+    # сброс кэша перед проверкой: иначе только что подписавшийся
+    # получал старый негативный ответ до 5 минут
+    gate.invalidate(cb.from_user.id)
     if not await gate.check(ctx.bot, cb.from_user.id):
         await cb.answer("🔒 Ещё не подписаны", show_alert=True)
         return
@@ -447,17 +467,16 @@ async def cand_level_done(cb: CallbackQuery, state: FSMContext, session):
 
 @router.callback_query(F.data.startswith("fq:"))
 async def freq_pick(cb: CallbackQuery, state: FSMContext, ctx: Ctx, session):
-    from app.handlers.candidate import CandW
+    from app.handlers.candidate import CandW, save_candidate_from_state
 
     mode = cb.data.split(":")[1]
     await cb.answer()
     current = await state.get_state()
     if current == CandW.freq.state:
-        # завершение визарда кандидата
-        cand = await repo.get_candidate(session, cb.from_user.id)
-        if cand:
-            cand.frequency = mode
-            await session.flush()
+        # завершение визарда: профиль пишется здесь, а не на шаге «страна» —
+        # недозаполненные анкеты больше не попадают в рассылку
+        data = await state.get_data()
+        await save_candidate_from_state(ctx, session, cb.from_user, data, mode)
         await cb.message.answer(texts.CAND_DONE)
         await finish_candidate_wizard(cb, state, ctx, session)
         return

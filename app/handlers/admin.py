@@ -101,12 +101,21 @@ async def cmd_broadcast(m: Message, ctx: Ctx, state: FSMContext):
 
 @router.message(BcW.text, filters.TEXT)
 async def bc_text(m: Message, state: FSMContext):
-    # /cancel и другие команды перехватываются глобальными хендлерами common
-    await state.update_data(bc_text=m.text.strip()[:4000])
+    """Текст рассылки: сначала показываем его админу с HTML-разбором —
+    невалидную разметку Telegram поймает здесь, а не на каждом чате."""
+    from aiogram.exceptions import TelegramBadRequest
+
+    text = m.text.strip()[:4000]
+    try:
+        await m.answer(text)
+    except TelegramBadRequest as e:
+        await m.answer(texts.BROADCAST_BAD_HTML.format(
+            reason=html.quote(str(e))))
+        return  # остаёмся в BcW.text
+    await state.update_data(bc_text=text)
     await state.set_state(BcW.confirm)
-    await m.answer(texts.BROADCAST_CONFIRM.format(
-        target="выбрать ниже", preview=m.text.strip()[:500]),
-        reply_markup=broadcast_target_kb())
+    await m.answer(texts.BROADCAST_CONFIRM.format(target="выбрать ниже"),
+                   reply_markup=broadcast_target_kb())
 
 
 @router.callback_query(BcW.confirm, F.data.startswith("bc:"))
@@ -118,15 +127,12 @@ async def bc_target(cb: CallbackQuery, ctx: Ctx, state: FSMContext, session):
         await state.clear()
         await cb.answer("Отменено")
         return
-    target = {"bc:all": "all", "bc:cand": "cand", "bc:rec": "rec"}[cb.data]
     await cb.answer()
-    data = await state.get_data()
-    text = data.get("bc_text", "")
+    target = {"bc:all": "all", "bc:cand": "cand", "bc:rec": "rec"}[cb.data]
     target_titles = {"all": "всем пользователям", "cand": "активным кандидатам",
                      "rec": "активным рекрутерам"}
     await cb.message.answer(
-        texts.BROADCAST_CONFIRM.format(
-            target=target_titles[target], preview=text[:500]),
+        texts.BROADCAST_CONFIRM.format(target=target_titles[target]),
         reply_markup=broadcast_confirm_kb())
     await state.update_data(bc_target=target)
 
@@ -183,7 +189,7 @@ async def cmd_add_channel(m: Message, ctx: Ctx, session):
     try:
         posts = await client.fetch_posts(name)
     except Exception as e:  # noqa: BLE001
-        await m.answer(f"Канал @{html.quote(name)} не прочитался: {e}")
+        await m.answer(f"Канал @{html.quote(name)} не прочитался: {html.quote(str(e))}")
         return
     finally:
         await client.close()
@@ -205,7 +211,7 @@ async def cmd_del_channel(m: Message, ctx: Ctx, session):
         return
     name = (m.text or "").replace("/del_channel", "").strip().lstrip("@")
     if not name:
-        await m.answer("Формат: /del_channel <имя_канала>")
+        await m.answer("Формат: /del_channel &lt;имя_канала&gt;")
         return
     if await repo.del_channel(session, name):
         await m.answer(f"✅ Канал @{html.quote(name)} удалён из парсинга.")
@@ -242,7 +248,7 @@ async def cmd_resolve(m: Message, ctx: Ctx, session):
         return
     parts = (m.text or "").split()
     if len(parts) < 2 or not parts[1].isdigit():
-        await m.answer("Формат: /resolve <id репорта>")
+        await m.answer("Формат: /resolve &lt;id репорта&gt;")
         return
     rid = int(parts[1])
     from app.models import Vacancy, VacancyReport
@@ -269,7 +275,7 @@ async def cmd_ban(m: Message, ctx: Ctx, session):
         return
     parts = (m.text or "").split()
     if len(parts) < 2 or not parts[1].lstrip("@").isdigit():
-        await m.answer("Формат: /ban <telegram_id>")
+        await m.answer("Формат: /ban &lt;telegram_id&gt;")
         return
     uid = int(parts[1].lstrip("@"))
     if ctx.cfg.is_admin(uid):
@@ -287,7 +293,7 @@ async def cmd_unban(m: Message, ctx: Ctx, session):
         return
     parts = (m.text or "").split()
     if len(parts) < 2 or not parts[1].lstrip("@").isdigit():
-        await m.answer("Формат: /unban <telegram_id>")
+        await m.answer("Формат: /unban &lt;telegram_id&gt;")
         return
     uid = int(parts[1].lstrip("@"))
     if await repo.set_banned(session, uid, False):
