@@ -168,6 +168,21 @@ async def cmd_post(m: Message, state: FSMContext, session):
     await m.answer(texts.VAC_TITLE)
 
 
+@router.callback_query(F.data == "post:start")
+async def post_start(cb: CallbackQuery, state: FSMContext, session):
+    """Кнопка меню «Разместить вакансию» (P0-3: раньше не обрабатывалась)."""
+    await cb.answer()
+    if await _wizard_busy(cb.message, state):
+        return
+    rec = await repo.get_recruiter(session, cb.from_user.id)
+    if not rec:
+        await state.set_state(RecW.name)
+        await cb.message.answer("Сначала короткий профиль рекрутера.\n\n" + texts.REC_NAME)
+        return
+    await state.set_state(VacW.title)
+    await cb.message.answer(texts.VAC_TITLE)
+
+
 @router.message(VacW.title, TEXT)
 async def vac_title(m: Message, state: FSMContext):
     await state.update_data(v_title=m.text.strip()[:200])

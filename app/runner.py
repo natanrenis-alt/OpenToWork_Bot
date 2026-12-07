@@ -74,6 +74,26 @@ def build_admin_dispatcher(ctx: Ctx) -> Dispatcher:
     return dp
 
 
+BOT_COMMANDS = (
+    ("start", "Главное меню"),
+    ("menu", "Меню"),
+    ("vacancies", "Вакансии за неделю"),
+    ("post", "Разместить вакансию"),
+    ("search", "Поиск кандидатов"),
+    ("favorites", "Избранное"),
+    ("myvacancies", "Мои вакансии"),
+    ("help", "Справка"),
+)
+
+
+async def setup_bot_commands(bot: Bot) -> None:
+    """Зарегистрировать команды в меню Telegram (P0-3: раньше не делалось)."""
+    from aiogram.types import BotCommand
+
+    await bot.set_my_commands(
+        [BotCommand(command=c, description=d) for c, d in BOT_COMMANDS])
+
+
 async def pump_moderation(ctx: Ctx) -> None:
     """pending-вакансии → карточки админу в предложку (одноразово).
 
@@ -176,6 +196,12 @@ async def main() -> None:
     ame = await admin_bot.me()
     log.info("Предложка: @%s", ame.username)
     log.info("Админ-чат модерации: %s", cfg.admin_chat_id)
+
+    await setup_bot_commands(bot)
+    from aiogram.types import BotCommand
+
+    await admin_bot.set_my_commands(
+        [BotCommand(command="start", description="Очередь модерации")])
 
     pump = asyncio.create_task(pump_moderation(ctx))
     tick = asyncio.create_task(schedulers_tick(ctx))

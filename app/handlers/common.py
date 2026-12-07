@@ -170,7 +170,8 @@ async def show_main_menu(m: Message, state: FSMContext, ctx: Ctx, dbuser,
     if dbuser.is_admin:
         parts.append(texts.MENU_ADMIN.format(
             suggestion_bot="@" + (await ctx.admin_bot.me()).username))
-    await m.answer("\n\n".join(parts), reply_markup=main_menu_kb(dbuser.is_admin))
+    await m.answer("\n\n".join(parts), reply_markup=main_menu_kb(
+        has_cand=bool(cand), has_rec=bool(rec), is_admin=dbuser.is_admin))
 
 
 @router.message(Command("help"))
@@ -232,7 +233,9 @@ async def role_pick(cb: CallbackQuery, state: FSMContext, ctx: Ctx, session):
         await state.set_state(RecW.name)
         await cb.message.answer(texts.REC_NAME)
         return
-    # кандидат (или «оба» — начнём с кандидата)
+    # кандидат; «оба» — последовательно: сначала кандидат, потом рекрутер (P0-3)
+    if cb.data == "role:both":
+        await state.update_data(both_pending=True)
     await state.set_state(CandW.name)
     await cb.message.answer(texts.CAND_NAME)
 
@@ -447,7 +450,9 @@ async def freq_pick(cb: CallbackQuery, state: FSMContext, ctx: Ctx, session):
 
 async def finish_candidate_wizard(cb: CallbackQuery, state: FSMContext, ctx: Ctx,
                                   session):
-    """Профиль создан: показать карточку и меню; предложить профиль рекрутера."""
+    """Профиль создан: показать карточку и меню; role:both → визард рекрутера."""
+    data = await state.get_data()
+    both_pending = bool(data.get("both_pending"))
     await state.clear()
     cand = await repo.get_candidate(session, cb.from_user.id)
     if cand:
@@ -455,10 +460,22 @@ async def finish_candidate_wizard(cb: CallbackQuery, state: FSMContext, ctx: Ctx
                                   cb.from_user.id, self_view=True)
     dbuser = await repo.get_user(session, cb.from_user.id)
     rec = await repo.get_recruiter(session, cb.from_user.id)
+    if both_pending and not rec:
+        # P0-3: «оба профиля» — после кандидата сразу запускаем визард рекрутера
+        from app.handlers.recruiter import RecW
+
+        await state.set_state(RecW.name)
+        await cb.message.answer(
+            "👤 Кандидат готов! Теперь создадим профиль рекрутера — так вы "
+            "сможете и вакансии публиковать, и людей искать.\n\n"
+            + texts.REC_NAME)
+        return
     if not rec:
         await cb.message.answer(
             "💡 Если вы также ищете кандидатов — можно завести профиль "
             "рекрутера: /start → «Сменить роль».",
-            reply_markup=main_menu_kb(bool(dbuser and dbuser.is_admin)))
+            reply_markup=main_menu_kb(
+                has_cand=bool(cand), has_rec=False,
+                is_admin=bool(dbuser and dbuser.is_admin)))
     else:
         await show_main_menu(cb.message, state, ctx, dbuser, session)

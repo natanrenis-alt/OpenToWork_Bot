@@ -153,29 +153,22 @@ def report_reasons_kb(kind: str, target_id: int) -> InlineKeyboardMarkup:
 # ---------------------------------------------------------------- меню
 
 
-def candidate_menu_kb(want_all: bool) -> InlineKeyboardMarkup:
-    return _kb([
-        [cb("🔎 Вакансии за неделю", "vac:0")],
-        [cb("🌐 Все вакансии" if not want_all else "🎯 Только по моим ролям", "wantall:toggle"),
-         cb("⚙️ Настройки", "settings:open")],
-        [cb("👤 Моя карточка", "profile:view")],
-    ])
+def main_menu_kb(has_cand: bool, has_rec: bool, is_admin: bool = False) -> InlineKeyboardMarkup:
+    """Меню по реально существующим профилям (P0-3): кандидат / рекрутер / оба.
 
-
-def recruiter_menu_kb() -> InlineKeyboardMarkup:
-    return _kb([
-        [cb("📋 Разместить вакансию", "post:start")],
-        [cb("🔎 Поиск кандидатов", "search:start")],
-        [cb("⭐ Избранное", "fav:0"), cb("📂 Мои вакансии", "myvac:open")],
-    ])
-
-
-def main_menu_kb(is_admin: bool) -> InlineKeyboardMarkup:
-    rows = [
-        [cb("🔎 Вакансии", "vac:0"), cb("🔎 Кандидаты", "search:start")],
-        [cb("👤 Профиль", "profile:view"), cb("⚙️ Настройки", "settings:open")],
-        [cb("🔄 Сменить роль", "role:switch")],
-    ]
+    Раньше меню было одинаковым для всех: у кандидата была кнопка «Кандидаты»
+    (вела в онбординг рекрутера), а у рекрутера не было «Разместить вакансию»,
+    «Избранного» и «Моих вакансий».
+    """
+    rows = []
+    if has_cand:
+        rows.append([cb("🔎 Вакансии за неделю", "vac:0")])
+    if has_rec:
+        rows.append([cb("📋 Разместить вакансию", "post:start"),
+                     cb("🔎 Поиск кандидатов", "search:start")])
+        rows.append([cb("⭐ Избранное", "fav:0"), cb("📂 Мои вакансии", "myvac:open")])
+    rows.append([cb("👤 Профиль", "profile:view"), cb("⚙️ Настройки", "settings:open")])
+    rows.append([cb("🔄 Сменить роль", "role:switch")])
     if is_admin:
         rows.append([cb("🛡 Админ-панель", "adm:panel")])
     return _kb(rows)
