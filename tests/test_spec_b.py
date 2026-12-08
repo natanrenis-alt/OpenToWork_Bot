@@ -298,6 +298,16 @@ class TestOnboarding:
         assert "Шаг 9/10" in all_texts   # страна — «Почти готово»
         assert "Шаг 10/10" in all_texts  # периодичность — «Последний шаг»
 
+    async def test_cv_step_has_skip_button(self, env):
+        """B2.2: на шаге CV есть inline-кнопка «Пропустить»."""
+        await feed(env, upd(1, callback_query=cbq("role:cand", 42)))
+        await feed(env, upd(2, message=msg("Анна", 42)))
+        await feed(env, upd(3, message=msg("Python Dev", 42)))
+        await feed(env, upd(4, message=msg(ABOUT, 42)))
+        datas = [d for kb in tgmock.sent_markups(env.main_bot)
+                 for d in [b.callback_data for row in kb.inline_keyboard for b in row]]
+        assert "skip:cand_cv" in datas
+
     async def test_cv_optional_skip_button(self, env):
         await feed(env, upd(1, callback_query=cbq("role:cand", 42)))
         await feed(env, upd(2, message=msg("Анна", 42)))

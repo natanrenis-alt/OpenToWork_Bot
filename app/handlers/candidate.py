@@ -83,7 +83,8 @@ async def w_about(m: Message, state: FSMContext):
         return
     await state.update_data(about=m.text.strip()[:4000])
     await state.set_state(CandW.cv)
-    await m.answer(texts.CAND_CV)
+    # B2.2: CV необязателен — кнопка «Пропустить» на шаге
+    await m.answer(texts.CAND_CV, reply_markup=skip_kb("skip:cand_cv"))
 
 
 @router.message(CandW.about)
