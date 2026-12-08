@@ -17,7 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import repo
 from app.config import Config, load_config
 from app.db import init_db, make_engine, make_session_factory
-from app.parsing import looks_russian
+from app.models import SeenExternalId
+from app.parsing import is_allowed_language
 from app.textparse import looks_like_vacancy, parse_vacancy_text
 from app.tg_channels import ChannelClient
 from worker.hirify import (
@@ -144,7 +145,8 @@ class Worker:
                     continue  # старьё: окно свежести
                 if not looks_like_vacancy(post.get("text", "")):
                     continue
-                if not looks_russian(post.get("text", "")):
+                if not is_allowed_language(post.get("text", ""),
+                                           self.cfg.vacancy_langs):
                     continue
                 pv = parse_vacancy_text(
                     post["text"],
@@ -184,7 +186,7 @@ class Worker:
         inserted = skipped = 0
         fresh_border = datetime.now(timezone.utc) - timedelta(days=self.cfg.channel_fresh_days)
         for card in cards.values():
-            if not worth_taking(card):
+            if not worth_taking(card, langs=self.cfg.vacancy_langs):
                 skipped += 1
                 continue
             # свежесть каталога: старые карточки на модерацию не тащим
@@ -196,29 +198,44 @@ class Worker:
             # дедуп: уже брали эту вакансию — детали не дёргаем повторно
             if await repo.vacancy_exists(s, f"hirify:{card.vacancy_id}"):
                 continue
-            try:
-                detail = await client.fetch_detail(card.slug)
-                text = str(detail.get("clear_text") or detail.get("text") or "")
-                res = await client.fetch_contacts(card.slug)
-                if not res.contacts:
-                    skipped += 1
-                    continue
-                pv = card_to_parsed(card, text, res.contacts)
-                if await repo.insert_parsed_vacancy(
-                        s, pv, ttl_days=self.cfg.vacancy_ttl_days,
-                        auto_approve=self.cfg.hirify_auto_approve):
-                    inserted += 1
-            except HirifyNoFreeContacts:
-                log.warning("Hirify: бесплатные контакты исчерпаны — остаток пропускаю")
+            # B6: до двух попыток на карточку — после протухшей сессии и
+            # успешного перелогина повторяем ЭТУ ЖЕ карточку в том же проходе
+            stop_pass = False
+            for attempt in (0, 1):
+                try:
+                    detail = await client.fetch_detail(card.slug)
+                    text = str(detail.get("clear_text") or detail.get("text") or "")
+                    res = await client.fetch_contacts(card.slug)
+                    if not res.contacts:
+                        # B6: карточка без бесплатных контактов — надгробие,
+                        # чтобы не перезапрашивать её каждые 15 минут
+                        s.add(SeenExternalId(
+                            external_id=f"hirify:{card.vacancy_id}"))
+                        await s.flush()
+                        skipped += 1
+                    else:
+                        pv = card_to_parsed(card, text, res.contacts)
+                        if await repo.insert_parsed_vacancy(
+                                s, pv, ttl_days=self.cfg.vacancy_ttl_days,
+                                auto_approve=self.cfg.hirify_auto_approve):
+                            inserted += 1
+                        else:
+                            skipped += 1
+                    break
+                except HirifyNoFreeContacts:
+                    log.warning("Hirify: бесплатные контакты исчерпаны — остаток пропускаю")
+                    stop_pass = True
+                    break
+                except HirifySessionExpired:
+                    log.warning("Hirify: сессия протухла — пробую перелогиниться")
+                    if attempt == 0 and await self._relogin(client):
+                        continue  # повтор этой же карточки с новой сессией
+                    break  # перелогин не удался — до следующего прохода
+                except HirifyError as e:
+                    log.warning("Hirify: вакансия %s пропущена: %s", card.slug, e)
+                    break
+            if stop_pass:
                 break
-            except HirifySessionExpired:
-                log.warning("Hirify: сессия протухла — пробую перелогиниться")
-                if await self._relogin(client):
-                    continue  # следующая вакансия с новой сессией
-                break
-            except HirifyError as e:
-                log.warning("Hirify: вакансия %s пропущена: %s", card.slug, e)
-                continue
             await asyncio.sleep(3.0)  # «человеческий» темп
         if inserted:
             log.info("Hirify: +%d вакансий в модерацию (пропущено %d)",

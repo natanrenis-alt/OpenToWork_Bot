@@ -38,7 +38,14 @@ _TG_USER_LINK_RE = re.compile(
 
 
 class _PostExtractor(HTMLParser):
-    """Посты из t.me/s: id (data-post="канал/123"), текст, дата, контакты из href."""
+    """Посты из t.me/s: id (data-post="канал/123"), текст, дата, контакты из href.
+
+    Блок ответа (цитата, tgme_widget_message_reply) не захватывается: у его
+    текста класс «tgme_widget_message_text js-message_reply_text», а текст
+    поста — «tgme_widget_message_text js-message_text». Классы сравниваем
+    по токенам: подстрока раньше включала захват и на reply-тексте, и
+    цитата попадала в начало поста (A6).
+    """
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -53,17 +60,24 @@ class _PostExtractor(HTMLParser):
         self._anchor_href = ""
         self._anchor_parts: list[str] = []
         self._contact_candidates: list[str] = []
+        # блок ответа (цитата): тег элемента и глубина вложенных div внутри
+        self._reply_tag = ""
+        self._reply_depth = 0
 
     def handle_starttag(self, tag: str, attrs) -> None:
         a = {k: (v or "") for k, v in attrs}
         cls = a.get("class") or ""
-        if tag == "div" and "tgme_widget_message_wrap" in cls:
+        tokens = set(cls.split())
+        if tag == "div" and "tgme_widget_message_wrap" in tokens:
             self._flush()
             self._id = None
             self._dt = ""
             self._parts = []
             self._contact_candidates = []
             self._post_open = True
+            self._capture = False
+            self._reply_tag = ""
+            self._reply_depth = 0
             dp = a.get("data-post") or ""
             if dp:
                 mid = dp.partition("/")[2]
@@ -72,6 +86,17 @@ class _PostExtractor(HTMLParser):
         if not self._post_open:
             return
         data_post = a.get("data-post") or ""
+        if "tgme_widget_message_reply" in tokens and not self._reply_tag:
+            # цитата-ответ: ничего внутри блока не захватываем
+            self._reply_tag = tag
+            self._reply_depth = 1
+            return
+        if self._reply_depth:
+            # вложенный тег внутри reply-блока (div с именем автора, текст
+            # цитаты и пр.) — только считаем вложенность div
+            if tag == "div":
+                self._reply_depth += 1
+            return
         if tag == "div" and data_post and self._id is None:
             mid = data_post.partition("/")[2]
             self._id = int(mid) if mid.isdigit() else None
@@ -79,7 +104,8 @@ class _PostExtractor(HTMLParser):
                 self._channel = data_post.partition("/")[0]
         elif tag == "time" and not self._dt:
             self._dt = a.get("datetime") or ""
-        elif tag == "div" and "tgme_widget_message_text" in cls:
+        elif tag == "div" and "tgme_widget_message_text" in tokens \
+                and "js-message_reply_text" not in tokens:
             self._capture = True
         if self._capture:
             if tag == "br":
@@ -97,6 +123,14 @@ class _PostExtractor(HTMLParser):
                     self._anchor_parts = []
 
     def handle_endtag(self, tag: str) -> None:
+        if self._reply_depth:
+            # закрываем вложенные div reply-блока либо сам блок ответа
+            if tag == "div" and self._reply_depth > 1:
+                self._reply_depth -= 1
+            elif tag == self._reply_tag:
+                self._reply_depth = 0
+                self._reply_tag = ""
+            return
         if self._capture and tag == "div":
             self._capture = False
         if tag == "a":

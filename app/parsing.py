@@ -105,38 +105,72 @@ HIRIFY_USERNAMES = {
 
 # ------------------------------------------------------------------ формат работы
 
+# Границы слова для русских токенов: «офис» внутри «офисный» не считается.
+_WB = r"(?<![\wа-яё])"
+_WB_END = r"(?![\wа-яё])"
+
 FORMAT_TOKENS: list[tuple[re.Pattern, str]] = [
-    (re.compile(r"(?i)\bglobal\s+remote\b"), "Global Remote"),
+    (re.compile(r"(?i)global\s+remote"), "Global Remote"),
     (re.compile(r"(?i)\bremote\b"), "Remote"),
-    (re.compile(r"(?i)\b(удал[её]нн\w*|дистанционн\w*)"), "Remote"),
+    (re.compile(rf"(?i){_WB}(?:удал[её]н\w*|дистанц\w*){_WB_END}"), "Remote"),
+    (re.compile(r"(?i)work\s+from\s+home"), "Remote"),
+    (re.compile(rf"(?i){_WB}из\s+дома{_WB_END}"), "Remote"),
     (re.compile(r"(?i)\bhybrid\b"), "Hybrid"),
-    (re.compile(r"(?i)\bгибрид\w*"), "Hybrid"),
+    (re.compile(rf"(?i){_WB}гибрид\w*"), "Hybrid"),
     (re.compile(r"(?i)\b(?:onsite|on-site|in-office)\b"), "Onsite"),
-    (re.compile(r"(?i)(?<![\wа-яё])офис(?:е|а|у|ом|ах|ми)?(?![\wа-яё])"), "Onsite"),
+    # «офис» — формат работы, но «офис-менеджер/администратор/ассистент» —
+    # должность: после слова не должно идти этих продолжений
+    (re.compile(
+        rf"(?i){_WB}офис(?:е|а|у|ом|ах|ми)?{_WB_END}"
+        rf"(?![\s-]*(?:менеджер|администратор|ассистент)\w*)"), "Onsite"),
 ]
 
 
 def detect_work_format(page_text: str) -> str:
-    """Канонический формат работы по началу текста."""
-    head = (page_text or "")[:2500]
+    """Канонический формат работы по началу текста (первые 1500 символов).
+
+    Собираем ВСЕ найденные категории и выбираем по приоритету:
+    гибрид > офис+удалка (это гибрид) > глобальная удалёнка > удалёнка >
+    офис > ничего.
+    """
+    head = (page_text or "")[:1500]
+    found: set[str] = set()
     for rx, canonical in FORMAT_TOKENS:
         if rx.search(head):
-            return canonical
+            found.add(canonical)
+    if "Hybrid" in found:
+        return "Hybrid"
+    if {"Remote", "Onsite"} <= found:
+        return "Hybrid"
+    if "Global Remote" in found:
+        return "Global Remote"
+    if "Remote" in found:
+        return "Remote"
+    if "Onsite" in found:
+        return "Onsite"
     return ""
 
 
 # ------------------------------------------------------------------ грейды
 
-# Порядок важен: ищем с вершины карьерной лестницы вниз
-GRADE_TOKENS: list[tuple[re.Pattern, str]] = [
+# Порядок важен: ищем с вершины карьерной лестницы вниз. Третий элемент
+# кортежа — title_only: токен учитывается ТОЛЬКО в заголовке (руководитель
+# в теле — обычно «подчиняетесь руководителю», а не грейд вакансии).
+GRADE_TOKENS: list[tuple[re.Pattern, str, bool]] = [
     (re.compile(r"(?i)\b(?:c[-\s]?(?:eo|to|fo|oo|mo|ho|level)|chief(?:\s+\w+)?"
-                r"|(?:ceo|cto|cfo|coo|cmo|cho)\b)"), "c_level"),
-    (re.compile(r"(?i)\b(?:head\s+of|руководител\w+|директор\w*)\b"), "lead"),
-    (re.compile(r"(?i)\blead\b|\b(?:тех)?лид\w*\b"), "lead"),
-    (re.compile(r"(?i)\b(?:senior|sen\b|сень\w*|синь\w*)\b"), "senior"),
-    (re.compile(r"(?i)\b(?:middle|mid\b|мид\w*)\b"), "middle"),
-    (re.compile(r"(?i)\b(?:junior|jun\b|джун\w*)\b"), "junior"),
-    (re.compile(r"(?i)\b(?:intern|стаж[её]р\w*|trainee)\b"), "intern"),
+                r"|(?:ceo|cto|cfo|coo|cmo|cho)\b)"), "c_level", False),
+    (re.compile(r"(?i)\bhead\s+of\b"), "lead", False),
+    (re.compile(rf"(?i){_WB}(?:руководител\w+|директор\w*)"), "lead", True),
+    # lead-менеджер по лидогенерации — не грейд: отсекаем lead gen/generation,
+    # «лиды», «лидген», «лидогенерация»; тимлид/техлид — грейд
+    (re.compile(
+        r"(?i)\blead\b(?!\s*(?:gen\w*|generation))"
+        rf"|{_WB}(?:техлид\w*|тимлид\w*|(?:тех)?лид(?!ген|огенер|ы(?![\wа-яё]))\w*)"),
+        "lead", False),
+    (re.compile(r"(?i)\b(?:senior|sen\b|сень\w*|синь\w*)\b"), "senior", False),
+    (re.compile(r"(?i)\b(?:middle|mid\b|мид\w*)\b"), "middle", False),
+    (re.compile(r"(?i)\b(?:junior|jun\b|джун\w*)\b"), "junior", False),
+    (re.compile(r"(?i)\b(?:intern|стаж[её]р\w*|trainee)\b"), "intern", False),
 ]
 
 GRADE_TITLES: dict[str, str] = {
@@ -146,9 +180,18 @@ GRADE_TITLES: dict[str, str] = {
 
 
 def detect_grade(text: str, title: str = "") -> str:
-    """Грейд по заголовку и началу текста: 'c_level' > 'lead' > … > ''."""
-    for rx, grade in GRADE_TOKENS:
-        if rx.search(title or "") or rx.search((text or "")[:400]):
+    """Грейд по заголовку и началу текста: 'c_level' > 'lead' > … > ''.
+
+    «руководитель/директор» считаем только в заголовке: в теле текста это
+    чаще «подчиняетесь руководителю», а не уровень самой вакансии.
+    """
+    title_s = title or ""
+    head = (text or "")[:400]
+    for rx, grade, title_only in GRADE_TOKENS:
+        if title_only:
+            if rx.search(title_s):
+                return grade
+        elif rx.search(title_s) or rx.search(head):
             return grade
     return ""
 
@@ -156,20 +199,23 @@ def detect_grade(text: str, title: str = "") -> str:
 # ------------------------------------------------------------------ зарплата
 
 _NUM = r"(?:\d{1,3}(?:[.,\u00a0\s]\d{3})+|\d+(?:[.,]\d+)?)"
-_CUR = r"(?:usdt|usdc|usd|dollar\w*|uah|грн\w*|руб\w*|rsd|\$|₽|€|£)"
+_CUR = (r"(?:eur|euro|евро|gbp|chf|pln|kzt|aed|try|gel|amd|byn|cad|aud"
+        r"|usdt|usdc|usd|dollar\w*|долл\w*|uah|грн\w*|руб\w*|rub|rsd|\$|₽|€|£)")
 
 SALARY_RE = re.compile(
     rf"""(?ix)
     (?:
         (?P<pre_cur>{_CUR})\s*
         (?P<lo1>{_NUM})
+        (?:\s*(?P<klo1>к|k|тыс\w*))?
         (?:\s*(?:[–—-]|\sдо\s|\sto\s)\s*(?P<hi1>{_NUM}))?
-        (?:\s*(?P<k1>к|k|тыс\w*))?
+        (?:\s*(?P<khi1>к|k|тыс\w*))?
       |
         (?P<from>(?:от|до|up\s+to)\s+)?
         (?P<lo2>{_NUM})
+        (?:\s*(?P<klo2>к|k|тыс\w*))?
         (?:\s*(?:[–—-]|\sдо\s|\sto\s)\s*(?P<hi2>{_NUM}))?
-        (?:\s*(?P<k2>к|k|тыс\w*))?
+        (?:\s*(?P<khi2>к|k|тыс\w*))?
         (?:\s*(?P<plus>\+))?
         \s*
         (?P<post_cur>{_CUR})?
@@ -180,13 +226,22 @@ SALARY_RE = re.compile(
     """,
 )
 
+# Валютное слово/символ где угодно в тексте (для поиска в той же строке и
+# для правила «₽ по умолчанию только если валюты нет вообще»)
+_ANY_CUR_RE = re.compile(
+    r"(?i)(?<![\wа-яё])(?:eur|euro|евро|gbp|chf|pln|kzt|aed|try|gel|amd|byn|"
+    r"cad|aud|usdt|usdc|usd|dollar\w*|долл\w*|uah|грн\w*|руб\w*|rub|rsd|\$|₽|€|£)")
+
 _CURRENCY_MAP = {
-    "$": "$", "dollar": "$", "dollars": "$",
+    "$": "$", "dollar": "$", "dollars": "$", "долл": "$",
     "usd": "USD", "usdt": "USDT", "usdc": "USDC",
     "₽": "₽", "rub": "₽", "руб": "₽",
-    "€": "EUR", "eur": "EUR",
+    "€": "EUR", "eur": "EUR", "euro": "EUR", "евро": "EUR",
+    "£": "GBP", "gbp": "GBP",
     "uah": "UAH", "грн": "UAH",
-    "rsd": "RSD", "£": "GBP",
+    "rsd": "RSD", "chf": "CHF", "pln": "PLN", "kzt": "KZT", "aed": "AED",
+    "try": "TRY", "gel": "GEL", "amd": "AMD", "byn": "BYN",
+    "cad": "CAD", "aud": "AUD",
 }
 _UNIT_MAP = {
     "/мес": "/мес", "в месяц": "/мес", "/month": "/мес", "per month": "/мес", "monthly": "/мес",
@@ -220,26 +275,51 @@ def _currency_of(cur: str) -> str:
 
 
 def parse_salary(text: str) -> str:
-    """Первая распознанная зарплата («3 000 – 5 000 $/мес»); '' = не нашли."""
+    """Первая распознанная зарплата («3 000 – 5 000 $/мес»); '' = не нашли.
+
+    Суффикс к/k/тыс допускается у каждой границы (3к-4к, 3-4к, 3 к – 4 к):
+    есть хоть у одной — обе границы умножаются на 1000 (при условии, что
+    граница без суффикса не больше 999). Валюта: рядом с числом → в любой
+    точке той же строки; ₽ по умолчанию — только если во всём тексте нет
+    ни одного валютного слова/символа.
+    """
     for m in SALARY_RE.finditer(text):
         g = m.groupdict()
-        cur_raw = g.get("pre_cur") or g.get("post_cur") or ""
-        k = (g.get("k1") or g.get("k2") or "")
         lo_raw, hi_raw = g.get("lo1") or g.get("lo2"), g.get("hi1") or g.get("hi2")
-        if (not lo_raw and not hi_raw) or (not cur_raw and not k):
+        if not lo_raw and not hi_raw:
             continue
+        klo = bool(g.get("klo1") or g.get("klo2"))
+        khi = bool(g.get("khi1") or g.get("khi2"))
+        cur_raw = g.get("pre_cur") or g.get("post_cur") or ""
+        if not cur_raw:
+            # валюта может стоять в той же строке отдельно от числа
+            # (до или после): «Ставка (EUR): 3-4», «зп 3-4к в евро»
+            ls = text.rfind("\n", 0, m.start()) + 1
+            le = text.find("\n", m.start())
+            line = text[ls:le if le != -1 else len(text)]
+            lm = _ANY_CUR_RE.search(line)
+            if lm:
+                cur_raw = lm.group(0)
+        if not cur_raw and not (klo or khi):
+            continue
+        if not cur_raw:
+            # ₽ по умолчанию — только если во всём тексте нет другой валюты
+            if _ANY_CUR_RE.search(text):
+                continue
+            cur_raw = "₽"
 
-        def val(raw: str | None) -> float | None:
+        def val(raw: str | None, own_k: bool, other_k: bool) -> float | None:
             if raw is None:
                 return None
             n = _to_number(raw)
-            if k:
+            if own_k:
+                n *= 1000
+            elif other_k and n <= 999:
+                # суффикс у другой границы: 3-4к = 3 000 – 4 000
                 n *= 1000
             return n
 
-        lo, hi = val(lo_raw), val(hi_raw)
-        if not cur_raw and k:
-            cur_raw = "₽" if k.lower().startswith("к") or k.lower().startswith("тыс") else "$"
+        lo, hi = val(lo_raw, klo, khi), val(hi_raw, khi, klo)
 
         def unit() -> str:
             u = (g.get("unit") or "").lower().strip()
@@ -472,3 +552,33 @@ def looks_russian(text: str, threshold: float = 0.25) -> bool:
     cyr = len(_CYR_RE.findall(sample))
     lat = len(_LAT_RE.findall(sample))
     return cyr > 0 and cyr / (cyr + lat) >= threshold
+
+
+def looks_english(text: str, threshold: float = 0.7) -> bool:
+    """Достаточно ли латиницы, чтобы считать текст английским.
+
+    Порог 70% — зеркально looks_russian: англоязычные вакансии (iGaming,
+    крипта) содержат русские имена брендов, но язык изложения — английский.
+    """
+    if not text:
+        return False
+    sample = text[:2000].lower()
+    cyr = len(_CYR_RE.findall(sample))
+    lat = len(_LAT_RE.findall(sample))
+    return lat > 0 and lat / (cyr + lat) >= threshold
+
+
+def is_allowed_language(text: str, langs: tuple[str, ...] | list[str]) -> bool:
+    """Проходит ли текст языковой фильтр воркера (VACANCY_LANGS).
+
+    True, если текст распознан русским и «ru» разрешён, либо английским
+    и «en» разрешён. Пустой список langs — фильтр выключен (всё проходит).
+    """
+    allowed = {str(x).strip().lower() for x in (langs or ()) if str(x).strip()}
+    if not allowed:
+        return True
+    if "ru" in allowed and looks_russian(text):
+        return True
+    if "en" in allowed and looks_english(text):
+        return True
+    return False

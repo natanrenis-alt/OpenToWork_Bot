@@ -24,7 +24,10 @@ _LABEL_RE = {
     "company": re.compile(r"(?i)^\s*(?:компания|работодатель|company|employer|от\s+компании)\s*[::]\s*(.+)$"),
     "location": re.compile(r"(?i)^\s*(?:📍|🌍|🗺)?\s*(?:локация|город|место|location|city|place)\s*[::]\s*(.+)$"),
 }
-_COMPANY_INLINE_RE = re.compile(r"(?i)(?:в|от)\s+компани[июя]\s+([A-Za-zА-Яа-яЁё0-9&.\- ]{2,40})")
+_COMPANY_INLINE_RE = re.compile(
+    r"(?i)(?:(?:в|от)\s+компани[июя]\s+([A-Za-zА-Яа-яЁё0-9&.\- ]{2,40})"
+    r"|компания\s+([A-Za-zА-Яа-яЁё0-9&.\-]{2,120}?)\s+"
+    r"(?:ищет|приглашает|открыла|набирает|в\s+поиске))")
 _HEADER_SPLIT_RE = re.compile(r"\s*(?:\||@|—|–|·)\s*")
 _TITLE_STOP_RE = re.compile(
     r"(?i)\d|remote|удал|офис|гибрид|hybrid| onsite|зарплат|salary|удалённ")
@@ -154,9 +157,63 @@ def _is_header_like(line: str) -> bool:
 
 def _split_title_company(header: str) -> tuple[str, str]:
     parts = [p.strip() for p in _HEADER_SPLIT_RE.split(header) if p.strip()]
-    if len(parts) >= 2 and not _TITLE_STOP_RE.search(parts[1]) and len(parts[1]) <= 40:
+    if len(parts) >= 2 and not _TITLE_STOP_RE.search(parts[1]) and len(parts[1]) <= 80:
         return parts[0], parts[1]
     return header, ""
+
+
+# ---------------------------------------------------------------- fallback-заголовок
+
+# Конец предложения: точка/!/? с пробелом или концом строки после него
+_SENT_END_RE = re.compile(r"[.!?](?=\s|$)")
+# Глагольные префиксы в начале поста: «Ищем …», «Требуется …» и т.п.
+_TITLE_VERB_PREFIX_RE = re.compile(
+    r"(?i)^(?:ищем|ищу|требуется|нужен|нужна|открыта\s+вакансия|hiring|"
+    r"we\s+are\s+hiring|в\s+поиске)[:\s-]+")
+# «Компания X ищет/приглашает …» — вводная фраза, не заголовок
+_TITLE_COMPANY_INTRO_RE = re.compile(
+    r"(?i)^(?:компания|в\s+компании|от\s+компании)\s+"
+    r"[A-Za-zА-Яа-яЁё0-9&.\-]{2,120}?\s+"
+    r"(?:ищет|ищем|приглашает|приглашаем|открыла|открыл|набирает|набираем|"
+    r"в\s+поиске)[:\s-]+")
+
+
+def _strip_title_prefixes(s: str) -> str:
+    """Убрать вводные префиксы. Не трогаем, если после удаления осталось
+    меньше 5 символов — заголовок не должен опустеть."""
+    for _ in range(3):
+        m = _TITLE_COMPANY_INTRO_RE.match(s) or _TITLE_VERB_PREFIX_RE.match(s)
+        if not m:
+            break
+        rest = s[m.end():].lstrip()
+        if len(rest.strip()) < 5:
+            break
+        s = rest
+    return s
+
+
+def _fallback_title(lines: list[str]) -> str:
+    """Заголовок из первой содержательной строки (A4).
+
+    Режем по первому концу предложения, убираем вводные префиксы, длинный
+    хвост режем по последнему пробелу до позиции 90 и добавляем «…» —
+    никогда не режем посреди слова.
+    """
+    first = next((ln for ln in lines if ln.strip() and not is_counter_line(ln)), "")
+    s = first.strip()
+    if not s:
+        return ""
+    m = _SENT_END_RE.search(s)
+    if m and m.start() > 0:
+        s = s[:m.start()].rstrip(" ,;:-|") or s
+    s = _strip_title_prefixes(s).strip()
+    if len(s) > 90:
+        cut = s[:90]
+        sp = cut.rfind(" ")
+        if sp > 0:
+            cut = cut[:sp]
+        s = cut.rstrip(" ,;:-|") + "…"
+    return s
 
 
 def parse_vacancy_text(
@@ -223,15 +280,14 @@ def parse_vacancy_text(
                         title = title.rstrip(": ") + ": " + extra
             break
 
-    # 3) «в компанию X» внутри текста
+    # 3) «в компанию X» / «Компания X ищет …» внутри текста
     if not company:
         m = _COMPANY_INLINE_RE.search(body)
         if m:
-            company = m.group(1).strip().rstrip(",.")[:40]
+            company = (m.group(1) or m.group(2) or "").strip().rstrip(",.")[:80]
 
     if not title:
-        first = next((ln for ln in lines if ln.strip() and not is_counter_line(ln)), "")
-        title = first.strip()[:60].rstrip(" ,;:-|") or "Вакансия"
+        title = _fallback_title(lines) or "Вакансия"
 
     grade = detect_grade(body, title)
     employment = ""
@@ -248,7 +304,7 @@ def parse_vacancy_text(
         source=source,
         external_id=external_id or f"manual:{digest:08x}",
         title=title.strip()[:90],
-        company=company.strip()[:40],
+        company=company.strip()[:80],
         salary=parse_salary(body),
         work_format=detect_work_format(body),
         employment=employment,
@@ -272,7 +328,7 @@ _ROLE_WORDS = re.compile(
     r"администратор|координатор|консультант|наставник|рекрутер|директор|"
     r"руководитель|должность|вакан(?:сия|ции)|position|vacancy|hiring"
     r")\b")
-_FORMAT_WORDS = re.compile(r"(?i)(удал[её]нн|гибрид|офис|remote|hybrid|onsite|on-site)")
+_FORMAT_WORDS = re.compile(r"(?i)(удал[её]н|гибрид|офис|remote|hybrid|onsite|on-site)")
 _LABEL_WORDS = re.compile(
     r"(?i)(должность|position|компани[ия]|company|зарплата|salary|вилка|зп\b|"
     r"доход|опыт\s|experience|стек|stack|навыки|обязанности|требования|условия|"
@@ -283,11 +339,31 @@ _SEEKER_WORDS = re.compile(
     r"рассматриваю\s+(?:вакансии|предложения)|open\s+to\s+work)\b")
 AUTOCARD_MIN_CHARS = 80
 
+# Признаки закрытой вакансии (A5): такой пост — не вакансия
+_CLOSED_RE = re.compile(
+    r"(?i)(?:вакансия|позиция|набор)\s+(?:уже\s+)?(?:закрыт\w*|неактуальн\w*)"
+    r"|закрыли\s+(?:вакансию|позицию)"
+    r"|(?:position|vacancy)\s+(?:is\s+)?(?:now\s+)?closed"
+    r"|no\s+longer\s+(?:hiring|available)"
+    r"|нашли\s+(?:сотрудника|кандидата)"
+    r"|не\s+актуальн\w*")
+
+
+def looks_like_digest_post(text: str) -> bool:
+    """Пост-список вакансий (дайджест канала): в тексте не меньше трёх
+    РАЗНЫХ личных контактов (регистр не важен). Такая простыня — не одна
+    вакансия, а каталог: как вакансия она теряет смысл (3 контакта,
+    3 должности в одной карточке)."""
+    values = {c.value.lower() for c in collect_contacts(text or "") if c.is_personal}
+    return len(values) >= 3
+
 
 def looks_like_vacancy(text: str) -> bool:
     """Похоже ли сообщение на вакансию (для авто-детекта постов каналов).
 
-    Порог — 3 маяка, зарплата и TG-контакт весят по 2.
+    Порог — 3 маяка, зарплата и TG-контакт весят по 2. Закрытые вакансии
+    (A5, _CLOSED_RE) и посты-списки с тремя и более контактами
+    (looks_like_digest_post) вакансиями не считаются.
     """
     if not text:
         return False
@@ -295,6 +371,10 @@ def looks_like_vacancy(text: str) -> bool:
     if len(body) < AUTOCARD_MIN_CHARS:
         return False
     if _SEEKER_WORDS.search(body):
+        return False
+    if _CLOSED_RE.search(body):
+        return False
+    if looks_like_digest_post(body):
         return False
     score = 0
     if parse_salary(body):

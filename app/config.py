@@ -101,6 +101,10 @@ class Config:
     channel_fresh_days: int = field(default_factory=lambda: _env_int("CHANNEL_FRESH_DAYS", 7))
     vacancy_ttl_days: int = field(default_factory=lambda: _env_int("VACANCY_TTL_DAYS", 21))
     hirify_enabled: bool = field(default_factory=lambda: _env_bool("HIRIFY_ENABLED", True))
+    # языки вакансий, которые воркер берёт в модерацию (A7): ru, en или ru,en
+    vacancy_langs: tuple[str, ...] = field(default_factory=lambda: tuple(
+        x.strip().lower() for x in _env("VACANCY_LANGS", "ru,en").replace(",", " ").split()
+        if x.strip()))
 
     # --- hirify.me (аккаунт создаёт .github/workflows/hirify_auth.yml) ---
     hirify_email: str = field(default_factory=lambda: _env("HIRIFY_EMAIL"))
@@ -133,6 +137,17 @@ class Config:
     # --- антискрейп поиска кандидатов (D5) ---
     search_daily_limit: int = field(default_factory=lambda: _env_int(
         "SEARCH_DAILY_LIMIT", 150))
+    # верхний потолок выдачи поиска кандидатов (B9)
+    search_max_results: int = field(default_factory=lambda: _env_int(
+        "SEARCH_MAX_RESULTS", 200))
+
+    # --- уведомления кандидатам о лайках (B2); админ без лимита ---
+    resume_like_notify_per_day: int = field(default_factory=lambda: _env_int(
+        "RESUME_LIKE_NOTIFY_PER_DAY", 30))
+
+    # --- модерация: нельзя одобрить вакансию без ролей (B11) ---
+    mod_require_roles: bool = field(default_factory=lambda: _env_bool(
+        "MOD_REQUIRE_ROLES", True))
 
     # --- прочее ---
     gate_cache_sec: int = field(default_factory=lambda: _env_int("GATE_CACHE_SEC", 300))

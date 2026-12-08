@@ -27,7 +27,9 @@ from urllib.parse import unquote
 
 import httpx
 
-from app.parsing import ParsedVacancy, TGContact, detect_grade, looks_russian
+from app.parsing import (
+    ParsedVacancy, TGContact, detect_grade, is_allowed_language,
+)
 
 try:  # curl_cffi — TLS-отпечаток Chrome для «дорогих» запросов
     from curl_cffi.requests import Session as CurlSyncSession  # type: ignore[import-untyped]
@@ -463,11 +465,12 @@ def is_free_source(card: Card) -> bool:
     return card.source == "telegram" and bool(card.slug) and not card.is_scam
 
 
-def worth_taking(card: Card, *, russian: bool = True) -> bool:
+def worth_taking(card: Card, *, langs: tuple[str, ...] = ("ru",)) -> bool:
     """Первичный фильтр карточки каталога: не скам, бесплатный источник,
-    русский язык (пользователям нужны русскоязычные вакансии)."""
+    разрешённый язык (VACANCY_LANGS: пользователям нужны вакансии на
+    русском и/или английском — iGaming/крипта в основном англоязычная)."""
     if not is_free_source(card):
         return False
-    if russian and not looks_russian(f"{card.title} {card.tldr}"):
+    if langs and not is_allowed_language(f"{card.title} {card.tldr}", langs):
         return False
     return True
