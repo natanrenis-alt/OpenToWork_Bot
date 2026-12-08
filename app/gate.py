@@ -20,6 +20,17 @@ _OK_STATUSES = {"member", "administrator", "creator"}
 _ADMIN_STATUSES = {"administrator", "creator"}
 
 
+def _is_member(member) -> bool:
+    """Участник: обычные статусы или restricted с is_member=True.
+
+    restricted с is_member — участник «только чтение» (замьючен, но в чате):
+    подписка есть, доступ открываем.
+    """
+    if member.status in _OK_STATUSES:
+        return True
+    return member.status == "restricted" and bool(getattr(member, "is_member", False))
+
+
 class Gate:
     def __init__(self, channel: str, chat: str, cache_sec: int = 300,
                  neg_cache_sec: int = 10) -> None:
@@ -43,7 +54,7 @@ class Gate:
         try:
             for target in (f"@{self.channel}", f"@{self.chat}"):
                 member = await bot.get_chat_member(target, user_id)
-                if member.status not in _OK_STATUSES:
+                if not _is_member(member):
                     ok = False
                     break
                 ok = True

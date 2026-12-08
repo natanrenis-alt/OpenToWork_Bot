@@ -228,17 +228,23 @@ async def adm_reports(cb: CallbackQuery, ctx: Ctx, session):
         await cb.answer("Только для админа", show_alert=True)
         return
     await cb.answer()
-    rows = await repo.open_vacancy_reports(session)
-    if not rows:
+    vac_rows = await repo.open_vacancy_reports(session)
+    res_rows = await repo.open_resume_reports(session)
+    if not vac_rows and not res_rows:
         await cb.message.answer("🚩 Открытых репортов нет.")
         return
     lines = ["🚩 <b>Открытые репорты</b>\n"]
-    for rep, vac in rows[:15]:
+    for rep, vac in vac_rows[:15]:
         lines.append(
-            f"• #{rep.id} вакансия «{html.quote(vac.title[:50])}» — "
+            f"• #{rep.id} (вакансия) «{html.quote(vac.title[:50])}» — "
             f"{html.quote(rep.reason)} (от {rep.user_id})")
-    lines.append("\nСнять репорт: /resolve &lt;id&gt; — вакансия/анкета скрывается, "
-                 "репорт закрывается.")
+    for rep, cand in res_rows[:15]:
+        who = cand.display_name or f"id{rep.candidate_id}"
+        lines.append(
+            f"• #{rep.id} (анкета) «{html.quote(who[:50])}» — "
+            f"{html.quote(rep.reason)} (от {rep.reporter_id})")
+    lines.append("\nСкрыть: /resolve &lt;id&gt; — вакансия, /resolve_r &lt;id&gt; — анкета. "
+                 "Кнопки действий приходят прямо с алертом о репорте.")
     await cb.message.answer("\n".join(lines))
 
 
@@ -263,6 +269,29 @@ async def cmd_resolve(m: Message, ctx: Ctx, session):
         vac.status = "rejected"
         vac.rejection_note = "закрыт по репорту"
     await m.answer(f"✅ Репорт #{rid} закрыт, вакансия скрыта.")
+
+
+@router.message(Command("resolve_r"))
+async def cmd_resolve_r(m: Message, ctx: Ctx, session):
+    """Закрыть репорт на анкету и скрыть кандидата из поиска."""
+    if not is_admin(ctx.cfg, m.from_user.id):
+        return
+    parts = (m.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        await m.answer("Формат: /resolve_r &lt;id репорта&gt;")
+        return
+    rid = int(parts[1])
+    from app.models import CandidateProfile, ResumeReport
+
+    rep = await session.get(ResumeReport, rid)
+    if not rep:
+        await m.answer(f"Репорт #{rid} не найден.")
+        return
+    rep.resolved = True
+    cand = await session.get(CandidateProfile, rep.candidate_id)
+    if cand:
+        cand.active = False
+    await m.answer(f"✅ Репорт #{rid} закрыт, анкета скрыта.")
 
 
 # ---------------------------------------------------------------- баны

@@ -165,8 +165,13 @@ def parse_vacancy_text(
     source: str = "manual",
     external_id: str = "",
     posted_at_iso: str = "",
+    extra_blocklist: frozenset[str] = frozenset(),
 ) -> ParsedVacancy:
-    """Собирает ParsedVacancy из произвольного текста. Не бросает исключений."""
+    """Собирает ParsedVacancy из произвольного текста. Не бросает исключений.
+
+    extra_blocklist — юзернеймы, которые контактами не считаются (например,
+    подпись собственного канала-источника).
+    """
     lines = _clean_lines(text)
     body = "\n".join(lines)
     title, company, location = "", "", ""
@@ -236,7 +241,7 @@ def parse_vacancy_text(
             break
 
     description = "\n".join(desc_lines).strip() or body.strip()
-    contacts = collect_contacts(body)
+    contacts = collect_contacts(body, blocklist=extra_blocklist)
     digest = zlib.crc32(body.encode("utf-8")) & 0xFFFFFFF
 
     return ParsedVacancy(

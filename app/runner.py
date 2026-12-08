@@ -35,6 +35,7 @@ from app.adminbot import render_moderation_card, router as adminbot_router
 from app.config import load_config
 from app.db import init_db, make_engine, make_session_factory
 from app.distribution import Ctx, run_digests
+from app.fsm_storage import DbStorage
 from app.gate import Gate
 from app.handlers.admin import router as admin_router
 from app.handlers.candidate import router as candidate_router
@@ -79,8 +80,10 @@ def _log_admin_down() -> None:
         log.error("Предложка недоступна: админ должен нажать /start у бота предложки")
 
 
-def build_dispatcher(ctx: Ctx, gate: Gate) -> Dispatcher:
-    dp = Dispatcher(storage=MemoryStorage())
+def build_dispatcher(ctx: Ctx, gate: Gate, storage=None) -> Dispatcher:
+    """Диспетчер основного бота. FSM — в БД (DbStorage): незавершённые анкеты
+    переживают рестарт/деплой (тесты могут передать MemoryStorage)."""
+    dp = Dispatcher(storage=storage if storage is not None else DbStorage(ctx.sessions))
     dp["ctx"] = ctx
     dp["gate"] = gate
     # порядок: common (глобальные /start /menu /cancel + общие колбэки) →
@@ -254,7 +257,7 @@ async def run_scheduler_tick(ctx: Ctx) -> dict[str, int] | None:
             await repo.kv_set(s, "cleanup_last_day", today)
             await s.commit()
             removed = await repo.delete_expired_vacancies(
-                s, ctx.cfg.vacancy_ttl_days)
+                s, ctx.cfg.vacancy_ttl_days, tombstone_days=ctx.cfg.tombstone_days)
             await s.commit()
             if removed:
                 log.info("Уборка (бот): удалено %d старых вакансий", removed)
@@ -288,7 +291,8 @@ async def main() -> None:
     admin_bot = Bot(cfg.admin_bot_token,
                     default=DefaultBotProperties(parse_mode="HTML"))
     ctx = Ctx(cfg=cfg, sessions=sessions, bot=bot, admin_bot=admin_bot)
-    gate = Gate(cfg.gate_channel, cfg.gate_chat, cfg.gate_cache_sec)
+    gate = Gate(cfg.gate_channel, cfg.gate_chat, cfg.gate_cache_sec,
+                neg_cache_sec=cfg.gate_neg_cache_sec)
 
     dp = build_dispatcher(ctx, gate)
     adp = build_admin_dispatcher(ctx)

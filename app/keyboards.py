@@ -155,6 +155,32 @@ def report_reasons_kb(kind: str, target_id: int) -> InlineKeyboardMarkup:
     return _kb(rows)
 
 
+def report_action_kb(kind: str, report_id: int) -> InlineKeyboardMarkup:
+    """Кнопки на алерте репорта в предложке: скрыть цель или отклонить жалобу.
+
+    kind: 'v' — вакансия (rpv:...), 'r' — анкета (rpr:...).
+    """
+    if kind == "v":
+        return _kb([
+            [cb("🚫 Скрыть вакансию", f"rpv:{report_id}:hide")],
+            [cb("✅ Отклонить жалобу", f"rpv:{report_id}:dismiss")],
+        ])
+    return _kb([
+        [cb("🚫 Скрыть анкету", f"rpr:{report_id}:hide")],
+        [cb("✅ Отклонить жалобу", f"rpr:{report_id}:dismiss")],
+    ])
+
+
+def edit_profile_kb(has_cand: bool, has_rec: bool) -> InlineKeyboardMarkup:
+    """Меню редактирования существующего профиля (без перезапуска визарда)."""
+    rows = [[cb("👤 Профиль", "profile:view")]]
+    if has_cand:
+        rows.append([cb("🎭 Роли и уровень", "settings:roles")])
+        rows.append([cb("📩 Периодичность", "settings:freq")])
+    rows.append([cb("⬅️ В меню", "menu:main")])
+    return _kb(rows)
+
+
 # ---------------------------------------------------------------- меню
 
 

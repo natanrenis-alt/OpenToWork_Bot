@@ -18,6 +18,7 @@ from aiogram.types import CallbackQuery, Message
 from app import repo, texts
 from app.cards import vacancy_card_html
 from app.distribution import Ctx, fanout_instant
+from app.models import CandidateProfile, ResumeReport, Vacancy, VacancyReport
 
 log = logging.getLogger("otw.adminbot")
 
@@ -114,6 +115,88 @@ async def _fanout_and_report(ctx: Ctx, vacancy_id: int, status_msg: Message) -> 
         await ctx.admin_bot.edit_message_text(
             chat_id=status_msg.chat.id, message_id=status_msg.message_id,
             text=texts.MOD_APPROVED_DONE.format(n=delivered))
+
+
+# ---------------------------------------------------------------- репорты
+
+
+async def _parse_report_cb(cb: CallbackQuery) -> tuple[int, str] | None:
+    """rpv:{id}:hide → (id, действие). None — кривой колбэк."""
+    try:
+        _, rid_s, action = cb.data.split(":", 2)
+        return int(rid_s), action
+    except (ValueError, AttributeError):
+        return None
+
+
+@router.callback_query(F.data.startswith("rpv:"))
+async def vacancy_report_action(cb: CallbackQuery, ctx: Ctx):
+    """Кнопки на алерте репорта вакансии: скрыть вакансию / отклонить жалобу."""
+    if not _admin_only(ctx, cb.from_user.id):
+        await cb.answer("Только для админа", show_alert=True)
+        return
+    parsed = await _parse_report_cb(cb)
+    if parsed is None:
+        await cb.answer("Некорректные данные", show_alert=True)
+        return
+    rid, action = parsed
+    async with ctx.sessions() as s:
+        rep = await s.get(VacancyReport, rid)
+        if rep is None:
+            await cb.answer(f"Репорт #{rid} не найден", show_alert=True)
+            return
+        if action == "hide":
+            vac = await s.get(Vacancy, rep.vacancy_id)
+            if vac is not None:
+                vac.status = "rejected"
+                vac.rejection_note = "закрыт по репорту"
+            closed = await repo.close_vacancy_reports(s, rep.vacancy_id)
+            await s.commit()
+            await cb.answer(f"Вакансия скрыта, репортов закрыто: {closed}")
+        elif action == "dismiss":
+            rep.resolved = True
+            await s.commit()
+            await cb.answer("Жалоба отклонена")
+        else:
+            await cb.answer("Неизвестное действие", show_alert=True)
+            return
+    # убираем кнопки с алерта — действие выполнено
+    with contextlib.suppress(Exception):
+        await cb.message.edit_reply_markup(reply_markup=None)
+
+
+@router.callback_query(F.data.startswith("rpr:"))
+async def resume_report_action(cb: CallbackQuery, ctx: Ctx):
+    """Кнопки на алерте репорта анкеты: скрыть анкету / отклонить жалобу."""
+    if not _admin_only(ctx, cb.from_user.id):
+        await cb.answer("Только для админа", show_alert=True)
+        return
+    parsed = await _parse_report_cb(cb)
+    if parsed is None:
+        await cb.answer("Некорректные данные", show_alert=True)
+        return
+    rid, action = parsed
+    async with ctx.sessions() as s:
+        rep = await s.get(ResumeReport, rid)
+        if rep is None:
+            await cb.answer(f"Репорт #{rid} не найден", show_alert=True)
+            return
+        if action == "hide":
+            cand = await s.get(CandidateProfile, rep.candidate_id)
+            if cand is not None:
+                cand.active = False
+            closed = await repo.close_resume_reports(s, rep.candidate_id)
+            await s.commit()
+            await cb.answer(f"Анкета скрыта, репортов закрыто: {closed}")
+        elif action == "dismiss":
+            rep.resolved = True
+            await s.commit()
+            await cb.answer("Жалоба отклонена")
+        else:
+            await cb.answer("Неизвестное действие", show_alert=True)
+            return
+    with contextlib.suppress(Exception):
+        await cb.message.edit_reply_markup(reply_markup=None)
 
 
 def _moderation_extra(v) -> str:

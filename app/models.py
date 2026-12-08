@@ -41,6 +41,8 @@ class User(Base):
     first_name: Mapped[str] = mapped_column(String(128), default="")
     is_admin: Mapped[bool] = mapped_column(Boolean, default=False)
     verified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # кулдаун верификации: до этого момента новые примеры не выдаются
+    verify_locked_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     # blocked — бот недоступен (Forbidden при рассылке); снимается при любом
     # входящем апдейте / my_chat_member (P0-4). banned — настоящий бан админом.
     blocked: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -242,6 +244,36 @@ class Channel(Base):
     last_post_id: Mapped[int] = mapped_column(BigInteger, default=0)
     added_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class SeenExternalId(Base):
+    """Надгробие external_id: вакансию удалили по TTL, но из каталога
+    источника она всё ещё прилетает — не вставляем повторно.
+
+    Записи старше TOMBSTONE_DAYS вычищаются (за это время источник
+    обновляется и карточка уходит из каталога).
+    """
+
+    __tablename__ = "seen_external_ids"
+
+    external_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    seen_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class FsmRecord(Base):
+    """Состояние FSM в БД: незавершённые анкеты переживают рестарт/деплой.
+
+    Раньше MemoryStorage терял всё при каждом деплое Railway. Данные — JSON
+    (ensure_ascii=False), поэтому в FSM нельзя класть байты: файлы визарда
+    (CV/фото до 15 МБ) живут на диске, в FSM — только путь.
+    """
+
+    __tablename__ = "fsm_records"
+
+    key: Mapped[str] = mapped_column(String(160), primary_key=True)
+    state: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    data: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
 
 class Broadcast(Base):

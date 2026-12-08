@@ -122,6 +122,13 @@ class Config:
     # --- прочее ---
     gate_cache_sec: int = field(default_factory=lambda: _env_int("GATE_CACHE_SEC", 300))
     gate_neg_cache_sec: int = field(default_factory=lambda: _env_int("GATE_NEG_CACHE_SEC", 10))
+    # репорты: N жалоб от разных людей → вакансия скрывается сама (0 — выкл)
+    report_autohide_threshold: int = field(default_factory=lambda: _env_int(
+        "REPORT_AUTOHIDE_THRESHOLD", 3))
+    # сколько дней помнить external_id вакансий, удалённых по TTL (надгробия)
+    tombstone_days: int = field(default_factory=lambda: _env_int("TOMBSTONE_DAYS", 90))
+    # временные файлы визарда (CV/фото): на диске, не в FSM и не в памяти
+    files_dir: str = field(default_factory=lambda: _env("FILES_DIR", "./data/uploads"))
     log_level: str = field(default_factory=lambda: _env("LOG_LEVEL", "INFO"))
 
     @property

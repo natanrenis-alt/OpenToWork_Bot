@@ -454,7 +454,7 @@ def card_to_parsed(card: Card, detail_text: str, contacts: tuple[TGContact, ...]
         skills=[],
         contacts=list(contacts),
         url=card.public_url,
-        posted_at_iso=(card.created_at or card.updated_at or "")[:19],
+        posted_at_iso=card.created_at or card.updated_at or "",
     )
 
 

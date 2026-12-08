@@ -16,13 +16,14 @@ from aiogram.types import CallbackQuery, ChatMemberUpdated, Message
 
 from app import repo, texts
 from app.distribution import Ctx, send_candidate_card
+from app.fsm_storage import bind_session, unbind_session
 from app.gate import Gate
 from app.handlers import filters
 from app.keyboards import (
-    freq_kb, gate_kb, levels_kb, main_menu_kb, roles_kb, role_choice_kb,
-    settings_kb, verify_retry_kb,
+    edit_profile_kb, freq_kb, gate_kb, levels_kb, main_menu_kb, roles_kb,
+    role_choice_kb, settings_kb, verify_retry_kb,
 )
-from app.verification import MAX_ATTEMPTS, MathTask, check_answer, make_task
+from app.verification import COOLDOWN_SEC, MAX_ATTEMPTS, MathTask, check_answer, make_task
 
 log = logging.getLogger("otw.common")
 
@@ -33,6 +34,23 @@ class Verify(StatesGroup):
     waiting_answer = State()
 
 
+def lock_minutes(left: int) -> int:
+    """Осталось ждать N минут (минимум 1 — пока блокировка не кончилась)."""
+    return max(1, (left + 59) // 60)
+
+
+async def _purge_wizard_files(state: FSMContext | None) -> None:
+    """Временные CV/фото визарда лежат на диске — удаляем при сбросе FSM."""
+    if state is None:
+        return
+    try:
+        data = await state.get_data()
+        from app.handlers.candidate import purge_wizard_files
+        purge_wizard_files(data)
+    except Exception:  # noqa: BLE001 — чистка файлов не должна ронять меню
+        log.debug("Временные файлы визарда не почистились", exc_info=True)
+
+
 # ---------------------------------------------------------------- middleware
 
 
@@ -40,6 +58,9 @@ async def access_middleware(handler, event, data):
     """Гейт подписки + верификация + сессия БД на каждое событие.
 
     Админы (ADMIN_IDS) проходят без гейта и верификации — god mode.
+    Апдейт фиксируется отдельным коммитом сразу после upsert: дальше
+    FSM-операции едут в транзакции апдейта (DbStorage), и ранние выходы
+    не должны затирать их откатом (SQLite не пишет из двух соединений).
     """
     ctx: Ctx = data["ctx"]
     gate: Gate = data["gate"]
@@ -59,57 +80,69 @@ async def access_middleware(handler, event, data):
         # снова доступен). banned — настоящий бан админом, блокирует намертво.
         if dbuser.banned and not is_admin:
             return
+        await session.commit()  # upsert отдельно от работы хендлера
 
         text_event = event if isinstance(event, Message) else event.message
         state: FSMContext | None = data.get("state")
-
-        async def _ask_verify() -> None:
-            task = make_task()
-            if state:
-                await state.set_state(Verify.waiting_answer)
-                await state.update_data(
-                    vq=task.question, va=task.answer, attempts=MAX_ATTEMPTS)
-            await text_event.answer(texts.VERIFY_ASK.format(question=task.question))
-
-        if not is_admin:
-            # 1) первичный флоу (/start и «Проверить подписку») идёт мимо
-            # гейта и верификации — cmd_start/gate_check сами показывают
-            # приветствие или задают пример (раньше они были недостижимы)
-            is_start = (isinstance(event, Message)
-                        and (event.text or "").startswith("/start"))
-            is_gate_cb = (isinstance(event, CallbackQuery)
-                          and event.data == "gate:check")
-            if not (is_start or is_gate_cb):
-                # гейт подписки
-                if not await gate.check(ctx.bot, tg_user.id):
-                    if isinstance(event, CallbackQuery):
-                        await event.answer()
-                    await text_event.answer(texts.GATE_FAIL, reply_markup=gate_kb(
-                        ctx.cfg.gate_channel, ctx.cfg.gate_chat))
-                    return
-                # 2) верификация «человек»
-                current = await state.get_state() if state else None
-                if not dbuser.verified_at and current != Verify.waiting_answer:
-                    await _ask_verify()
-                    return
-                # команды посреди верификации не уводят из проверки (кроме /start,
-                # который сам разрулит первичный флоу) — иначе /post и др. давали
-                # бы доступ без верификации
-                if (not dbuser.verified_at and current == Verify.waiting_answer
-                        and isinstance(event, Message)
-                        and (event.text or "").startswith("/")
-                        and not (event.text or "").startswith("/start")):
-                    await _ask_verify()
-                    return
-
-        data["dbuser"] = dbuser
-        data["session"] = session
+        token = bind_session(session)
         try:
-            await handler(event, data)
-            await session.commit()
-        except Exception:
-            await session.rollback()
-            raise
+            async def _ask_verify() -> None:
+                # кулдаун: после исчерпания попыток новых примеров не даём
+                left = repo.verify_lock_left(dbuser)
+                if left > 0:
+                    await text_event.answer(texts.VERIFY_LOCKED.format(
+                        minutes=lock_minutes(left)))
+                    return
+                task = make_task()
+                if state:
+                    await state.set_state(Verify.waiting_answer)
+                    await state.update_data(
+                        vq=task.question, va=task.answer, attempts=MAX_ATTEMPTS)
+                await text_event.answer(texts.VERIFY_ASK.format(question=task.question))
+
+            if not is_admin:
+                # 1) первичный флоу (/start и «Проверить подписку») идёт мимо
+                # гейта и верификации — cmd_start/gate_check сами показывают
+                # приветствие или задают пример (раньше они были недостижимы)
+                is_start = (isinstance(event, Message)
+                            and (event.text or "").startswith("/start"))
+                is_gate_cb = (isinstance(event, CallbackQuery)
+                              and event.data == "gate:check")
+                if not (is_start or is_gate_cb):
+                    # гейт подписки
+                    if not await gate.check(ctx.bot, tg_user.id):
+                        if isinstance(event, CallbackQuery):
+                            await event.answer()
+                        await text_event.answer(texts.GATE_FAIL, reply_markup=gate_kb(
+                            ctx.cfg.gate_channel, ctx.cfg.gate_chat))
+                        return
+                    # 2) верификация «человек»
+                    current = await state.get_state() if state else None
+                    if not dbuser.verified_at and current != Verify.waiting_answer:
+                        await _ask_verify()
+                        await session.commit()  # FSM-запись переживает выход
+                        return
+                    # команды посреди верификации не уводят из проверки (кроме /start,
+                    # который сам разрулит первичный флоу) — иначе /post и др. давали
+                    # бы доступ без верификации
+                    if (not dbuser.verified_at and current == Verify.waiting_answer
+                            and isinstance(event, Message)
+                            and (event.text or "").startswith("/")
+                            and not (event.text or "").startswith("/start")):
+                        await _ask_verify()
+                        await session.commit()
+                        return
+
+            data["dbuser"] = dbuser
+            data["session"] = session
+            try:
+                await handler(event, data)
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+        finally:
+            unbind_session(token)
 
 
 @router.my_chat_member()
@@ -143,6 +176,7 @@ async def cmd_start(m: Message, state: FSMContext, ctx: Ctx, gate: Gate,
     Сюда попадают и не подписанные (middleware пропускает /start) — поэтому
     гейт проверяется самим хендлером: отписался — снова приветствие с кнопками.
     """
+    await _purge_wizard_files(state)
     await state.clear()
     if not dbuser.is_admin:
         subscribed = await gate.check(ctx.bot, m.from_user.id)
@@ -151,6 +185,12 @@ async def cmd_start(m: Message, state: FSMContext, ctx: Ctx, gate: Gate,
                 ctx.cfg.gate_channel, ctx.cfg.gate_chat))
             return
         if not dbuser.verified_at:
+            # кулдаун верификации: новых примеров до его конца не выдаём
+            left = repo.verify_lock_left(dbuser)
+            if left > 0:
+                await m.answer(texts.VERIFY_LOCKED.format(
+                    minutes=lock_minutes(left)), reply_markup=verify_retry_kb())
+                return
             task = make_task()
             await state.set_state(Verify.waiting_answer)
             await state.update_data(
@@ -168,13 +208,15 @@ async def cmd_menu(m: Message, state: FSMContext, ctx: Ctx, dbuser, session):
 
 @router.message(Command("cancel"))
 async def cmd_cancel(m: Message, state: FSMContext, ctx: Ctx, dbuser, session):
+    await _purge_wizard_files(state)
     await state.clear()
     await m.answer(texts.CANCELLED)
     await show_main_menu(m, state, ctx, dbuser, session, greeting=False)
 
 
 @router.callback_query(F.data == "gate:check")
-async def gate_check(cb: CallbackQuery, ctx: Ctx, gate: Gate, dbuser, state: FSMContext):
+async def gate_check(cb: CallbackQuery, ctx: Ctx, gate: Gate, dbuser, state: FSMContext,
+                     session):
     # сброс кэша перед проверкой: иначе только что подписавшийся
     # получал старый негативный ответ до 5 минут
     gate.invalidate(cb.from_user.id)
@@ -183,6 +225,12 @@ async def gate_check(cb: CallbackQuery, ctx: Ctx, gate: Gate, dbuser, state: FSM
         return
     await cb.answer()
     if not dbuser.verified_at:
+        # кулдаун верификации: новых примеров до его конца не выдаём
+        left = repo.verify_lock_left(dbuser)
+        if left > 0:
+            await cb.message.answer(texts.VERIFY_LOCKED.format(
+                minutes=lock_minutes(left)), reply_markup=verify_retry_kb())
+            return
         task = make_task()
         await state.set_state(Verify.waiting_answer)
         await state.update_data(vq=task.question, va=task.answer, attempts=MAX_ATTEMPTS)
@@ -190,17 +238,17 @@ async def gate_check(cb: CallbackQuery, ctx: Ctx, gate: Gate, dbuser, state: FSM
         await cb.message.answer(texts.VERIFY_ASK.format(question=task.question))
         return
     await cb.message.answer(texts.GATE_OK)
-    await show_main_menu(cb.message, state, ctx, dbuser, None)
+    await show_main_menu(cb.message, state, ctx, dbuser, session)
 
 
 async def show_main_menu(m: Message, state: FSMContext, ctx: Ctx, dbuser,
                          session, greeting: bool = True):
+    """Главное меню по реальным профилям (session обязателен: без него
+    профильные пользователи видели выбор роли «Кто вы?»)."""
+    await _purge_wizard_files(state)
     await state.clear()
-    if session is not None:
-        cand = await repo.get_candidate(session, dbuser.id)
-        rec = await repo.get_recruiter(session, dbuser.id)
-    else:
-        cand = rec = None
+    cand = await repo.get_candidate(session, dbuser.id)
+    rec = await repo.get_recruiter(session, dbuser.id)
     if not cand and not rec:
         await m.answer(texts.ROLE_CHOICE, reply_markup=role_choice_kb())
         return
@@ -232,6 +280,14 @@ async def menu_main(cb: CallbackQuery, state: FSMContext, ctx: Ctx, dbuser, sess
 
 @router.message(Verify.waiting_answer, filters.TEXT)
 async def verify_answer(m: Message, state: FSMContext, ctx: Ctx, session):
+    # блокировка проверяется до сравнения ответа
+    user = await repo.get_user(session, m.from_user.id)
+    left = repo.verify_lock_left(user)
+    if left > 0:
+        await state.clear()
+        await m.answer(texts.VERIFY_LOCKED.format(
+            minutes=lock_minutes(left)), reply_markup=verify_retry_kb())
+        return
     data = await state.get_data()
     task = MathTask(question=data.get("vq", ""), answer=data.get("va"))
     attempts = int(data.get("attempts", MAX_ATTEMPTS))
@@ -244,6 +300,8 @@ async def verify_answer(m: Message, state: FSMContext, ctx: Ctx, session):
         return
     attempts -= 1
     if attempts <= 0:
+        # исчерпаны: блокировка на COOLDOWN_SEC, новых примеров не даём
+        await repo.set_verify_lock(session, m.from_user.id, COOLDOWN_SEC)
         await state.clear()
         await m.answer(texts.VERIFY_EXHAUSTED, reply_markup=verify_retry_kb())
         return
@@ -254,8 +312,14 @@ async def verify_answer(m: Message, state: FSMContext, ctx: Ctx, session):
 
 
 @router.callback_query(F.data == "verify:retry")
-async def verify_retry(cb: CallbackQuery, state: FSMContext):
+async def verify_retry(cb: CallbackQuery, state: FSMContext, session):
     await cb.answer()
+    user = await repo.get_user(session, cb.from_user.id)
+    left = repo.verify_lock_left(user)
+    if left > 0:
+        await cb.message.answer(texts.VERIFY_LOCKED.format(
+            minutes=lock_minutes(left)), reply_markup=verify_retry_kb())
+        return
     task = make_task()
     await state.set_state(Verify.waiting_answer)
     await state.update_data(vq=task.question, va=task.answer, attempts=MAX_ATTEMPTS)
@@ -271,12 +335,37 @@ async def role_pick(cb: CallbackQuery, state: FSMContext, ctx: Ctx, session):
     from app.handlers.recruiter import RecW
 
     await cb.answer()
+    has_cand = await repo.get_candidate(session, cb.from_user.id) is not None
+    has_rec = await repo.get_recruiter(session, cb.from_user.id) is not None
+
+    # существующие профили не перезаписываем: визард затирает фото/CV/ссылки
+    if cb.data == "role:cand":
+        if has_cand:
+            await cb.message.answer(texts.PROFILE_EXISTS_CAND,
+                                    reply_markup=edit_profile_kb(True, has_rec))
+            return
+        await state.set_state(CandW.name)
+        await cb.message.answer(texts.CAND_NAME)
+        return
     if cb.data == "role:rec":
+        if has_rec:
+            await cb.message.answer(texts.PROFILE_EXISTS_REC,
+                                    reply_markup=edit_profile_kb(has_cand, True))
+            return
         await state.set_state(RecW.name)
         await cb.message.answer(texts.REC_NAME)
         return
-    # кандидат; «оба» — последовательно: сначала кандидат, потом рекрутер (P0-3)
-    if cb.data == "role:both":
+    # role:both — визарды только для отсутствующих профилей
+    if has_cand and has_rec:
+        await cb.message.answer(texts.PROFILE_EXISTS_BOTH,
+                                reply_markup=edit_profile_kb(True, True))
+        return
+    if has_cand:
+        # кандидат есть — сразу недостающий профиль рекрутера
+        await state.set_state(RecW.name)
+        await cb.message.answer(texts.REC_NAME)
+        return
+    if not has_rec:
         await state.update_data(both_pending=True)
     await state.set_state(CandW.name)
     await cb.message.answer(texts.CAND_NAME)

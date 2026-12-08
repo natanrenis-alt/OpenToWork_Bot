@@ -15,8 +15,8 @@ from app import repo, texts
 from app.distribution import Ctx, send_candidate_card, send_cv
 from app.handlers.filters import TEXT, TEXT_OR_SKIP
 from app.keyboards import (
-    REPORT_REASONS, format_kb, pager_kb, report_reasons_kb, search_filters_kb,
-    skip_kb, vac_level_kb,
+    REPORT_REASONS, format_kb, pager_kb, report_action_kb, report_reasons_kb,
+    search_filters_kb, skip_kb, vac_level_kb,
 )
 from app.parsing import TGContact
 from app.roles import ROLES_BY_SLUG
@@ -715,19 +715,25 @@ async def reprr_reason(cb: CallbackQuery, ctx: Ctx, session):
     if not await _target_guard(cb, session, cid):
         return
     reason = REPORT_REASONS.get(code, code)
-    await repo.add_resume_report(session, cb.from_user.id, cid, reason)
+    rep = await repo.add_resume_report(session, cb.from_user.id, cid, reason)
+    if rep is None:
+        # с этого рекрутера на эту анкету уже есть нерешённый репорт
+        await cb.answer(texts.REPORT_DUP, show_alert=True)
+        return
     cand = await repo.get_candidate(session, cid)
     await cb.answer(texts.REPORT_THANKS)
+    # алерт админу в предложку: id репорта + кнопки «скрыть/отклонить»
     try:
         await ctx.admin_bot.send_message(
             ctx.cfg.admin_chat_id,
             texts.ALERT_NEW_REPORT.format(
-                rid=cid, reporter=f"@{cb.from_user.username or cb.from_user.id}",
+                rid=rep.id, reporter=f"@{cb.from_user.username or cb.from_user.id}",
                 target="анкета кандидата",
                 reason=html.quote(reason),
                 card=f"<b>{html.quote(cand.display_name if cand else '')} — "
                      f"{html.quote(cand.title if cand else '')}</b>"),
-            parse_mode="HTML")
+            parse_mode="HTML",
+            reply_markup=report_action_kb("r", rep.id))
     except Exception as e:  # noqa: BLE001
         log.warning("Алерт о репорте анкеты не ушёл: %s", e)
 

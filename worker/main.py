@@ -79,17 +79,34 @@ class Worker:
     # ------------------------------------------------------------ проходы
 
     async def run_once(self) -> None:
-        async with self.sessions() as s:
-            await self.channels_pass(s)
-            if self.cfg.hirify_enabled and (self.cfg.hirify_cookie or self.cfg.hirify_password):
-                await self.hirify_pass(s)
-            await self.cleanup_pass(s)
-            await s.commit()
+        """Один проход. Стадии изолированы: сбой hirify не откатывает каналы.
+
+        Раньше одна сессия и один commit в конце: исключение hirify_pass
+        (httpx, БД) откатывало и channels_pass с курсорами — сбой повторялся
+        каждый проход, и вакансии из каналов не сохранялись вовсе. Теперь на
+        каждую стадию своя сессия со своим commit сразу после неё.
+        """
+        stages: list[tuple[str, object]] = [("channels_pass", self.channels_pass)]
+        if self.cfg.hirify_enabled and (self.cfg.hirify_cookie or self.cfg.hirify_password):
+            stages.append(("hirify_pass", self.hirify_pass))
+        stages.append(("cleanup_pass", self.cleanup_pass))
+        for name, stage in stages:
+            async with self.sessions() as s:
+                try:
+                    await stage(s)
+                    await s.commit()
+                except Exception:  # noqa: BLE001 — стадия не тянет за собой остальные
+                    log.exception("Стадия %s упала — остальные идут как обычно", name)
+                    await s.rollback()
 
     async def channels_pass(self, s: AsyncSession) -> None:
         """Новые посты включённых каналов → pending-вакансии с контактами."""
         fresh_border = datetime.now(timezone.utc) - timedelta(days=self.cfg.channel_fresh_days)
-        for ch in await repo.list_channels(s, enabled=True):
+        channels = await repo.list_channels(s, enabled=True)
+        # подпись собственного канала — не контакт рекрутера: блокируем все
+        # имена каналов из таблицы (список читаем один раз на проход)
+        channel_names = frozenset(ch.name.lower() for ch in channels)
+        for ch in channels:
             try:
                 posts = await self.channels.fetch_posts(ch.name)
             except Exception as e:  # noqa: BLE001
@@ -109,7 +126,8 @@ class Worker:
                     post["text"],
                     source=f"channel:{ch.name}",
                     external_id=f"tg:{ch.name}/{post['id']}",
-                    posted_at_iso=(post.get("created_at") or "")[:19],
+                    posted_at_iso=post.get("created_at") or "",
+                    extra_blocklist=channel_names,
                 )
                 if not pv.has_direct_contact:
                     continue  # прямой контакт рекрутера — обязательное требование
@@ -137,8 +155,15 @@ class Worker:
         log.info("Hirify: карточек в каталоге %d (все фиды)", len(cards))
 
         inserted = skipped = 0
+        fresh_border = datetime.now(timezone.utc) - timedelta(days=self.cfg.channel_fresh_days)
         for card in cards.values():
             if not worth_taking(card):
+                skipped += 1
+                continue
+            # свежесть каталога: старые карточки на модерацию не тащим
+            # (даты нет — не пропускаем: вдруг каталог молчит о времени)
+            card_dt = _parse_iso(card.created_at or card.updated_at)
+            if card_dt and card_dt < fresh_border:
                 skipped += 1
                 continue
             # дедуп: уже брали эту вакансию — детали не дёргаем повторно
@@ -175,7 +200,8 @@ class Worker:
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         if self._last_cleanup and (now - self._last_cleanup) < timedelta(hours=20):
             return
-        removed = await repo.delete_expired_vacancies(s, self.cfg.vacancy_ttl_days)
+        removed = await repo.delete_expired_vacancies(
+            s, self.cfg.vacancy_ttl_days, tombstone_days=self.cfg.tombstone_days)
         self._last_cleanup = now
         if removed:
             log.info("Уборка: удалено %d вакансий старше %d дней",

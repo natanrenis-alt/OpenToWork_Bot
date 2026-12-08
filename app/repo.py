@@ -7,14 +7,15 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 
 from .models import (
     Broadcast, CandidateProfile, Channel, KV, ResumeLike, ResumeReport,
-    RecruiterProfile, SentVacancy, User, Vacancy, VacancyLike, VacancyReport,
-    utcnow,
+    RecruiterProfile, SeenExternalId, SentVacancy, User, Vacancy, VacancyLike,
+    VacancyReport, utcnow,
 )
 from .parsing import ParsedVacancy
 from .roles import match_candidate, tag_vacancy_roles
@@ -53,6 +54,21 @@ async def set_verified(s, user_id: int) -> None:
     u = await s.get(User, user_id)
     if u and not u.verified_at:
         u.verified_at = utcnow()
+        await s.flush()
+
+
+def verify_lock_left(user: User | None) -> int:
+    """Секунды до конца блокировки верификации (0 — блокировки нет)."""
+    if user is None or user.verify_locked_until is None:
+        return 0
+    return max(0, int((user.verify_locked_until - utcnow()).total_seconds()))
+
+
+async def set_verify_lock(s, user_id: int, cooldown_sec: int) -> None:
+    """Заблокировать выдачу новых примеров на cooldown_sec секунд."""
+    u = await s.get(User, user_id)
+    if u is not None:
+        u.verify_locked_until = utcnow() + timedelta(seconds=cooldown_sec)
         await s.flush()
 
 
@@ -222,16 +238,27 @@ async def toggle_recruiter_active(s, user_id: int) -> bool | None:
 
 
 async def insert_parsed_vacancy(s, pv: ParsedVacancy) -> Vacancy | None:
-    """Новая вакансия из воркера/рекрутера. None — дубликат (external_id есть)."""
-    exists = await s.scalar(select(Vacancy.id).where(Vacancy.external_id == pv.external_id))
-    if exists:
+    """Новая вакансия из воркера/рекрутера. None — дубликат.
+
+    Дубликат определяется по external_id среди живых вакансий И надгробий
+    (TTL-удалённые из каталога возвращаться не должны). Гонку «проверили —
+    вставили» между двумя воркерами ловит savepoint: IntegrityError по
+    unique-индексу откатывает только вставку, сессия остаётся рабочей.
+    """
+    if await vacancy_exists(s, pv.external_id):
         return None
     primary = pv.primary_contact
     posted = pv.posted_at_iso or ""
     try:
-        posted_dt = datetime.fromisoformat(posted.replace("Z", "+00:00")).replace(tzinfo=None)
+        dt = datetime.fromisoformat(posted.replace("Z", "+00:00"))
     except ValueError:
+        dt = None
+    if dt is None:
         posted_dt = utcnow()
+    elif dt.tzinfo:  # aware — переводим в UTC; naive считаем уже UTC
+        posted_dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    else:
+        posted_dt = dt
     v = Vacancy(
         source=pv.source or "unknown",
         external_id=pv.external_id,
@@ -260,8 +287,12 @@ async def insert_parsed_vacancy(s, pv: ParsedVacancy) -> Vacancy | None:
         status="pending",
         posted_at=posted_dt,
     )
-    s.add(v)
-    await s.flush()
+    try:
+        async with s.begin_nested():
+            s.add(v)
+            await s.flush()
+    except IntegrityError:
+        return None  # дубликат пролез мимо проверки (гонка) — не ошибка
     return v
 
 
@@ -277,8 +308,10 @@ async def get_vacancy(s, vacancy_id: int) -> Vacancy | None:
 
 
 async def vacancy_exists(s, external_id: str) -> bool:
-    return bool(await s.scalar(
-        select(Vacancy.id).where(Vacancy.external_id == external_id)))
+    """external_id уже видели: живая вакансия или надгробие от TTL-удаления."""
+    if await s.scalar(select(Vacancy.id).where(Vacancy.external_id == external_id)):
+        return True
+    return await s.get(SeenExternalId, external_id) is not None
 
 
 async def pending_unpushed(s, limit: int = 10) -> list[Vacancy]:
@@ -381,20 +414,32 @@ async def digest_vacancies(s, cand: CandidateProfile, since: datetime,
     return matched[offset:offset + limit], len(matched)
 
 
-async def delete_expired_vacancies(s, ttl_days: int) -> int:
+async def delete_expired_vacancies(s, ttl_days: int,
+                                   tombstone_days: int = 90) -> int:
     """Вакансии старше ttl_days (любого статуса) + их лайки/репорты/доставка.
 
-    Возвращает число удалённых вакансий.
+    Перед удалением external_id фиксируем в seen_external_ids (надгробие):
+    вакансия, всё ещё висящая в каталоге источника, не должна вернуться.
+    Заодно чистим надгробия старше tombstone_days. Возвращает число
+    удалённых вакансий.
     """
     border = utcnow() - timedelta(days=ttl_days)
-    ids = list(await s.scalars(select(Vacancy.id).where(Vacancy.posted_at < border)))
-    if not ids:
-        return 0
-    await s.execute(delete(SentVacancy).where(SentVacancy.vacancy_id.in_(ids)))
-    await s.execute(delete(VacancyLike).where(VacancyLike.vacancy_id.in_(ids)))
-    await s.execute(delete(VacancyReport).where(VacancyReport.vacancy_id.in_(ids)))
-    await s.execute(delete(Vacancy).where(Vacancy.id.in_(ids)))
-    return len(ids)
+    rows = (await s.execute(
+        select(Vacancy.id, Vacancy.external_id).where(Vacancy.posted_at < border))).all()
+    if rows:
+        for _, external_id in rows:
+            if await s.get(SeenExternalId, external_id) is None:
+                s.add(SeenExternalId(external_id=external_id))
+        await s.flush()
+        ids = [vid for vid, _ in rows]
+        await s.execute(delete(SentVacancy).where(SentVacancy.vacancy_id.in_(ids)))
+        await s.execute(delete(VacancyLike).where(VacancyLike.vacancy_id.in_(ids)))
+        await s.execute(delete(VacancyReport).where(VacancyReport.vacancy_id.in_(ids)))
+        await s.execute(delete(Vacancy).where(Vacancy.id.in_(ids)))
+    # надгробия старше tombstone_days: источник давно обновился, можно забыть
+    ts_border = utcnow() - timedelta(days=tombstone_days)
+    await s.execute(delete(SeenExternalId).where(SeenExternalId.seen_at < ts_border))
+    return len(rows)
 
 
 # ---------------------------------------------------------------- лайки / репорты
@@ -431,14 +476,64 @@ async def toggle_resume_like(s, recruiter_id: int, candidate_id: int) -> tuple[b
     return liked, int(count or 0)
 
 
-async def add_vacancy_report(s, user_id: int, vacancy_id: int, reason: str) -> None:
-    s.add(VacancyReport(user_id=user_id, vacancy_id=vacancy_id, reason=reason[:250]))
+async def add_vacancy_report(s, user_id: int, vacancy_id: int,
+                            reason: str) -> VacancyReport | None:
+    """Новый репорт на вакансию. None — от этого пользователя на эту вакансию
+    уже есть нерешённый репорт (спам репортами запрещён)."""
+    dup = await s.scalar(select(VacancyReport.id).where(
+        VacancyReport.user_id == user_id,
+        VacancyReport.vacancy_id == vacancy_id,
+        VacancyReport.resolved.is_(False)))
+    if dup:
+        return None
+    rep = VacancyReport(user_id=user_id, vacancy_id=vacancy_id, reason=reason[:250])
+    s.add(rep)
     await s.flush()
+    return rep
 
 
-async def add_resume_report(s, reporter_id: int, candidate_id: int, reason: str) -> None:
-    s.add(ResumeReport(reporter_id=reporter_id, candidate_id=candidate_id, reason=reason[:250]))
+async def add_resume_report(s, reporter_id: int, candidate_id: int,
+                            reason: str) -> ResumeReport | None:
+    """Новый репорт на анкету. None — дубликат от того же пользователя."""
+    dup = await s.scalar(select(ResumeReport.id).where(
+        ResumeReport.reporter_id == reporter_id,
+        ResumeReport.candidate_id == candidate_id,
+        ResumeReport.resolved.is_(False)))
+    if dup:
+        return None
+    rep = ResumeReport(reporter_id=reporter_id, candidate_id=candidate_id,
+                       reason=reason[:250])
+    s.add(rep)
     await s.flush()
+    return rep
+
+
+async def unresolved_vacancy_reporters(s, vacancy_id: int) -> int:
+    """Сколько разных пользователей оставили нерешённые репорты."""
+    return int(await s.scalar(
+        select(func.count(func.distinct(VacancyReport.user_id))).where(
+            VacancyReport.vacancy_id == vacancy_id,
+            VacancyReport.resolved.is_(False))) or 0)
+
+
+async def close_vacancy_reports(s, vacancy_id: int) -> int:
+    """Закрыть все нерешённые репорты вакансии. Возвращает число закрытых."""
+    res = await s.execute(
+        update(VacancyReport)
+        .where(VacancyReport.vacancy_id == vacancy_id,
+               VacancyReport.resolved.is_(False))
+        .values(resolved=True))
+    return int(res.rowcount or 0)
+
+
+async def close_resume_reports(s, candidate_id: int) -> int:
+    """Закрыть все нерешённые репорты на кандидата. Возвращает число закрытых."""
+    res = await s.execute(
+        update(ResumeReport)
+        .where(ResumeReport.candidate_id == candidate_id,
+               ResumeReport.resolved.is_(False))
+        .values(resolved=True))
+    return int(res.rowcount or 0)
 
 
 async def my_favorites(s, recruiter_id: int) -> list[CandidateProfile]:
@@ -464,6 +559,19 @@ async def open_vacancy_reports(s, limit: int = 20) -> list[tuple[VacancyReport, 
     for rep, vac in (await s.execute(q)).all():
         out.append((rep, vac))
     return out
+
+
+async def open_resume_reports(
+        s, limit: int = 20) -> list[tuple[ResumeReport, CandidateProfile]]:
+    """Нерешённые репорты на анкеты (с профилями кандидатов)."""
+    q = (
+        select(ResumeReport, CandidateProfile)
+        .join(CandidateProfile, CandidateProfile.user_id == ResumeReport.candidate_id)
+        .where(ResumeReport.resolved.is_(False))
+        .order_by(ResumeReport.created_at.desc())
+        .limit(limit)
+    )
+    return [(rep, cand) for rep, cand in (await s.execute(q)).all()]
 
 
 # ---------------------------------------------------------------- доставка

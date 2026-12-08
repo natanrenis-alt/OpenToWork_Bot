@@ -74,6 +74,7 @@ _ADVISORY_LOCK_KEY = 727001
 # игнорируем» (savepoint ниже).
 _MIGRATIONS_PG = (
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS banned BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS verify_locked_until TIMESTAMP",
     "ALTER TABLE vacancies ADD COLUMN IF NOT EXISTS fingerprint VARCHAR(128) NOT NULL DEFAULT ''",
     "CREATE INDEX IF NOT EXISTS ix_vacancies_status_approved ON vacancies (status, approved_at)",
     "CREATE INDEX IF NOT EXISTS ix_vacancies_fingerprint ON vacancies (fingerprint)",
@@ -81,6 +82,7 @@ _MIGRATIONS_PG = (
 )
 _MIGRATIONS_SQLITE = (
     "ALTER TABLE users ADD COLUMN banned BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE users ADD COLUMN verify_locked_until TIMESTAMP",
     "ALTER TABLE vacancies ADD COLUMN fingerprint VARCHAR(128) NOT NULL DEFAULT ''",
     "CREATE INDEX IF NOT EXISTS ix_vacancies_status_approved ON vacancies (status, approved_at)",
     "CREATE INDEX IF NOT EXISTS ix_vacancies_fingerprint ON vacancies (fingerprint)",
