@@ -20,6 +20,7 @@ from app.handlers import filters
 from app.keyboards import (
     admin_panel_kb, broadcast_confirm_kb, broadcast_target_kb,
 )
+from app.keyboards import cb as cbb
 
 log = logging.getLogger("otw.admin")
 
@@ -166,18 +167,39 @@ async def bc_go(cb: CallbackQuery, ctx: Ctx, state: FSMContext, session):
 
 @router.callback_query(F.data == "adm:channels")
 async def adm_channels(cb: CallbackQuery, ctx: Ctx, session):
+    """E3: панель каналов — здоровье (🟢/🟡/🔴), +N за 7 дней, решения
+    модерации, автоодобрение; кнопки вкл/выкл и авто на каждый канал."""
     if not is_admin(ctx.cfg, cb.from_user.id):
         await cb.answer("Только для админа", show_alert=True)
         return
     await cb.answer()
     channels = await repo.list_channels(session)
+    stats = await repo.channel_source_stats(session, days=7)
     lines = ["📺 <b>Каналы парсинга</b>\n"]
+    rows: list[list] = []
     for ch in channels:
-        state = "🟢" if ch.enabled else "⚪️"
-        lines.append(f"{state} @{html.quote(ch.name)} — пост #{ch.last_post_id}")
-    lines.append("\nУправление:\n/add_channel &lt;имя&gt; — добавить\n"
+        st = stats.get(f"channel:{ch.name}",
+                       {"total": 0, "approved": 0, "rejected": 0})
+        if not ch.enabled:
+            mark = "🔴"  # отключён (вручную или по здоровью)
+        elif ch.fail_count == 0:
+            mark = "🟢"
+        else:
+            mark = "🟡"  # 1..95 неудач подряд
+        lines.append(
+            f"{mark} @{html.quote(ch.name)} · +{st['total']} за 7д · "
+            f"✅{st['approved']} ❌{st['rejected']} · "
+            f"авто: {'да' if ch.auto_approve else 'нет'}")
+        rows.append([
+            cbb("Выкл" if ch.enabled else "Вкл", f"adm:ch:toggle:{ch.name}"),
+            cbb("🤖 Авто: вкл" if ch.auto_approve else "🤖 Авто: выкл",
+                f"adm:ch:auto:{ch.name}"),
+        ])
+    lines.append("\n🟢 — здоров · 🟡 — есть неудачи · 🔴 — отключён\n"
+                 "Управление:\n/add_channel &lt;имя&gt; — добавить\n"
                  "/del_channel &lt;имя&gt; — убрать")
-    await cb.message.answer("\n".join(lines))
+    from app.keyboards import _kb
+    await cb.message.answer("\n".join(lines), reply_markup=_kb(rows))
 
 
 @router.callback_query(F.data.startswith("adm:ch:"))
@@ -215,9 +237,14 @@ async def adm_channel_toggle(cb: CallbackQuery, ctx: Ctx, session):
 
 @router.message(Command("add_channel"))
 async def cmd_add_channel(m: Message, ctx: Ctx, session):
+    """E4: принимает @name, t.me/name, t.me/s/name, https://t.me/name —
+    всё нормализуется к голому имени канала."""
     if not is_admin(ctx.cfg, m.from_user.id):
         return
-    name = (m.text or "").replace("/add_channel", "").strip().lstrip("@").split("/")[-1]
+    from app.parsing import normalize_channel_ref
+
+    raw = (m.text or "").replace("/add_channel", "", 1).strip()
+    name = normalize_channel_ref(raw)
     if not name:
         await m.answer("Формат: /add_channel &lt;имя_канала&gt; (например: /add_channel my_jobs)")
         return

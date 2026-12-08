@@ -293,6 +293,7 @@ async def _alert_disabled_channels(ctx: Ctx, s) -> None:
     from app.models import Channel
 
     rows = list(await s.scalars(select(Channel).where(Channel.enabled.is_(False))))
+    alerted = False
     for ch in rows:
         if ch.fail_count < 96:
             continue  # отключён вручную, а не по здоровью
@@ -300,6 +301,7 @@ async def _alert_disabled_channels(ctx: Ctx, s) -> None:
         if await repo.kv_get(s, key):
             continue
         await repo.kv_set(s, key, "1")
+        alerted = True
         try:
             await ctx.admin_bot.send_message(
                 ctx.cfg.admin_chat_id,
@@ -309,6 +311,8 @@ async def _alert_disabled_channels(ctx: Ctx, s) -> None:
                 parse_mode="HTML")
         except Exception as e:  # noqa: BLE001 — алерт не должен ронять тик
             log.warning("Алерт о канале %s не ушёл: %s", ch.name, e)
+    if alerted:
+        await s.commit()  # kv-ключи живут дольше тика: алерт не повторяется
 
 
 async def schedulers_tick(ctx: Ctx) -> None:

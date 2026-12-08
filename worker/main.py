@@ -99,8 +99,20 @@ class Worker:
                     log.exception("Стадия %s упала — остальные идут как обычно", name)
                     await s.rollback()
 
+    # порог неудач подряд (≈ сутки при интервале 15 минут), после которого
+    # канал выключается (E2)
+    CHANNEL_MAX_FAILS = 96
+
     async def channels_pass(self, s: AsyncSession) -> None:
-        """Новые посты включённых каналов → pending-вакансии с контактами."""
+        """Новые посты включённых каналов → pending-вакансии с контактами.
+
+        E1: после КАЖДОГО канала — commit (вместе с курсором): падение на
+        пятом канале больше не откатывает четыре обработанных.
+        E2: здоровье — успешное чтение страницы с постами сбрасывает счётчик
+        неудач (fail_count=0, last_ok_at), исключение или пустая страница
+        увеличивает его и пишет last_error; при 96 неудачах подряд канал
+        выключается (алерт админу — в тике планировщика бота).
+        """
         fresh_border = datetime.now(timezone.utc) - timedelta(days=self.cfg.channel_fresh_days)
         channels = await repo.list_channels(s, enabled=True)
         # подпись собственного канала — не контакт рекрутера: блокируем все
@@ -111,7 +123,19 @@ class Worker:
                 posts = await self.channels.fetch_posts(ch.name)
             except Exception as e:  # noqa: BLE001
                 log.warning("Канал %s не прочитан: %s", ch.name, e)
+                await repo.channel_fail(s, ch.name, str(e),
+                                        max_fails=self.CHANNEL_MAX_FAILS)
+                await s.commit()
                 continue
+            if not posts:
+                # пустая страница — тоже нездоровье (канал исчез/удалён)
+                await repo.channel_fail(s, ch.name, "пустая страница",
+                                        max_fails=self.CHANNEL_MAX_FAILS)
+                await s.commit()
+                if self.channel_pause:
+                    await asyncio.sleep(self.channel_pause)
+                continue
+            await repo.channel_ok(s, ch.name)
             new_posts = [p for p in posts if p["id"] > (ch.last_post_id or 0)]
             inserted = 0
             for post in new_posts:
@@ -137,6 +161,7 @@ class Worker:
                     inserted += 1
             if new_posts:
                 await repo.set_channel_cursor(s, ch.name, max(p["id"] for p in new_posts))
+            await s.commit()  # E1: каждый канал зафиксирован вместе с курсором
             if inserted:
                 log.info("Канал %s: +%d вакансий в модерацию", ch.name, inserted)
             if self.channel_pause:
