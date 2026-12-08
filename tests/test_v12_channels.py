@@ -5,6 +5,11 @@ fetch_page бросает ChannelTransientError, channels_pass не растит
 fail_count; G2 — догон истории пагинацией ?before= до CHANNEL_MAX_PAGES
 страниц за проход; G3 — первый проход нового канала ставит только курсор,
 без залпа старых постов в модерацию.
+
+v1.3 (T1): fetch_posts больше НЕ фильтрует по курсору `before` — возвращает
+все собранные посты (фильтрация — забота вызывающего). Тихий канал (нет
+постов новее курсора) больше не выглядит «пустой страницей» и не
+отключается сам после ~суток таких проходов.
 """
 from __future__ import annotations
 
@@ -135,7 +140,8 @@ class TestTransientStatus:
 class TestPagination:
     async def test_walks_back_to_cursor(self):
         """Курсор 12: страница 40..21, затем ?before=21 → 20..12 — стоп
-        (старейший 12 <= курсора); посты не новее курсора отфильтрованы."""
+        (старейший 12 <= курсора). v1.3: возвращаются ВСЕ собранные посты,
+        включая 12 — фильтрация по курсору на вызывающем."""
         client, calls = _mk_client({
             None: page_html("c", list(range(40, 20, -1))),   # 40..21
             21: page_html("c", list(range(20, 11, -1))),     # 20..12
@@ -144,7 +150,7 @@ class TestPagination:
                                          page_pause=0)
         assert calls == [None, 21]
         ids = [p["id"] for p in posts]
-        assert ids == sorted(set(range(13, 41)))  # 13..40 по возрастанию
+        assert ids == sorted(set(range(12, 41)))  # 12..40 по возрастанию
 
     async def test_stops_on_partial_page(self):
         """Неполная страница — история кончилась, лишних запросов нет."""
@@ -206,7 +212,8 @@ class TestPagination:
         assert [p["id"] for p in posts] == list(range(21, 41))
 
     async def test_dedup_across_pages(self):
-        """Пересечение страниц (пост на границе в обеих) не даёт дублей."""
+        """Пересечение страниц (пост на границе в обеих) не даёт дублей.
+        v1.3: пост 15 (не новее курсора) тоже возвращается."""
         client, _ = _mk_client({
             None: page_html("c", list(range(40, 20, -1))),
             21: page_html("c", list(range(22, 14, -1))),  # 22..15
@@ -215,7 +222,81 @@ class TestPagination:
                                          page_pause=0)
         ids = [p["id"] for p in posts]
         assert len(ids) == len(set(ids))
-        assert ids == sorted(set(range(16, 41)))
+        assert ids == sorted(set(range(15, 41)))
+
+
+# ------------------------------------------ v1.3 (T1): тихий канал жив
+
+class TestQuietChannel:
+    async def test_quiet_channel_is_not_failed(self, cfg, sessions, monkeypatch):
+        """Канал без новых постов: fetch_posts возвращает посты не новее
+        курсора (раньше []), воркер не растит fail_count — канал не
+        отключается сам после ~суток таких проходов (T1)."""
+        from worker.main import Worker
+
+        monkeypatch.setattr(Worker, "CHANNEL_MAX_FAILS", 2)
+        # страница с постами 80..61, все старее курсора 100
+        client, _ = _mk_client({
+            None: page_html("quiet_jobs", list(range(80, 60, -1))),
+        })
+
+        async with sessions() as s:
+            await repo.add_channel(s, "quiet_jobs")
+            await repo.set_channel_cursor(s, "quiet_jobs", 100)
+            await s.commit()
+        w = Worker(cfg, channel_pause=0)
+        w.channels = client
+        for _ in range(3):  # больше порога смерти (2)
+            async with sessions() as s:
+                await w.channels_pass(s)
+                await s.commit()
+        async with sessions() as s:
+            ch = await repo.get_channel(s, "quiet_jobs")
+            assert ch.enabled is True       # не отключён сам
+            assert ch.fail_count == 0       # ни одной «неудачи»
+            assert ch.last_post_id == 100   # курсор не съехал назад
+            assert await repo.pending_unpushed(s) == []  # вставок нет
+
+    async def test_no_new_posts_returns_collected(self, cfg, sessions):
+        """fetch_posts с курсором выше всех постов возвращает все собранные
+        посты, а не [] (именно [] раньше считалось пустой страницей)."""
+        client, calls = _mk_client({
+            None: page_html("c", [5, 4, 3]),
+        })
+        posts = await client.fetch_posts("c", before=10, max_pages=1,
+                                         page_pause=0)
+        assert calls == [None]
+        assert [p["id"] for p in posts] == [3, 4, 5]
+
+    async def test_catchup_short_of_cursor_warns(self, caplog):
+        """Потолок страниц сработал раньше курсора: warning про возможную
+        потерю постов (T1 п.3)."""
+        import logging
+
+        client, _ = _mk_client({
+            None: page_html("c", list(range(40, 20, -1))),  # 40..21, полная
+        })
+        with caplog.at_level(logging.WARNING, logger="otw.channels"):
+            posts = await client.fetch_posts("c", before=10, max_pages=1,
+                                             page_pause=0)
+        assert [p["id"] for p in posts] == list(range(21, 41))
+        assert any("догон не дошёл до курсора 10" in r.message
+                   and "самый старый id 21" in r.message
+                   for r in caplog.records)
+
+    async def test_catchup_reached_cursor_no_warning(self, caplog):
+        """Догон дошёл до курсора — предупреждения нет."""
+        import logging
+
+        client, _ = _mk_client({
+            None: page_html("c", list(range(40, 20, -1))),   # 40..21
+            21: page_html("c", list(range(20, 11, -1))),     # 20..12
+        })
+        with caplog.at_level(logging.WARNING, logger="otw.channels"):
+            posts = await client.fetch_posts("c", before=12, max_pages=5,
+                                             page_pause=0)
+        assert posts[0]["id"] == 12
+        assert not any("догон не дошёл" in r.message for r in caplog.records)
 
 
 # ---------------------------------------------------------------- G3: первое чтение
@@ -292,11 +373,11 @@ class TestFirstRead:
         class FakeClient:
             async def fetch_posts(self, name, *, before=None, max_pages=1,
                                   page_pause=1.5):
-                # имитация честной пагинации: отдаём всё новее курсора
+                # v1.3: fetch_posts возвращает все собранные посты,
+                # фильтрация по курсору — на воркере
                 if name != "catchup_jobs":
                     return []
-                return [p for p in posts if before is None
-                        or p["id"] > before]
+                return posts
 
         async with sessions() as s:
             await repo.add_channel(s, "catchup_jobs")
