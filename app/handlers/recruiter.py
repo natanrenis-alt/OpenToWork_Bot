@@ -57,6 +57,7 @@ class VacW(StatesGroup):
 class Search(StatesGroup):
     query = State()
     results = State()
+    country = State()  # D2: ввод страны для фильтра
 
 
 # ---------------------------------------------------------------- профиль рекрутера
@@ -654,6 +655,26 @@ async def my_vacancies_cb(cb: CallbackQuery, session):
 # ---------------------------------------------------------------- поиск кандидатов
 
 
+def _filters_line(data: dict) -> str:
+    """D3: строка активных фильтров — текстом над клавиатурой поиска."""
+    parts = []
+    if data.get("f_role"):
+        parts.append("роль=" + ROLES_BY_SLUG[data["f_role"]].title)
+    if data.get("f_level"):
+        from app.parsing import GRADE_TITLES
+        parts.append("уровень=" + GRADE_TITLES.get(data["f_level"],
+                                                   data["f_level"]))
+    if data.get("f_country"):
+        parts.append("страна=" + data["f_country"])
+    if data.get("f_photo"):
+        parts.append("только с фото")
+    return ("Фильтры: " + ", ".join(parts)) if parts else "Фильтры не заданы"
+
+
+def _search_screen(data: dict) -> str:
+    return _filters_line(data) + "\n\n" + texts.SEARCH_ASK
+
+
 @router.message(Command("search"))
 async def cmd_search(m: Message, state: FSMContext, session):
     if await _wizard_busy(m, state):
@@ -665,8 +686,8 @@ async def cmd_search(m: Message, state: FSMContext, session):
                        "профиль.\n\n" + texts.REC_NAME)
         return
     await state.set_state(Search.query)
-    await state.update_data(f_role="", f_level="", f_photo=False)
-    await m.answer(texts.SEARCH_ASK, reply_markup=search_filters_kb())
+    await state.update_data(f_role="", f_level="", f_country="", f_photo=False)
+    await m.answer(_search_screen({}), reply_markup=search_filters_kb())
 
 
 @router.callback_query(F.data == "search:start")
@@ -679,32 +700,49 @@ async def search_start(cb: CallbackQuery, state: FSMContext, session):
                                 "короткий профиль.\n\n" + texts.REC_NAME)
         return
     await state.set_state(Search.query)
-    await state.update_data(f_role="", f_level="", f_photo=False)
-    await cb.message.answer(texts.SEARCH_ASK, reply_markup=search_filters_kb())
+    await state.update_data(f_role="", f_level="", f_country="", f_photo=False)
+    await cb.message.answer(_search_screen({}), reply_markup=search_filters_kb())
 
 
 @router.callback_query(Search.query, F.data.startswith("sf:"))
-async def search_filter(cb: CallbackQuery, state: FSMContext):
+async def search_filter(cb: CallbackQuery, state: FSMContext, ctx: Ctx,
+                        session):
+    """Фильтры поиска (D1/D2/D3): go — поиск без слов, country — ввод страны,
+    reset — сброс (включая страну), photo — только с фото."""
+    from app.handlers.common import safe_edit
+
     action = cb.data.split(":")[1]
     data = await state.get_data()
+    if action == "go":
+        # D1: поиск только по фильтрам, без ключевых слов
+        await cb.answer()
+        await _run_search(cb.message, ctx, session, state, [], cb.from_user.id)
+        return
     if action == "photo":
         data["f_photo"] = not data.get("f_photo", False)
         await state.update_data(f_photo=data["f_photo"])
         await cb.answer("Только с фото: " + ("да" if data["f_photo"] else "нет"))
+        await safe_edit(cb, _search_screen(data), reply_markup=search_filters_kb())
         return
     if action == "reset":
-        await state.update_data(f_role="", f_level="", f_photo=False)
+        await state.update_data(f_role="", f_level="", f_country="",
+                                f_photo=False)
         await cb.answer("Фильтры сброшены")
+        await safe_edit(cb, _search_screen({}), reply_markup=search_filters_kb())
+        return
+    if action == "country":
+        await cb.answer()
+        await state.set_state(Search.country)
+        await cb.message.answer(texts.SEARCH_COUNTRY_ASK)
         return
     if action == "role":
         await cb.answer()
-        await cb.message.answer(
-            "Выберите роль (внутри поиска фильтр один — повторный тап снимает):",
+        await cb.message.edit_reply_markup(
             reply_markup=_single_roles_kb(data.get("f_role", "")))
         return
     await cb.answer()
-    await cb.message.answer(
-        "Выберите уровень:", reply_markup=_single_levels_kb(data.get("f_level", "")))
+    await cb.message.edit_reply_markup(
+        reply_markup=_single_levels_kb(data.get("f_level", "")))
 
 
 def _single_roles_kb(selected: str):
@@ -741,34 +779,58 @@ def _single_levels_kb(selected: str):
 
 @router.callback_query(F.data.startswith("sfr:"))
 async def sf_role(cb: CallbackQuery, state: FSMContext):
+    from app.handlers.common import safe_edit
+
     slug = cb.data.split(":")[1]
     data = await state.get_data()
     current = data.get("f_role", "")
-    await state.update_data(f_role="" if current == slug else slug)
-    await cb.answer("Роль-фильтр: " + (ROLES_BY_SLUG[slug].title if slug != current else "снят"))
-    await cb.message.edit_reply_markup(reply_markup=_single_roles_kb(
-        "" if current == slug else slug))
+    new = "" if current == slug else slug
+    await state.update_data(f_role=new)
+    data["f_role"] = new
+    await cb.answer("Роль-фильтр: " + (ROLES_BY_SLUG[slug].title
+                                       if slug != current else "снят"))
+    await safe_edit(cb, _search_screen(data), reply_markup=search_filters_kb())
 
 
 @router.callback_query(F.data.startswith("sfl:"))
 async def sf_level(cb: CallbackQuery, state: FSMContext):
+    from app.handlers.common import safe_edit
+
     code = cb.data.split(":")[1]
     data = await state.get_data()
     current = data.get("f_level", "")
-    await state.update_data(f_level="" if current == code else code)
+    new = "" if current == code else code
+    await state.update_data(f_level=new)
+    data["f_level"] = new
     await cb.answer()
-    await cb.message.edit_reply_markup(reply_markup=_single_levels_kb(
-        "" if current == code else code))
+    await safe_edit(cb, _search_screen(data), reply_markup=search_filters_kb())
 
 
-@router.message(Search.query, TEXT)
-async def search_run(m: Message, state: FSMContext, ctx: Ctx, session):
+@router.message(Search.country, TEXT_OR_SKIP)
+async def sf_country_input(m: Message, state: FSMContext):
+    """D2: страна фильтром поиска — сохраняем и возвращаемся к фильтрам."""
+    text = (m.text or "").strip()
+    country = "" if text.startswith("/skip") else text[:60]
+    await state.update_data(f_country=country)
+    await state.set_state(Search.query)
     data = await state.get_data()
-    words = [w for w in (m.text or "").lower().replace(",", " ").split() if len(w) >= 2]
+    await m.answer(_search_screen(data), reply_markup=search_filters_kb())
+
+
+@router.message(Search.country)
+async def sf_country_invalid(m: Message):
+    await m.answer(texts.NEED_TEXT)
+
+
+async def _run_search(m: Message, ctx: Ctx, session, state: FSMContext,
+                     words: list[str], user_id: int) -> None:
+    """Поиск по словам + фильтрам (слова могут быть пустыми — D1)."""
+    data = await state.get_data()
     cands = await repo.search_candidates(
         session, words,
         role=data.get("f_role", ""),
         level=data.get("f_level", ""),
+        country=data.get("f_country", ""),
         only_photo=data.get("f_photo", False),
         limit=100)
     if not cands:
@@ -777,12 +839,27 @@ async def search_run(m: Message, state: FSMContext, ctx: Ctx, session):
     ids = [c.user_id for c in cands]
     await state.set_state(Search.results)
     await state.update_data(result_ids=ids, offset=0)
-    await _show_search_page(m, ctx, session, m.from_user.id, state, len(ids))
+    await _show_search_page(m, ctx, session, user_id, state, len(ids))
+
+
+@router.message(Search.query, TEXT)
+async def search_run(m: Message, state: FSMContext, ctx: Ctx, session):
+    words = [w for w in (m.text or "").lower().replace(",", " ").split()
+             if len(w) >= 2]
+    await _run_search(m, ctx, session, state, words, m.from_user.id)
 
 
 @router.message(Search.query)
 async def search_query_invalid(m: Message):
     await m.answer(texts.NEED_TEXT)
+
+
+async def _search_left_today(ctx: Ctx, session, user_id: int) -> int:
+    """D5: сколько карточек кандидатов осталось на сегодня (админ — без лимита)."""
+    if ctx.cfg.is_admin(user_id):
+        return ctx.cfg.search_page_size  # админу хватает на страницу
+    return ctx.cfg.search_daily_limit - await repo.search_shown_today(
+        session, user_id)
 
 
 async def _show_search_page(m: Message, ctx: Ctx, session, user_id: int,
@@ -791,11 +868,21 @@ async def _show_search_page(m: Message, ctx: Ctx, session, user_id: int,
     ids: list[int] = data.get("result_ids", [])
     offset: int = data.get("offset", 0)
     page_ids = ids[offset:offset + ctx.cfg.search_page_size]
+    # D5: антискрейп — не больше SEARCH_DAILY_LIMIT карточек в сутки (МСК)
+    left = await _search_left_today(ctx, session, user_id)
+    if left <= 0:
+        await m.answer(texts.SEARCH_LIMIT_REACHED)
+        return
+    page_ids = page_ids[:left]
+    shown = 0
     for cid in page_ids:
         c = await repo.get_candidate(session, cid)
         if c:
             await send_candidate_card(ctx.bot, session, user_id, c, user_id)
+            shown += 1
             await asyncio.sleep(ctx.cfg.send_delay)
+    if shown and not ctx.cfg.is_admin(user_id):
+        await repo.bump_search_counter(session, user_id, shown)
     if offset + ctx.cfg.search_page_size < total:
         await m.answer(
             f"Найдено анкет: {total}",
@@ -832,10 +919,20 @@ async def favorites(event, ctx: Ctx, session, state: FSMContext):
     await state.set_state(Search.results)  # пагинация избранного тем же состоянием
     await state.update_data(result_ids=[c.user_id for c in cands], offset=offset)
     page = cands[offset:offset + ctx.cfg.search_page_size]
+    # D5: избранное тоже считается в дневном лимите просмотров анкет
+    left = await _search_left_today(ctx, session, event.from_user.id)
+    if left <= 0:
+        await m.answer(texts.SEARCH_LIMIT_REACHED)
+        return
+    page = page[:left]
+    shown = 0
     for c in page:
         await send_candidate_card(ctx.bot, session, event.from_user.id, c,
                                   event.from_user.id)
+        shown += 1
         await asyncio.sleep(ctx.cfg.send_delay)
+    if shown and not ctx.cfg.is_admin(event.from_user.id):
+        await repo.bump_search_counter(session, event.from_user.id, shown)
     if offset + ctx.cfg.search_page_size < len(cands):
         await m.answer(
             f"В избранном: {len(cands)}",

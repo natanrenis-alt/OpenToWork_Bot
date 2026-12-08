@@ -50,6 +50,26 @@ def lock_minutes(left: int) -> int:
     return max(1, (left + 59) // 60)
 
 
+async def safe_edit(cb: CallbackQuery, text: str, reply_markup=None):
+    """Отредактировать экран навигации на месте (F1.2).
+
+    Экраны меню/настроек/админки раньше каждый раз сыпали НОВОЕ сообщение —
+    теперь редактируются. Если сообщение нельзя отредактировать (старое,
+    удалено, «not modified») — fallback на новое сообщение.
+    """
+    from aiogram.exceptions import TelegramBadRequest
+
+    try:
+        return await cb.message.edit_text(
+            text, reply_markup=reply_markup, parse_mode="HTML",
+            disable_web_page_preview=True)
+    except TelegramBadRequest as e:
+        if ("message is not modified" in str(e)
+                or "message can't be edited" in str(e).lower()):
+            return await cb.message.answer(text, reply_markup=reply_markup)
+        raise
+
+
 # ---------------------------------------------------------------- middleware
 
 

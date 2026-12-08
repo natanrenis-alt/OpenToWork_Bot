@@ -176,13 +176,17 @@ async def search_candidates(s, words: list[str], *, role: str = "",
                             ) -> list[CandidateProfile]:
     """Поиск кандидатов: слова (title/about/company), роль, уровень, страна, фото.
 
-    Профили неактивные и без about не показываем. Роли/уровни — Python-фильтр.
+    Профили неактивные и без about не показываем. Сортировка — по
+    updated_at DESC (D4): кто недавно обновлялся, тот выше. Роли/уровни/
+    страна — Python-фильтр (lower() в SQLite не умеет кириллицу, а тут
+    нужна переносимость); limit применяется ПОСЛЕ фильтров.
     """
     q = (
         select(CandidateProfile)
         .join(User, User.id == CandidateProfile.user_id)
         .where(CandidateProfile.active.is_(True), User.blocked.is_(False),
                User.banned.is_(False))
+        .order_by(CandidateProfile.updated_at.desc())
     )
     if words:
         for w in words:
@@ -190,16 +194,17 @@ async def search_candidates(s, words: list[str], *, role: str = "",
             q = q.where(func.lower(CandidateProfile.title).like(like)
                         | func.lower(CandidateProfile.about).like(like)
                         | func.lower(func.coalesce(CandidateProfile.links, "")).like(like))
-    if country:
-        q = q.where(func.lower(CandidateProfile.country).like(f"%{country.lower()}%"))
     if only_photo:
         # фильтр в SQL: не тянем deferred-блобы ради проверки
         q = q.where(or_(CandidateProfile.photo_file_id != "",
                         CandidateProfile.photo_blob.is_not(None)))
     rows = await s.scalars(q)
     out: list[CandidateProfile] = []
+    country_l = (country or "").strip().lower()
     for c in rows:
         if not (c.title or c.about):
+            continue
+        if country_l and country_l not in (c.country or "").lower():
             continue
         if role and role not in (c.roles or []):
             continue
@@ -209,6 +214,34 @@ async def search_candidates(s, words: list[str], *, role: str = "",
         if len(out) >= limit:
             break
     return out
+
+
+# ---------------------------------------------------------------- антискрейп поиска (D5)
+
+
+def _msk_date() -> str:
+    """Текущая дата по Москве — ключ дневного счётчика просмотров анкет."""
+    from zoneinfo import ZoneInfo
+
+    from datetime import datetime
+
+    return datetime.now(ZoneInfo("Europe/Moscow")).strftime("%Y-%m-%d")
+
+
+def search_counter_key(user_id: int) -> str:
+    return f"search:{user_id}:{_msk_date()}"
+
+
+async def search_shown_today(s, user_id: int) -> int:
+    """Сколько карточек кандидатов рекрутер уже посмотрел сегодня (МСК)."""
+    val = await kv_get(s, search_counter_key(user_id))
+    return int(val) if val and val.isdigit() else 0
+
+
+async def bump_search_counter(s, user_id: int, shown: int) -> None:
+    """Учесть показанные карточки в дневном счётчике (D5)."""
+    total = await search_shown_today(s, user_id) + shown
+    await kv_set(s, search_counter_key(user_id), str(total))
 
 
 async def candidates_for_instant(s) -> list[CandidateProfile]:

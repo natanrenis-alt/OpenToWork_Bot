@@ -265,10 +265,14 @@ def settings_kb(has_cand: bool, has_rec: bool, cand_active: bool = True,
 
 
 def search_filters_kb() -> InlineKeyboardMarkup:
+    """Фильтры поиска кандидатов (D1/D2): роль, уровень, страна, фото;
+    сброс и запуск поиска по фильтрам без слов."""
     return _kb([
         [cb("🎭 Фильтр по роли", "sf:role")],
         [cb("🎓 Фильтр по уровню", "sf:level")],
+        [cb("🌍 Страна", "sf:country")],
         [cb("📸 Только с фото", "sf:photo")],
+        [cb("🔍 Показать по фильтрам", "sf:go")],
         [cb("⬅️ Без фильтров", "sf:reset")],
     ])
 
