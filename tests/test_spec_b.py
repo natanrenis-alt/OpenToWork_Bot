@@ -243,6 +243,7 @@ class TestProfileDeletion:
         from tests.test_repo import make_pv
         async with sessions() as s:
             await repo.upsert_user(s, 42, "u42")
+            await repo.upsert_user(s, 55, "u55")  # T6: FK на PG — лайкнутый кандидат
             await repo.set_recruiter(s, 42, display_name="R")
             v = await repo.insert_parsed_vacancy(
                 s, make_pv(external_id="rec:v/1", title="Dev Vacancy"))

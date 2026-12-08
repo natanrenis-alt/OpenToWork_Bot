@@ -66,6 +66,28 @@ docker compose up --build   # PostgreSQL + бот + воркер
 
 Тесты и линт: `pip install -r requirements-dev.txt && ruff check . && pytest -q`.
 
+## Тесты
+
+По умолчанию тесты идут на SQLite (временный файл в tmp). Для прогона на
+PostgreSQL (тот же диалект, что в проде) задайте `TEST_DATABASE_URL` —
+фикстуры подхватят его, а для изоляции тестов схема дропается перед
+`init_db` и после каждого теста:
+
+```bash
+TEST_DATABASE_URL=postgresql+asyncpg://otw:otw@localhost:5432/otw pytest -q
+```
+
+В CI два job: `tests` (SQLite) и `tests-postgres` (сервис postgres:16-alpine
+с `TEST_DATABASE_URL`) — оба должны быть зелёными. Локально можно поднять
+PG так: `docker run -d -p 5432:5432 -e POSTGRES_USER=otw -e
+POSTGRES_PASSWORD=otw -e POSTGRES_DB=otw postgres:16-alpine`.
+
+Разница диалектов выловлена кодом/фикстурами, а не skipif: строгие FK
+PostgreSQL потребовали создать пользователей в нескольких repo-тестах
+(SQLite FK не проверял), проверки индексов стали диалект-независимыми
+(SQLAlchemy Inspector вместо sqlite_master). SQLite-специфичных skipif
+нет.
+
 ## Деплой на Railway (5 минут)
 
 1. **Создайте проект** на [railway.app](https://railway.app) → «Deploy from

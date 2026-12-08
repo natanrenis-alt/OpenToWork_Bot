@@ -181,6 +181,10 @@ class TestAdminStats:
             await repo.mark_blocked(s, 2, True)
             await repo.upsert_user(s, 3, "u3")
             await repo.set_banned(s, 3, True)
+            # T6: FK на PG — кандидат живёт у реального юзера; created_at
+            # сдвинут назад, чтобы не менять счётчики «новых за 24ч/7д»
+            u7 = await repo.upsert_user(s, 7, "u7")
+            u7.created_at = utcnow() - timedelta(days=3)
             await repo.set_candidate(s, 7, display_name="C", title="Dev",
                                      about=ABOUT, roles=["python"])
             v1 = await repo.insert_parsed_vacancy(
@@ -200,7 +204,7 @@ class TestAdminStats:
         async with sessions() as s:
             stats = await repo.admin_stats(s)
         assert stats["users_new_24h"] == 2   # u1 (blocked) + u3 (banned)
-        assert stats["users_new_7d"] == 3    # + u2 трёхдневной давности
+        assert stats["users_new_7d"] == 4    # + u2 и u7 трёхдневной давности (T6: FK)
         assert stats["verified"] == 1        # u1 (фикстура env не используется)
         assert stats["blocked"] == 1
         assert stats["banned"] == 1

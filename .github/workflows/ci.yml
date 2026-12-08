@@ -24,5 +24,41 @@ jobs:
           pip install -r requirements.txt -r requirements-dev.txt
       - name: Ruff (pyflakes + pycodestyle)
         run: ruff check .
-      - name: Pytest
+      - name: Pytest (SQLite)
+        run: python -m pytest -q
+
+  # T6: прод работает на PostgreSQL — гоняем те же тесты на нём.
+  # tests/conftest.py подхватывает TEST_DATABASE_URL (изоляция тестов:
+  # drop_all до init_db и после теста)
+  tests-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: otw
+          POSTGRES_PASSWORD: otw
+          POSTGRES_DB: otw
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U otw"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql+asyncpg://otw:otw@localhost:5432/otw
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Установка зависимостей
+        run: |
+          pip install -r requirements.txt -r requirements-dev.txt
+      - name: Ruff (pyflakes + pycodestyle)
+        run: ruff check .
+      - name: Pytest (PostgreSQL)
         run: python -m pytest -q

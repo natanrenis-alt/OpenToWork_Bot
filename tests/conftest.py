@@ -17,6 +17,7 @@ from app.config import Config
 from app.db import init_db, make_engine, make_session_factory
 from app.distribution import Ctx
 from app.gate import Gate
+from app.models import Base
 from app.runner import _detach_routers, build_dispatcher
 from tests import tgmock
 
@@ -31,21 +32,32 @@ def _clean_env(monkeypatch):
 
 @pytest.fixture
 def cfg(tmp_path: Path) -> Config:
+    # T6: CI может поднять PostgreSQL и задать TEST_DATABASE_URL — тесты
+    # гоняются на том же диалекте, что и прод. Без переменной — как
+    # раньше: SQLite во временной папке.
+    url = os.getenv("TEST_DATABASE_URL", "").strip()
     return Config(
         bot_token="1:test",
         admin_bot_token="2:test",
         admin_ids=(8111750343,),
-        database_url=f"sqlite+aiosqlite:///{tmp_path}/test.db",
+        database_url=url or f"sqlite+aiosqlite:///{tmp_path}/test.db",
     )
 
 
 @pytest_asyncio.fixture
 async def engine(cfg):
     eng = make_engine(cfg.database_url)
+    # T6: изоляция тестов на PostgreSQL — одна БД на весь job, поэтому
+    # схему дропаем перед init_db и после теста. Для SQLite это
+    # no-op (файл свежий и выбрасывается вместе с tmp_path).
+    async with eng.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
     await init_db(eng)
     try:
         yield eng
     finally:
+        async with eng.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
         await eng.dispose()
 
 

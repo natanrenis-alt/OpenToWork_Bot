@@ -50,6 +50,9 @@ class TestVacancies:
             external_id="tg:test/fresh", posted_days_ago=1))
         await repo.decide_vacancy(session, old.id, True, 1)
         await repo.decide_vacancy(session, fresh.id, True, 1)
+        # T6: FK на PostgreSQL строгие — пользователь должен существовать
+        # (SQLite FK не проверял, поэтому раньше можно было без него)
+        await repo.upsert_user(session, 42, "u42")
         await repo.add_sent(session, 42, old.id, "instant")
         removed = await repo.delete_expired_vacancies(session, ttl_days=21)
         assert removed == 1
@@ -167,6 +170,8 @@ class TestDistributionQueries:
 
     async def test_sent_dedup(self, session):
         v = await repo.insert_parsed_vacancy(session, make_pv())
+        # T6: FK на PostgreSQL — пользователь должен существовать
+        await repo.upsert_user(session, 42, "u42")
         assert await repo.sent_ids(session, 42, [v.id]) == set()
         await repo.add_sent(session, 42, v.id, "instant")
         assert await repo.sent_ids(session, 42, [v.id]) == {v.id}

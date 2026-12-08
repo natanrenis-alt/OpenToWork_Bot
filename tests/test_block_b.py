@@ -3,6 +3,7 @@ from aiogram.methods import (
     AnswerCallbackQuery, SendDocument, SendVideo,
 )
 from aiogram.types import BufferedInputFile, ErrorEvent, Update
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import text
 
 from app import repo, texts
@@ -49,9 +50,14 @@ class TestDbHardening:
         await eng.dispose()
 
     async def test_indexes_exist_on_fresh_db(self, engine):
-        async with engine.begin() as conn:
-            idx = {r[0] for r in await conn.execute(
-                text("SELECT name FROM sqlite_master WHERE type='index'"))}
+        """T6: диалект-независимая проверка через Inspector — sqlite_master
+        только на SQLite, на PostgreSQL каталог другой."""
+        async with engine.connect() as conn:
+            idx = await conn.run_sync(lambda c: {
+                i["name"]
+                for t in ("vacancies", "vacancy_reports")
+                for i in sa_inspect(c).get_indexes(t)
+            })
         assert {"ix_vacancies_status_approved", "ix_vacancies_fingerprint",
                 "ix_vacancy_reports_vac"} <= idx
 

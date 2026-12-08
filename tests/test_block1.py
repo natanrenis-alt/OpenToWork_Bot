@@ -229,10 +229,15 @@ async def approved_vacancy(sessions, external_id="tg:rp/1") -> int:
 
 class TestVacancyReports:
     async def test_repo_dedup_same_user(self, session):
-        rep = await repo.add_vacancy_report(session, 42, 1, "спам")
+        # T6: FK на PostgreSQL строгие — нужны реальные пользователи и
+        # вакансия (SQLite FK не проверял, поэтому раньше с этим прощало)
+        await repo.upsert_user(session, 42, "u42")
+        await repo.upsert_user(session, 43, "u43")
+        v = await repo.insert_parsed_vacancy(session, make_pv())
+        rep = await repo.add_vacancy_report(session, 42, v.id, "спам")
         assert rep is not None
-        assert await repo.add_vacancy_report(session, 42, 1, "ещё спам") is None
-        assert await repo.add_vacancy_report(session, 43, 1, "спам") is not None
+        assert await repo.add_vacancy_report(session, 42, v.id, "ещё спам") is None
+        assert await repo.add_vacancy_report(session, 43, v.id, "спам") is not None
 
     async def test_duplicate_report_answered(self, env):
         vid = await approved_vacancy(env.sessions)
@@ -258,6 +263,7 @@ class TestVacancyReports:
     async def test_rpv_hide_hides_vacancy_and_closes_all(self, env):
         vid = await approved_vacancy(env.sessions)
         async with env.sessions() as s:
+            await repo.upsert_user(s, 43, "u43")  # T6: FK на PG
             rep1 = await repo.add_vacancy_report(s, 42, vid, "спам")
             await repo.add_vacancy_report(s, 43, vid, "мошенничество")
             await s.commit()
@@ -275,6 +281,7 @@ class TestVacancyReports:
     async def test_rpv_dismiss_closes_only_one(self, env):
         vid = await approved_vacancy(env.sessions)
         async with env.sessions() as s:
+            await repo.upsert_user(s, 43, "u43")  # T6: FK на PG
             rep1 = await repo.add_vacancy_report(s, 42, vid, "спам")
             rep2 = await repo.add_vacancy_report(s, 43, vid, "мошенничество")
             await s.commit()
@@ -349,6 +356,7 @@ class TestResumeReports:
         vid = await approved_vacancy(env.sessions)
         cid = await self.seed_candidate(env.sessions)
         async with env.sessions() as s:
+            await repo.upsert_user(s, 43, "u43")  # T6: FK на PG
             vrep = await repo.add_vacancy_report(s, 42, vid, "спам")
             rrep = await repo.add_resume_report(s, 43, cid, "мошенничество")
             await s.commit()
@@ -442,6 +450,7 @@ class TestTombstones:
 
         monkeypatch.setattr(repo, "_IN_CHUNK", 2)
         async with sessions() as s:
+            await repo.upsert_user(s, 42, "u42")  # T6: FK на PG — лайк от живого юзера
             for i in range(5):
                 v = await repo.insert_parsed_vacancy(s, parse_vacancy_text(
                     f"Senior Dev #{i}\nУдалённо, 1000$\nОпыт 2 года. "

@@ -9,6 +9,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import text
 
 from app import repo, texts
@@ -368,10 +369,15 @@ class TestFsmCleanupAndIndexes:
             assert await s.get(FsmRecord, "fresh") is not None
 
     async def test_new_indexes_exist(self, engine):
+        """T6: диалект-независимая проверка через Inspector — sqlite_master
+        только на SQLite, на PostgreSQL каталог другой."""
         async with engine.connect() as conn:
-            rows = (await conn.execute(
-                text("SELECT name FROM sqlite_master WHERE type='index'"))).all()
-        names = {r[0] for r in rows}
+            names = await conn.run_sync(lambda c: {
+                i["name"]
+                for t in ("vacancy_likes", "resume_likes", "sent_vacancies",
+                          "vacancy_reports", "vacancies")
+                for i in sa_inspect(c).get_indexes(t)
+            })
         assert {
             "ix_vacancy_likes_vacancy", "ix_resume_likes_candidate",
             "ix_sent_vacancies_vacancy", "ix_vacancy_reports_user_vac",
