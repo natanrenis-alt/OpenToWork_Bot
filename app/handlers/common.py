@@ -51,6 +51,24 @@ def lock_minutes(left: int) -> int:
     return max(1, (left + 59) // 60)
 
 
+def is_start_command(event) -> bool:
+    """Точное совпадение команды /start (T7.1).
+
+    Раньше `(event.text or "").startswith("/start")` пропускал в первичный
+    флоу и всё, что начинается с /start: /startfoo обходил гейт и
+    верификацию, потому что CommandStart() у cmd_start его не матчит
+    (точно /start), — апдейт просто проваливался в никуда, а гейт был
+    уже пройден. Теперь: первое слово, без бота-хвоста (/start@botname
+    валиден), в нижнем регистре, пустой текст (фото/файл) — не /start.
+    """
+    if not isinstance(event, Message):
+        return False
+    text = (event.text or "").strip()
+    if not text:
+        return False
+    return text.split(maxsplit=1)[0].split("@")[0].lower() == "/start"
+
+
 async def safe_edit(cb: CallbackQuery, text: str, reply_markup=None):
     """Отредактировать экран навигации на месте (F1.2).
 
@@ -124,8 +142,7 @@ async def access_middleware(handler, event, data):
                 # 1) первичный флоу (/start и «Проверить подписку») идёт мимо
                 # гейта и верификации — cmd_start/gate_check сами показывают
                 # приветствие или задают пример (раньше они были недостижимы)
-                is_start = (isinstance(event, Message)
-                            and (event.text or "").startswith("/start"))
+                is_start = is_start_command(event)
                 is_gate_cb = (isinstance(event, CallbackQuery)
                               and event.data == "gate:check")
                 if not (is_start or is_gate_cb):
@@ -153,11 +170,13 @@ async def access_middleware(handler, event, data):
                                 await session.commit()
                                 return
                             # команды посреди верификации не уводят из проверки
-                            # (кроме /start, который сам разрулит первичный флоу)
+                            # (кроме /start, который сам разрулит первичный флоу;
+                            # точное совпадение — T7.1: /startfoo это просто
+                            # команда, она возвращает к примеру)
                             if (current == Verify.waiting_answer
                                     and isinstance(event, Message)
                                     and (event.text or "").startswith("/")
-                                    and not (event.text or "").startswith("/start")):
+                                    and not is_start_command(event)):
                                 await _ask_verify()
                                 await session.commit()
                                 return

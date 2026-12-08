@@ -6,12 +6,14 @@ import asyncio
 import contextlib
 import logging
 import time
+from types import SimpleNamespace
 from dataclasses import replace
 
 import pytest
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.methods import (
-    EditMessageReplyMarkup, GetChatMember, SendMessage, SendPhoto, SendVideo,
+    EditMessageReplyMarkup, GetChatMember, GetMe, SendMessage, SendPhoto,
+    SendVideo,
 )
 from aiogram.types import ChatMemberLeft, ChatMemberMember, ChatMemberOwner
 
@@ -25,7 +27,7 @@ from app.runner import (
 )
 from tests import tgmock
 from tests.conftest import feed, get_state
-from tests.tgmock import cbq, doc_msg, msg, upd
+from tests.tgmock import cbq, doc_msg, msg, photo_msg, upd
 from tests.test_fanout import forbid_for
 from tests.test_repo import make_pv
 
@@ -170,6 +172,46 @@ class TestGateFlow:
         joined = "\n".join(tgmock.sent_texts(gate_env.main_bot))
         assert "Решите пример" in joined
         assert not any("/vacancies" in t for t in tgmock.sent_texts(gate_env.main_bot))
+
+
+# ---------------------------------------------------------------- T7.1 точный /start
+
+class TestIsStartCommand:
+    def test_variants(self):
+        from app.handlers.common import is_start_command
+
+        assert is_start_command(msg("/start")) is True
+        assert is_start_command(msg("/start@hrvakslol_bot")) is True
+        assert is_start_command(msg("/Start")) is True          # регистр
+        assert is_start_command(msg("/start  с текстом")) is True  # первое слово
+        assert is_start_command(msg("/startfoo")) is False       # ловушка T7.1
+        assert is_start_command(msg("/startfoo@bot")) is False
+        assert is_start_command(msg("привет /start")) is False
+        assert is_start_command(photo_msg()) is False            # фото — не текст
+
+    async def test_startfoo_goes_to_gate_not_primary_flow(self, gate_env):
+        """T7.1: /startfoo — НЕ /start: неподписанный попадает в гейт,
+        а не в первичный флоу (раньше startswith("/start") пускал его
+        мимо гейта, где апдейт проваливался в никуда)."""
+        gate_env.main_bot.session.results[GetChatMember] = member_left
+        await feed(gate_env, upd(1, message=msg("/startfoo", 77)))
+        joined = "\n".join(tgmock.sent_texts(gate_env.main_bot))
+        assert texts.GATE_FAIL in joined       # ушёл в гейт
+        assert texts.WELCOME not in joined     # не первичный флоу
+
+    async def test_start_and_start_bot_exact_match_primary_flow(self, gate_env):
+        """T7.1: /start и /start@botname — валидные команды первичного флоу.
+        (В мок-бота прописан getMe, чтобы CommandStart() матчил хвост;
+        SimpleNamespace, т.к. мок User не имеет active_usernames.)"""
+        gate_env.main_bot.session.results[GetMe] = SimpleNamespace(
+            username="hrvakslol_bot", active_usernames=None)
+        gate_env.main_bot.session.results[GetChatMember] = member_left
+        await feed(gate_env, upd(1, message=msg("/start", 77)))
+        await feed(gate_env, upd(2, message=msg("/start@hrvakslol_bot", 77)))
+        joined = "\n".join(tgmock.sent_texts(gate_env.main_bot))
+        assert joined.count(texts.WELCOME) == 2  # оба — первичный флоу
+        assert texts.GATE_FAIL not in joined
+        assert "Что-то пошло не так" not in joined
 
 
 # ---------------------------------------------------------------- A3

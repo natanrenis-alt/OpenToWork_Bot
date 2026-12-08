@@ -218,7 +218,12 @@ async def pump_once(ctx: Ctx) -> None:
                 continue
             v.pushed_at = utcnow()
             _PUMP_FAILS.pop(v.id, None)
-        await s.commit()
+            # T7.2: коммит после КАЖДОЙ успешной карточки. Сессия держится
+            # открытой во время sleep(1.3) между карточками — раньше падение
+            # посреди прохода откатывало pushed_at уже отправленных карточек,
+            # и вакансии уходили админу повторно.
+            await s.commit()
+        await s.commit()  # хвост: отметки фейлов/снятие с очереди
 
 
 async def pump_moderation(ctx: Ctx) -> None:

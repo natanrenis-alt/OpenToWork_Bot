@@ -86,6 +86,26 @@ async def seed_pending(env, external_id: str) -> int:
 class TestPumpAdminUnavailable:
     """P0-2: недоступность админ-чата не «сжигает» вакансии."""
 
+    async def test_pushed_at_committed_per_card(self, env, monkeypatch):
+        """T7.2: pushed_at коммитится сразу после каждой карточки — во
+        время паузы между карточками отдельная сессия уже видит отметку
+        первой (падение посреди прохода больше не теряет её)."""
+        vid1 = await seed_pending(env, "tg:imp/c1")
+        vid2 = await seed_pending(env, "tg:imp/c2")
+        seen = {"during_pause": None}
+
+        async def _pause(sec):
+            async with env.sessions() as s2:
+                v1 = await repo.get_vacancy(s2, vid1)
+                seen["during_pause"] = v1.pushed_at is not None
+            return None
+
+        monkeypatch.setattr(runner.asyncio, "sleep", _pause)
+        await pump_once(env.ctx)
+        assert seen["during_pause"] is True   # отметка была в БД ещё в паузе
+        async with env.sessions() as s:
+            assert (await repo.get_vacancy(s, vid2)).pushed_at is not None
+
     async def test_forbidden_never_burns_vacancies(self, env):
         vid = await seed_pending(env, "tg:imp/f1")
         env.ctx.admin_bot.session.results[SendMessage] = raise_forbidden
