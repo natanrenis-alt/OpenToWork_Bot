@@ -173,6 +173,14 @@ class Config:
     mod_require_roles: bool = field(default_factory=lambda: _env_bool(
         "MOD_REQUIRE_ROLES", True))
 
+    # --- антифлуд (T3): скользящее окно на пользователя; 0 в любой из
+    # переменных отключает мидлварь. 15 апдейтов за 10 секунд — с запасом
+    # больше любой навигации по меню, но флуд обрежет
+    throttle_events: int = field(default_factory=lambda: _env_int(
+        "THROTTLE_EVENTS", 15))
+    throttle_window_sec: int = field(default_factory=lambda: _env_int(
+        "THROTTLE_WINDOW_SEC", 10))
+
     # --- онбординг кандидата (C2): минимум символов в «О себе» ---
     cand_about_min: int = field(default_factory=lambda: _env_int(
         "CAND_ABOUT_MIN", 60))

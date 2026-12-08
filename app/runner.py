@@ -47,6 +47,7 @@ from app.handlers.common import access_middleware, router as common_router
 from app.handlers.recruiter import router as recruiter_router
 from app.keyboards import moderation_kb
 from app.models import User, utcnow
+from app.throttle import ThrottleMiddleware
 
 log = logging.getLogger("otw.runner")
 
@@ -91,6 +92,12 @@ def build_dispatcher(ctx: Ctx, gate: Gate, storage=None) -> Dispatcher:
     dp = Dispatcher(storage=storage if storage is not None else DbStorage(ctx.sessions))
     dp["ctx"] = ctx
     dp["gate"] = gate
+    # T3: антифлуд — outer-мидлварь регистрируется ДО access_middleware:
+    # отброшенный апдейт не открывает сессию БД и не ходит в Telegram
+    # (порядок регистрации outer-мидлварей = порядок выполнения)
+    throttle = ThrottleMiddleware(ctx.cfg)
+    for observer in (dp.message, dp.callback_query):
+        observer.outer_middleware(throttle)
     # порядок: common (глобальные /start /menu /cancel + общие колбэки) →
     # админ → рекрутер → кандидат. Global-команды должны перехватывать
     # события ПОСРЕДИ визардов раньше стейтных хендлеров (P0-2).

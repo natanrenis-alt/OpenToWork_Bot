@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -71,7 +72,15 @@ async def verified_user(sessions):
 
 @pytest_asyncio.fixture
 async def env(cfg, sessions, verified_user):
-    """Диспетчер + мок-боты: feed_update без сети, гейт всегда пропускает."""
+    """Диспетчер + мок-боты: feed_update без сети, гейт всегда пропускает.
+
+    Троттл (T3) в общей фикстуре выключен: хендлер-тесты скармливают
+    одному диспетчеру по 20-30 апдейтов за миллисекунды (симуляция длинных
+    диалогов) и упирались бы в окно 15/10с. Сценарии флуда и само
+    подключение мидлвари проверяет tests/test_throttle.py своими
+    диспетчерами с включённым лимитом.
+    """
+    cfg = replace(cfg, throttle_events=0)
     main_bot = tgmock.make_bot("111111:main")
     admin_bot = tgmock.make_bot("222222:admin")
     ctx = Ctx(cfg=cfg, sessions=sessions, bot=main_bot, admin_bot=admin_bot)
