@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from datetime import timedelta
 
 from aiogram import F, Router, html
 from aiogram.filters import Command
@@ -608,6 +609,9 @@ async def _answer_duplicate(m: Message, session, ctx: Ctx, pv) -> None:
 
 MYVAC_PAGE_SIZE = 10
 
+# C1: продление доступно с 14-дневного возраста вакансии
+MYVAC_EXTEND_AFTER_DAYS = 14
+
 _VAC_STATUS = {
     "pending": "⏳ на модерации",
     "approved": "✅ опубликована",
@@ -618,9 +622,13 @@ _VAC_STATUS = {
 
 
 async def _show_my_vacancies(m: Message, session, user_id: int,
-                             offset: int = 0) -> None:
+                             offset: int = 0, *,
+                             max_extensions: int = 2) -> None:
     """C2.2: список вакансий рекрутера — до 10 на страницу, у pending и
-    approved кнопка «Снять с публикации», у отклонённых — причина."""
+    approved кнопка «Снять с публикации», у отклонённых — причина.
+
+    C1: у approved-вакансий старше 14 дней с неизрасходованными
+    продлениями — кнопка «Продлить на 21 день» (ext:<id>)."""
     vacs, total = await repo.recruiter_vacancies(
         session, user_id, limit=MYVAC_PAGE_SIZE, offset=offset)
     if not vacs:
@@ -634,8 +642,16 @@ async def _show_my_vacancies(m: Message, session, user_id: int,
         if v.status == "rejected" and v.rejection_note:
             ln += f"\n  Причина: {html.quote(v.rejection_note)}"
         lines.append(ln)
-    rows = [[cbb(f"🛑 {v.title[:28]}", f"myvac:close:{v.id}")]
-            for v in vacs if v.status in ("pending", "approved")]
+    rows: list[list] = []
+    ext_border = utcnow() - timedelta(days=MYVAC_EXTEND_AFTER_DAYS)
+    for v in vacs:
+        if v.status in ("pending", "approved"):
+            row = [cbb(f"🛑 {v.title[:28]}", f"myvac:close:{v.id}")]
+            if (v.status == "approved" and v.posted_at
+                    and v.posted_at <= ext_border
+                    and (v.extensions or 0) < max_extensions):
+                row.append(cbb("🔄 Продлить", f"ext:{v.id}"))
+            rows.append(row)
     nav = []
     if offset > 0:
         nav.append(cbb("‹ Назад", f"myvac:page:{max(0, offset - MYVAC_PAGE_SIZE)}"))
@@ -646,13 +662,16 @@ async def _show_my_vacancies(m: Message, session, user_id: int,
     await m.answer("\n".join(lines), reply_markup=_kb(rows) if rows else None)
 
 
+
 @router.message(Command("myvacancies"))
-async def my_vacancies_cmd(m: Message, session):
-    await _show_my_vacancies(m, session, m.from_user.id)
+async def my_vacancies_cmd(m: Message, session, ctx: Ctx):
+    await _show_my_vacancies(
+        m, session, m.from_user.id,
+        max_extensions=ctx.cfg.vacancy_max_extensions)
 
 
 @router.callback_query(F.data.startswith("myvac:"))
-async def my_vacancies_cb(cb: CallbackQuery, session):
+async def my_vacancies_cb(cb: CallbackQuery, session, ctx: Ctx):
     """myvac:open | myvac:page:<offset> | myvac:close:<id> (C2.2)."""
     parts = cb.data.split(":")
     action = parts[1] if len(parts) > 1 else "open"
@@ -667,7 +686,26 @@ async def my_vacancies_cb(cb: CallbackQuery, session):
         return
     await cb.answer()
     offset = int(parts[2]) if action == "page" and len(parts) > 2 else 0
-    await _show_my_vacancies(cb.message, session, cb.from_user.id, offset)
+    await _show_my_vacancies(
+        cb.message, session, cb.from_user.id, offset,
+        max_extensions=ctx.cfg.vacancy_max_extensions)
+
+
+@router.callback_query(F.data.startswith("ext:"))
+async def extend_vacancy_cb(cb: CallbackQuery, session, ctx: Ctx):
+    """C1: «Продлить на 21 день» — сдвигает posted_at (TTL заново), не
+    трогая approved_at (без повторной рассылки)."""
+    vid = int(cb.data.split(":")[1])
+    v = await repo.extend_recruiter_vacancy(
+        session, cb.from_user.id, vid, ttl_days=ctx.cfg.vacancy_ttl_days,
+        max_extensions=ctx.cfg.vacancy_max_extensions)
+    if v is None:
+        await cb.answer("Не найдена, не ваша или продления исчерпаны",
+                        show_alert=True)
+        return
+    await cb.answer()
+    await cb.message.answer(texts.MYVAC_EXTENDED.format(
+        title=html.quote(v.title[:60]), days=ctx.cfg.vacancy_ttl_days))
 
 
 # ---------------------------------------------------------------- поиск кандидатов

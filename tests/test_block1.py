@@ -9,7 +9,6 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 from aiogram.fsm.storage.base import StorageKey
-from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.methods import AnswerCallbackQuery, EditMessageReplyMarkup, SendMessage
 
 from app import repo, texts
@@ -669,10 +668,12 @@ class TestDbStorage:
     async def test_dispatcher_defaults_to_db_storage(self, env):
         assert isinstance(env.dp.storage, DbStorage)
 
-    async def test_admin_dispatcher_stays_on_memory(self, env):
+    async def test_admin_dispatcher_uses_db_storage(self, env):
+        """C4: FSM предложки — DbStorage: роли (mr_sel:*) переживают рестарт
+        (раньше MemoryStorage терял их)."""
         _detach_routers()
         adp = build_admin_dispatcher(env.ctx)
-        assert isinstance(adp.storage, MemoryStorage)
+        assert isinstance(adp.storage, DbStorage)
 
     async def test_wizard_survives_new_dispatcher(self, env):
         """Рестарт (новый диспетчер с новой DbStorage) не теряет анкету."""

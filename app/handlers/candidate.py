@@ -26,7 +26,8 @@ log = logging.getLogger("otw.candidate")
 router = Router(name="candidate")
 
 CV_MAX_BYTES = 15 * 1024 * 1024
-ABOUT_MIN_CHARS = 100
+# C2: минимум «О себе» — настройка CAND_ABOUT_MIN (по умолчанию 60)
+ABOUT_MIN_CHARS = 60
 # допустимые расширения CV (B2.3): обычные форматы резюме
 CV_EXTENSIONS = (".pdf", ".doc", ".docx", ".rtf", ".txt", ".odt")
 
@@ -56,6 +57,21 @@ async def w_name(m: Message, state: FSMContext):
     await m.answer(texts.CAND_TITLE)
 
 
+@router.callback_query(CandW.name, F.data == "cand_name:tg")
+async def w_name_tg(cb: CallbackQuery, state: FSMContext):
+    """C2: кнопка «Я — <имя из Telegram>» — берём имя из профиля и идём
+    сразу к шагу должности."""
+    name = (cb.from_user.first_name or "").strip()[:120]
+    if not name:
+        await cb.answer("В профиле Telegram нет имени — введите своё",
+                        show_alert=True)
+        return
+    await cb.answer()
+    await state.update_data(name=name)
+    await state.set_state(CandW.title)
+    await cb.message.answer(texts.CAND_TITLE)
+
+
 @router.message(CandW.name)
 async def w_name_invalid(m: Message):
     """Неподходящий тип (фото/файл) — подсказка, а не тишина (P0-2)."""
@@ -75,10 +91,12 @@ async def w_title_invalid(m: Message):
 
 
 @router.message(CandW.about, TEXT)
-async def w_about(m: Message, state: FSMContext):
-    if len(m.text.strip()) < ABOUT_MIN_CHARS:
+async def w_about(m: Message, state: FSMContext, ctx: Ctx):
+    """C2: минимум «О себе» — настройка CAND_ABOUT_MIN (60 символов)."""
+    min_chars = ctx.cfg.cand_about_min
+    if len(m.text.strip()) < min_chars:
         await m.answer(
-            f"Слишком коротко: {len(m.text.strip())} символов из {ABOUT_MIN_CHARS}. "
+            f"Слишком коротко: {len(m.text.strip())} символов из {min_chars}. "
             "Расскажите чуть подробнее — опыт, стек, чего хотите.")
         return
     await state.update_data(about=m.text.strip()[:4000])

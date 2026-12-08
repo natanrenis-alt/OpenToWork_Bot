@@ -4,11 +4,16 @@
 пишет в общую БД. Бот-сервис забирает из очереди `pending` и показывает
 админу в предложке.
 
+C3: в конце каждого прохода воркер оставляет пульс — KV worker_heartbeat
+(ISO UTC) и worker_last_stats (JSON: вставлено по каналам/hirify,
+пропущено). Бот по ним понимает, жив ли воркер, и алертит админа.
+
 Запуск: python -m worker.main
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import datetime, timedelta, timezone
 
@@ -62,6 +67,7 @@ class Worker:
 
     async def start(self) -> None:
         await init_db(self.engine)
+        await self._write_heartbeat({"channels": 0, "hirify": 0, "skipped": 0})
         log.info("Воркер запущен: интервал %d мин, TTL вакансий %d дней",
                  self.cfg.worker_interval_min, self.cfg.vacancy_ttl_days)
         while True:
@@ -77,16 +83,28 @@ class Worker:
             await self._hirify.close()
         await self.engine.dispose()
 
+    async def _write_heartbeat(self, stats: dict[str, int]) -> None:
+        """C3: пульс воркера — KV worker_heartbeat + worker_last_stats."""
+        async with self.sessions() as s:
+            await repo.kv_set(s, "worker_heartbeat",
+                              datetime.now(timezone.utc).isoformat())
+            await repo.kv_set(s, "worker_last_stats",
+                              json.dumps(stats, ensure_ascii=False))
+            await s.commit()
+
     # ------------------------------------------------------------ проходы
 
-    async def run_once(self) -> None:
+    async def run_once(self) -> dict[str, int]:
         """Один проход. Стадии изолированы: сбой hirify не откатывает каналы.
 
         Раньше одна сессия и один commit в конце: исключение hirify_pass
         (httpx, БД) откатывало и channels_pass с курсорами — сбой повторялся
         каждый проход, и вакансии из каналов не сохранялись вовсе. Теперь на
         каждую стадию своя сессия со своим commit сразу после неё.
+
+        C3: возвращает статистику прохода и пишет её в пульс (KV).
         """
+        stats = {"channels": 0, "hirify": 0, "skipped": 0}
         stages: list[tuple[str, object]] = [("channels_pass", self.channels_pass)]
         if self.cfg.hirify_enabled and (self.cfg.hirify_cookie or self.cfg.hirify_password):
             stages.append(("hirify_pass", self.hirify_pass))
@@ -94,18 +112,26 @@ class Worker:
         for name, stage in stages:
             async with self.sessions() as s:
                 try:
-                    await stage(s)
+                    res = await stage(s)
                     await s.commit()
+                    if isinstance(res, tuple) and len(res) == 2:
+                        stage_key = "channels" if name == "channels_pass" else "hirify"
+                        stats[stage_key] += int(res[0] or 0)
+                        stats["skipped"] += int(res[1] or 0)
                 except Exception:  # noqa: BLE001 — стадия не тянет за собой остальные
                     log.exception("Стадия %s упала — остальные идут как обычно", name)
                     await s.rollback()
+        await self._write_heartbeat(stats)
+        return stats
 
     # порог неудач подряд (≈ сутки при интервале 15 минут), после которого
     # канал выключается (E2)
     CHANNEL_MAX_FAILS = 96
 
-    async def channels_pass(self, s: AsyncSession) -> None:
+    async def channels_pass(self, s: AsyncSession) -> tuple[int, int]:
         """Новые посты включённых каналов → pending-вакансии с контактами.
+
+        Возвращает (вставлено, пропущено) — идёт в пульс воркера (C3).
 
         E1: после КАЖДОГО канала — commit (вместе с курсором): падение на
         пятом канале больше не откатывает четыре обработанных.
@@ -119,6 +145,7 @@ class Worker:
         # подпись собственного канала — не контакт рекрутера: блокируем все
         # имена каналов из таблицы (список читаем один раз на проход)
         channel_names = frozenset(ch.name.lower() for ch in channels)
+        inserted_total = skipped_total = 0
         for ch in channels:
             try:
                 posts = await self.channels.fetch_posts(ch.name)
@@ -139,14 +166,18 @@ class Worker:
             await repo.channel_ok(s, ch.name)
             new_posts = [p for p in posts if p["id"] > (ch.last_post_id or 0)]
             inserted = 0
+            skipped = 0
             for post in new_posts:
                 created = _parse_iso(post.get("created_at", ""))
                 if created and created < fresh_border:
-                    continue  # старьё: окно свежести
+                    skipped += 1  # старьё: окно свежести
+                    continue
                 if not looks_like_vacancy(post.get("text", "")):
+                    skipped += 1
                     continue
                 if not is_allowed_language(post.get("text", ""),
                                            self.cfg.vacancy_langs):
+                    skipped += 1
                     continue
                 pv = parse_vacancy_text(
                     post["text"],
@@ -156,11 +187,16 @@ class Worker:
                     extra_blocklist=channel_names,
                 )
                 if not pv.has_direct_contact:
+                    skipped += 1
                     continue  # прямой контакт рекрутера — обязательное требование
                 if await repo.insert_parsed_vacancy(
                         s, pv, ttl_days=self.cfg.vacancy_ttl_days,
                         auto_approve=ch.auto_approve):
                     inserted += 1
+                else:
+                    skipped += 1
+            inserted_total += inserted
+            skipped_total += skipped
             if new_posts:
                 await repo.set_channel_cursor(s, ch.name, max(p["id"] for p in new_posts))
             await s.commit()  # E1: каждый канал зафиксирован вместе с курсором
@@ -168,9 +204,12 @@ class Worker:
                 log.info("Канал %s: +%d вакансий в модерацию", ch.name, inserted)
             if self.channel_pause:
                 await asyncio.sleep(self.channel_pause)  # пауза между каналами
+        return inserted_total, skipped_total
 
-    async def hirify_pass(self, s: AsyncSession) -> None:
-        """Каталог hirify → только telegram-источники с бесплатными контактами."""
+    async def hirify_pass(self, s: AsyncSession) -> tuple[int, int]:
+        """Каталог hirify → только telegram-источники с бесплатными контактами.
+
+        Возвращает (вставлено, пропущено) — идёт в пульс воркера (C3)."""
         client = await self._ensure_hirify_logged_in()
         cards: dict[int, Card] = {}
         for feed in (self.cfg.hirify_feeds.split(",") or ["remote"]):
@@ -240,6 +279,7 @@ class Worker:
         if inserted:
             log.info("Hirify: +%d вакансий в модерацию (пропущено %d)",
                      inserted, skipped)
+        return inserted, skipped
 
     async def cleanup_pass(self, s: AsyncSession) -> None:
         """Раз в сутки: вакансии старше TTL удаляются вместе с хвостами."""

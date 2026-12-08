@@ -150,6 +150,9 @@ class Vacancy(Base):
     pushed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # ушло в предложку
     decided_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     rejection_note: Mapped[str] = mapped_column(String(256), default="")
+    # сколько раз рекрутер продлевал вакансию (C1, максимум VACANCY_MAX_EXTENSIONS)
+    extensions: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0", default=0)
 
     __table_args__ = (
         Index("ix_vacancies_status_posted", "status", "posted_at"),
@@ -288,8 +291,8 @@ class FsmRecord(Base):
     """Состояние FSM в БД: незавершённые анкеты переживают рестарт/деплой.
 
     Раньше MemoryStorage терял всё при каждом деплое Railway. Данные — JSON
-    (ensure_ascii=False), поэтому в FSM нельзя класть байты: файлы визарда
-    (CV/фото до 15 МБ) живут на диске, в FSM — только путь.
+    (ensure_ascii=False), поэтому в FSM нельзя класть байты: у визарда в
+    FSM лежат только file_id медиа (байты скачиваются перед записью в БД).
     """
 
     __tablename__ = "fsm_records"

@@ -74,6 +74,13 @@ def render_stats(stats: dict, short: bool = False) -> str:
         f"Открытых репортов: {stats['reports']}",
         f"Каналов парсинга: {stats['channels']}",
     ]
+    # C3: пульс воркера
+    worker_min = stats.get("worker_min_ago")
+    if worker_min is not None:
+        lines.append(f"Воркер: последний проход {worker_min} мин назад, "
+                     f"+{stats.get('worker_inserted', 0)} вакансий")
+    else:
+        lines.append("Воркер: нет данных (ещё не выходил на связь)")
     return "\n".join(lines)
 
 

@@ -105,6 +105,11 @@ class Config:
     vacancy_langs: tuple[str, ...] = field(default_factory=lambda: tuple(
         x.strip().lower() for x in _env("VACANCY_LANGS", "ru,en").replace(",", " ").split()
         if x.strip()))
+    # продление вакансий рекрутером (C1)
+    vacancy_max_extensions: int = field(default_factory=lambda: _env_int(
+        "VACANCY_MAX_EXTENSIONS", 2))
+    vacancy_expiry_warn_days: int = field(default_factory=lambda: _env_int(
+        "VACANCY_EXPIRY_WARN_DAYS", 3))
 
     # --- hirify.me (аккаунт создаёт .github/workflows/hirify_auth.yml) ---
     hirify_email: str = field(default_factory=lambda: _env("HIRIFY_EMAIL"))
@@ -148,6 +153,10 @@ class Config:
     # --- модерация: нельзя одобрить вакансию без ролей (B11) ---
     mod_require_roles: bool = field(default_factory=lambda: _env_bool(
         "MOD_REQUIRE_ROLES", True))
+
+    # --- онбординг кандидата (C2): минимум символов в «О себе» ---
+    cand_about_min: int = field(default_factory=lambda: _env_int(
+        "CAND_ABOUT_MIN", 60))
 
     # --- прочее ---
     gate_cache_sec: int = field(default_factory=lambda: _env_int("GATE_CACHE_SEC", 300))

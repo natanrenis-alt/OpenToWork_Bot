@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, func, or_, select, update
@@ -546,6 +547,45 @@ async def close_recruiter_vacancy(s, user_id: int,
     return v
 
 
+async def extend_recruiter_vacancy(s, user_id: int, vacancy_id: int,
+                                   ttl_days: int,
+                                   max_extensions: int = 2) -> Vacancy | None:
+    """C1: продлить свою approved-вакансию на ttl_days.
+
+    posted_at = utcnow() (TTL отсчитывается заново), extensions += 1.
+    approved_at и sent_vacancies НЕ трогаем — повторной рассылки нет, лента
+    «за неделю» не дёргается. None — не владелец / не approved / лимит
+    продлений исчерпан."""
+    v = await s.get(Vacancy, vacancy_id)
+    if v is None or v.author_user_id != user_id:
+        return None
+    if v.status != "approved":
+        return None
+    if (v.extensions or 0) >= max_extensions:
+        return None
+    v.extensions = (v.extensions or 0) + 1
+    v.posted_at = utcnow()
+    await s.flush()
+    return v
+
+
+async def expiring_recruiter_vacancies(s, ttl_days: int,
+                                       warn_days: int) -> list[Vacancy]:
+    """C1: approved-вакансии с автором, до TTL-удаления которых осталось
+    ≤ warn_days дней (и которые ещё не истекли) — им пора предложить
+    продление."""
+    now = utcnow()
+    q = select(Vacancy).where(
+        Vacancy.status == "approved",
+        Vacancy.author_user_id.is_not(None),
+        # ещё жива: posted_at + ttl > now
+        Vacancy.posted_at > now - timedelta(days=ttl_days),
+        # до удаления ≤ warn_days: posted_at + ttl - now ≤ warn
+        Vacancy.posted_at <= now + timedelta(days=warn_days - ttl_days),
+    ).order_by(Vacancy.posted_at)
+    return list(await s.scalars(q))
+
+
 async def count_pending(s) -> int:
     """Всего вакансий в статусе pending (независимо от отправки в предложку)."""
     return int(await s.scalar(
@@ -1084,6 +1124,28 @@ async def admin_stats(s) -> dict:
         .group_by(SentVacancy.via))).all()
     sent_by_via = {via: int(cnt or 0) for via, cnt in via_rows}
 
+    # C3: пульс воркера — когда последний проход и сколько вставил вакансий
+    worker_min_ago: int | None = None
+    worker_inserted = 0
+    hb_raw = await kv_get(s, "worker_heartbeat")
+    if hb_raw:
+        try:
+            hb_dt = datetime.fromisoformat(hb_raw)
+            if hb_dt.tzinfo is None:
+                hb_dt = hb_dt.replace(tzinfo=timezone.utc)
+            worker_min_ago = int(
+                (datetime.now(timezone.utc) - hb_dt).total_seconds() // 60)
+        except ValueError:
+            worker_min_ago = None
+    stats_raw = await kv_get(s, "worker_last_stats")
+    if stats_raw:
+        try:
+            parsed_stats = json.loads(stats_raw)
+            worker_inserted = (int(parsed_stats.get("channels", 0))
+                               + int(parsed_stats.get("hirify", 0)))
+        except (ValueError, TypeError):
+            worker_inserted = 0
+
     return {
         "users": await _count(User, User.blocked.is_(False)),
         "users_new_24h": await _count(
@@ -1109,4 +1171,6 @@ async def admin_stats(s) -> dict:
         "channels": await _count(Channel, Channel.enabled.is_(True)),
         "sent_24h": sent_24h,
         "sent_by_via": sent_by_via,
+        "worker_min_ago": worker_min_ago,
+        "worker_inserted": worker_inserted,
     }

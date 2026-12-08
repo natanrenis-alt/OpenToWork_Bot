@@ -20,8 +20,9 @@ from app.fsm_storage import bind_session, unbind_session
 from app.gate import Gate
 from app.handlers import filters
 from app.keyboards import (
-    confirm_delete_kb, freq_kb, gate_kb, levels_kb, menu_reply_kb,
-    profile_edit_kb, roles_kb, role_choice_kb, settings_kb, verify_retry_kb,
+    cand_name_tg_kb, confirm_delete_kb, freq_kb, gate_kb, levels_kb,
+    menu_reply_kb, profile_edit_kb, roles_kb, role_choice_kb, settings_kb,
+    verify_retry_kb,
 )
 from app.parsing import normalize_tg_contact
 from app.verification import COOLDOWN_SEC, MAX_ATTEMPTS, MathTask, check_answer, make_task
@@ -433,7 +434,9 @@ async def role_pick(cb: CallbackQuery, state: FSMContext, ctx: Ctx, session):
                     has_contact=bool((cand.contact or "").strip())))
             return
         await state.set_state(CandW.name)
-        await cb.message.answer(texts.CAND_NAME)
+        await cb.message.answer(
+            texts.CAND_NAME,
+            reply_markup=cand_name_tg_kb(cb.from_user.first_name))
         return
     if cb.data == "role:rec":
         if has_rec:
@@ -459,7 +462,9 @@ async def role_pick(cb: CallbackQuery, state: FSMContext, ctx: Ctx, session):
     if not has_rec:
         await state.update_data(both_pending=True)
     await state.set_state(CandW.name)
-    await cb.message.answer(texts.CAND_NAME)
+    await cb.message.answer(
+        texts.CAND_NAME,
+        reply_markup=cand_name_tg_kb(cb.from_user.first_name))
 
 
 @router.callback_query(F.data == "role:switch")

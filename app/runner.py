@@ -21,7 +21,7 @@ import logging
 import signal
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher
@@ -31,7 +31,6 @@ from aiogram.exceptions import (
     TelegramForbiddenError,
     TelegramUnauthorizedError,
 )
-from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import ErrorEvent, Update
 from sqlalchemy import select
 
@@ -141,7 +140,10 @@ def _detach_routers() -> None:
 
 
 def build_admin_dispatcher(ctx: Ctx) -> Dispatcher:
-    dp = Dispatcher(storage=MemoryStorage())
+    """C4: FSM предложки — DbStorage (в БД): выбранные админом роли
+    (mr_sel:*) переживают рестарт/деплой. MemoryStorage терял их. Ключи
+    DbStorage включают bot_id — коллизий с основным ботом нет."""
+    dp = Dispatcher(storage=DbStorage(ctx.sessions))
     dp["ctx"] = ctx
     dp.include_router(adminbot_router)
     dp.errors.register(errors_handler)
@@ -285,8 +287,14 @@ async def run_scheduler_tick(ctx: Ctx) -> dict[str, int] | None:
             if removed or stale_fsm:
                 log.info("Уборка (бот): удалено %d старых вакансий, %d FSM-записей",
                          removed, stale_fsm)
+            # C1: авторам approved-вакансий, до TTL-удаления которых
+            # осталось ≤ VACANCY_EXPIRY_WARN_DAYS дней, — предложение
+            # продлить (один раз на вакансию, KV exp_warn:<id>)
+            await _notify_expiring_vacancies(ctx, s)
         # E2: алерт об отключённых по здоровью каналах (не чаще раза)
         await _alert_disabled_channels(ctx, s)
+        # C3: пульс воркера — давно не выходил на связь → алерт админу
+        await _alert_worker_down(ctx, s)
     return report
 
 
@@ -316,6 +324,69 @@ async def _alert_disabled_channels(ctx: Ctx, s) -> None:
             log.warning("Алерт о канале %s не ушёл: %s", ch.name, e)
     if alerted:
         await s.commit()  # kv-ключи живут дольше тика: алерт не повторяется
+
+
+async def _notify_expiring_vacancies(ctx: Ctx, s) -> None:
+    """C1: авторам approved-вакансий, до TTL-удаления которых осталось
+    ≤ VACANCY_EXPIRY_WARN_DAYS дней — уведомление с кнопкой «Продлить»
+    (если продления остались). Один раз на вакансию: KV exp_warn:<id>."""
+    from app.keyboards import _kb, cb
+
+    vacs = await repo.expiring_recruiter_vacancies(
+        s, ctx.cfg.vacancy_ttl_days, ctx.cfg.vacancy_expiry_warn_days)
+    for v in vacs:
+        key = f"exp_warn:{v.id}"
+        if await repo.kv_get(s, key):
+            continue
+        await repo.kv_set(s, key, "1")
+        kb = None
+        if (v.extensions or 0) < ctx.cfg.vacancy_max_extensions:
+            kb = _kb([[cb("🔄 Продлить", f"ext:{v.id}")]])
+        try:
+            await ctx.bot.send_message(
+                v.author_user_id,
+                texts.NOTIFY_VAC_EXPIRING.format(
+                    title=(v.title or "")[:80]),
+                reply_markup=kb, parse_mode="HTML")
+        except Exception as e:  # noqa: BLE001 — уведомление не критично
+            log.debug("Уведомление об истечении не дошло: %s", e)
+    await s.commit()
+
+
+async def _alert_worker_down(ctx: Ctx, s) -> None:
+    """C3: пульс воркера (KV worker_heartbeat) отсутствует или старше
+    max(3 × WORKER_INTERVAL_MIN, 45) минут → алерт админу в предложку (не
+    чаще раза в 6 часов, KV worker_alert_last)."""
+    now_aware = datetime.now(timezone.utc)
+    limit_min = max(3 * ctx.cfg.worker_interval_min, 45)
+
+    def _parse(raw: str | None) -> datetime | None:
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+
+    hb = _parse(await repo.kv_get(s, "worker_heartbeat"))
+    if hb is None:
+        stale_min = limit_min  # воркер ни разу не отметился — считаем «давно»
+    else:
+        stale_min = (now_aware - hb).total_seconds() / 60
+        if stale_min < limit_min:
+            return  # воркер жив
+    last = _parse(await repo.kv_get(s, "worker_alert_last"))
+    if last is not None and (now_aware - last) < timedelta(hours=6):
+        return  # уже алертили меньше 6 часов назад
+    await repo.kv_set(s, "worker_alert_last", now_aware.isoformat())
+    try:
+        await ctx.admin_bot.send_message(
+            ctx.cfg.admin_chat_id,
+            texts.ALERT_WORKER_DOWN.format(minutes=int(stale_min)))
+    except Exception as e:  # noqa: BLE001 — алерт не должен ронять тик
+        log.warning("Алерт о воркере не ушёл: %s", e)
+    await s.commit()
 
 
 async def schedulers_tick(ctx: Ctx) -> None:

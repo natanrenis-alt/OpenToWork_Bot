@@ -47,6 +47,15 @@ def skip_kb(data: str) -> InlineKeyboardMarkup:
     return _kb([[cb("⏭ Пропустить", data)]])
 
 
+def cand_name_tg_kb(first_name: str) -> InlineKeyboardMarkup:
+    """C2: кнопка «Я — <имя из Telegram>» на шаге имени кандидата —
+    пропускает ручной ввод."""
+    name = (first_name or "").strip()[:40]
+    if not name:
+        return _kb([])
+    return _kb([[cb(f"✅ Я — {name}", "cand_name:tg")]])
+
+
 # ---------------------------------------------------------------- роли
 
 
