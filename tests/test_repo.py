@@ -7,9 +7,17 @@ from app.parsing import ParsedVacancy
 from app.textparse import parse_vacancy_text
 
 
-def make_pv(title="Senior Python Developer", contact="@hr_test",
+def make_pv(title: str | None = None, contact="@hr_test",
             external_id="tg:test/1", source="channel:test",
             posted_days_ago: float = 0.0, roles_blob: str = "") -> ParsedVacancy:
+    """Заготовка ParsedVacancy для тестов.
+
+    A1: дедупликация теперь ловит одинаковое содержимое (title+company+
+    контакт) независимо от external_id, поэтому по умолчанию заголовок
+    подсаливается external_id — разным вакансиям в тестах нужны разные
+    тексты. Явный title имеет приоритет (для тестов самого дедупа)."""
+    if title is None:
+        title = f"Senior Python Developer {external_id}"
     posted = (utcnow() - timedelta(days=posted_days_ago)).isoformat()[:19]
     blob = f"{title} {roles_blob}\nУдалённо, 3000-5000$.\nОпыт от 3 лет.\nОтклик: {contact}"
     return parse_vacancy_text(blob, source=source, external_id=external_id,

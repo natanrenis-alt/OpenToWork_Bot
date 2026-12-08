@@ -18,7 +18,7 @@ from app.keyboards import (
     REPORT_REASONS, format_kb, pager_kb, report_action_kb, report_reasons_kb,
     search_filters_kb, skip_kb, vac_level_kb,
 )
-from app.parsing import TGContact
+from app.parsing import TGContact, normalize_tg_contact
 from app.roles import ROLES_BY_SLUG
 from app.textparse import parse_vacancy_text
 
@@ -320,37 +320,37 @@ async def vac_desc_invalid(m: Message):
 
 
 @router.message(VacW.contact, TEXT_OR_SKIP)
-async def vac_contact(m: Message, state: FSMContext, session):
+async def vac_contact(m: Message, state: FSMContext, session, ctx: Ctx):
     contact = (m.text or "").strip()
     rec = await repo.get_recruiter(session, m.from_user.id)
     if contact.startswith("/skip"):
         contact = rec.contact if rec else ""
-    if not contact:
-        await m.answer("Нужен контакт для откликов (@username).")
+    normalized = normalize_tg_contact(contact)
+    if normalized is None:
+        await m.answer(texts.CONTACT_INVALID)
         return
-    if not (contact.startswith("@") or contact.startswith("http")):
-        contact = "@" + contact.lstrip("@")
     data = await state.get_data()
-    data["v_contact"] = contact[:120]
+    data["v_contact"] = "@" + normalized[0]
     await state.set_data(data)
     await state.clear()
-    await _submit_vacancy(m, session, m.from_user.id, data)
+    await _submit_vacancy(m, session, ctx, m.from_user.id, data)
 
 
 @router.callback_query(VacW.contact, F.data == "skip:vac_contact")
-async def skip_vac_contact(cb: CallbackQuery, state: FSMContext, session):
+async def skip_vac_contact(cb: CallbackQuery, state: FSMContext, session, ctx: Ctx):
     """Пропуск контакта вакансии: берётся контакт профиля рекрутера."""
     await cb.answer()
     rec = await repo.get_recruiter(session, cb.from_user.id)
     contact = rec.contact if rec else ""
-    if not contact:
+    normalized = normalize_tg_contact(contact) if contact else None
+    if normalized is None:
         await cb.message.answer("Нужен контакт для откликов (@username).")
         return
     data = await state.get_data()
-    data["v_contact"] = contact[:120]
+    data["v_contact"] = "@" + normalized[0]
     await state.set_data(data)
     await state.clear()
-    await _submit_vacancy(cb.message, session, cb.from_user.id, data)
+    await _submit_vacancy(cb.message, session, ctx, cb.from_user.id, data)
 
 
 @router.message(VacW.contact)
@@ -358,8 +358,11 @@ async def vac_contact_invalid(m: Message):
     await m.answer(texts.NEED_TEXT)
 
 
-async def _submit_vacancy(m: Message, session, user_id: int, data: dict):
-    """Сборка вакансии рекрутера и постановка в очередь модерации."""
+async def _submit_vacancy(m: Message, session, ctx: Ctx, user_id: int, data: dict):
+    """Сборка вакансии рекрутера и постановка в очередь модерации.
+
+    Вакансии рекрутеров всегда идут в модерацию (без автоодобрения):
+    контакт и содержимое проверяет админ."""
     digest = zlib.crc32(
         f"{data.get('v_title', '')}{data.get('v_desc', '')}".encode("utf-8")) & 0xFFFFFFF
     body = data.get("v_desc", "")
@@ -390,10 +393,12 @@ async def _submit_vacancy(m: Message, session, user_id: int, data: dict):
         pv.grade = data["v_grade"]
     if data.get("v_location"):
         pv.location = data["v_location"]
-    pv.contacts = [TGContact("username", data.get("v_contact", "").lstrip("@"),
-                              data.get("v_contact", ""),
-                              f"https://t.me/{data.get('v_contact', '').lstrip('@')}")]
-    v = await repo.insert_parsed_vacancy(session, pv)
+    contact_username = (data.get("v_contact") or "").lstrip("@")
+    pv.contacts = [TGContact("username", contact_username,
+                              f"@{contact_username}",
+                              f"https://t.me/{contact_username}")]
+    v = await repo.insert_parsed_vacancy(
+        session, pv, ttl_days=ctx.cfg.vacancy_ttl_days)
     if v:
         v.author_user_id = user_id
         await session.flush()

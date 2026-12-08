@@ -205,15 +205,23 @@ def main_menu_kb(has_cand: bool, has_rec: bool, is_admin: bool = False) -> Inlin
     return _kb(rows)
 
 
-def settings_kb(active: bool, want_all: bool, is_recruiter: bool) -> InlineKeyboardMarkup:
-    rows = [
-        [cb("🎭 Роли и уровень", "settings:roles")],
-        [cb("📩 Периодичность", "settings:freq")],
-        [cb("🌐 Все вакансии: ВКЛ" if want_all else "🌐 Все вакансии: ВЫКЛ", "wantall:toggle")],
-        [cb("😴 Деактивировать профиль" if active else "🟢 Активировать профиль",
-             "deact:toggle")],
-        [cb("⬅️ В меню", "menu:main")],
-    ]
+def settings_kb(has_cand: bool, has_rec: bool, cand_active: bool = True,
+                want_all: bool = False, rec_active: bool = True) -> InlineKeyboardMarkup:
+    """Настройки по реальным профилям (A5): деактивация кандидата и
+    рекрутера — отдельными кнопками; «Роли/Периодичность/Все вакансии» —
+    только при профиле кандидата."""
+    rows = []
+    if has_cand:
+        rows.append([cb("🎭 Роли и уровень", "settings:roles")])
+        rows.append([cb("📩 Периодичность", "settings:freq")])
+        rows.append([cb("🌐 Все вакансии: ВКЛ" if want_all
+                        else "🌐 Все вакансии: ВЫКЛ", "wantall:toggle")])
+        rows.append([cb("😴 Деактивировать профиль кандидата" if cand_active
+                        else "🟢 Активировать профиль кандидата", "deact:cand")])
+    if has_rec:
+        rows.append([cb("😴 Деактивировать профиль рекрутера" if rec_active
+                        else "🟢 Активировать профиль рекрутера", "deact:rec")])
+    rows.append([cb("⬅️ В меню", "menu:main")])
     return _kb(rows)
 
 

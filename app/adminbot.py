@@ -2,12 +2,12 @@
 
 Второй Telegram-бот проекта: сюда воркер (через pump в runner.py) приносит
 спарсенные вакансии и вакансии рекрутеров, админ жмёт «Одобрить/Отклонить».
-Одобренная вакансия уходит в общий пул и мгновенно — подходящим кандидатам
-(рассылка идёт фоновой задачей, чтобы не блокировать колбэк — P0-6).
+Одобренная вакансия попадает в общий пул — доставка кандидатам идёт
+фоновым циклом instant_delivery_tick в runner.py (A3): колбэк только
+ставит статус, никакой рассылки из него не запускается.
 """
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import logging
 
@@ -17,15 +17,12 @@ from aiogram.types import CallbackQuery, Message
 
 from app import repo, texts
 from app.cards import vacancy_card_html
-from app.distribution import Ctx, fanout_instant
+from app.distribution import Ctx
 from app.models import CandidateProfile, ResumeReport, Vacancy, VacancyReport
 
 log = logging.getLogger("otw.adminbot")
 
 router = Router(name="adminbot")
-
-# живые ссылки на фоновые задачи (иначе GC может их убить на полпути)
-_BG_TASKS: set[asyncio.Task] = set()
 
 
 def _admin_only(ctx: Ctx, user_id: int) -> bool:
@@ -86,35 +83,15 @@ async def moderate(cb: CallbackQuery, ctx: Ctx):
     with contextlib.suppress(Exception):
         await cb.message.edit_reply_markup(reply_markup=None)
     if verdict == "ok":
-        await cb.answer("Одобрено — рассылаю кандидатам…")
-        status_msg = await cb.message.reply(texts.MOD_APPROVED_RUNNING)
-        # колбэк не блокируется рассылкой на минуты — она в фоне
-        task = asyncio.create_task(_fanout_and_report(ctx, vid, status_msg))
-        _BG_TASKS.add(task)
-        task.add_done_callback(_BG_TASKS.discard)
+        # доставка — фоновый цикл instant_delivery_tick (A3): колбэк не
+        # блокируется, рестарт ничего не теряет, лимиты соблюдаются
+        await cb.answer("Одобрено")
+        with contextlib.suppress(Exception):
+            await cb.message.reply(texts.MOD_APPROVED_QUEUED)
     else:
         await cb.answer("Отклонено")
         with contextlib.suppress(Exception):
             await cb.message.reply(texts.MOD_REJECTED)
-
-
-async def _fanout_and_report(ctx: Ctx, vacancy_id: int, status_msg: Message) -> None:
-    """Фоновый фан-аут + финальный статус в отдельном сообщении-статусе."""
-    try:
-        delivered = await fanout_instant(ctx, vacancy_id)
-    except Exception:  # noqa: BLE001 — статус должен обновиться даже при падении
-        log.exception("Фоновый фан-аут вакансии %s упал", vacancy_id)
-        with contextlib.suppress(Exception):
-            await ctx.admin_bot.edit_message_text(
-                chat_id=status_msg.chat.id, message_id=status_msg.message_id,
-                text=texts.MOD_APPROVED_FAILED)
-        return
-    # edit_text у объекта сообщения вне контекста фида не знает бота —
-    # зовём метод явно на админ-боте
-    with contextlib.suppress(Exception):
-        await ctx.admin_bot.edit_message_text(
-            chat_id=status_msg.chat.id, message_id=status_msg.message_id,
-            text=texts.MOD_APPROVED_DONE.format(n=delivered))
 
 
 # ---------------------------------------------------------------- репорты

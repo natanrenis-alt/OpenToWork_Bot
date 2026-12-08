@@ -15,6 +15,7 @@ from datetime import timedelta
 from aiogram import Bot
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from . import repo
@@ -169,41 +170,83 @@ async def ensure_blobs(s: AsyncSession, c: CandidateProfile, *attrs: str) -> Non
         await s.refresh(c, attribute_names=missing)
 
 
-# ---------------------------------------------------------------- фан-аут
+# ---------------------------------------------------------------- мгновенная доставка
 
-async def fanout_instant(ctx: Ctx, vacancy_id: int) -> int:
-    """Одобрена вакансия → мгновенная доставка кандидатам с frequency=instant.
+INSTANT_WINDOW_HOURS = 48  # окно «свежих» одобренных вакансий на тик
 
-    P0-6: отдельная сессия на кандидата с коммитом после каждой отправки —
-    сбой одного чата или падение процесса не теряет остальных, а уже
-    отправленное не дублируется при повторном прогоне.
+
+async def instant_delivery_tick(ctx: Ctx) -> int:
+    """Пользователе-ориентированный цикл мгновенной доставки (A3).
+
+    Раньше фан-аут запускался кликом админа и терялся при рестарте: часть
+    кандидатов не получала вакансию, а новоявленные кандидаты — вообще
+    ничего из уже одобренного. Теперь бот сам раз в INSTANT_TICK_SEC
+    обходит кандидатов с frequency=instant и раздаёт им всё одобренное за
+    48 часов, что ещё не отправлено. Лимиты — на пользователя: не больше
+    INSTANT_MAX_PER_TICK карточек за тик и INSTANT_MAX_PER_DAY за сутки;
+    остаток не теряется («Вакансии за неделю» + следующие тики).
+    Возвращает число доставленных карточек.
     """
-    sent = 0
     async with ctx.sessions() as s:
-        v = await repo.get_vacancy(s, vacancy_id)
-        if v is None:
+        since = utcnow() - timedelta(hours=INSTANT_WINDOW_HOURS)
+        recent = list(await s.scalars(
+            select(Vacancy).where(
+                Vacancy.status == "approved",
+                Vacancy.approved_at >= since)))
+        if not recent:
             return 0
-        targets = [c for c in await repo.candidates_for_instant(s)
-                   if repo.candidate_matches(c, v)]
-    for c in targets:
+        candidates = await repo.candidates_for_instant(s)
+    sent_total = 0
+    for c in candidates:
         try:
-            async with ctx.sessions() as s:
-                if await repo.sent_ids(s, c.user_id, [vacancy_id]):
-                    continue  # уже доставлено ранее — не дублируем
-                fresh = await repo.get_vacancy(s, vacancy_id)
-                await send_vacancy_card(ctx.bot, s, c.user_id, fresh, c.user_id)
-                await repo.add_sent(s, c.user_id, vacancy_id, "instant")
-                await s.commit()
-                sent += 1
+            sent = await _deliver_instant_to_user(ctx, c, recent)
         except TelegramForbiddenError:
             async with ctx.sessions() as s:
                 await repo.mark_blocked(s, c.user_id)
                 await s.commit()
-        except Exception as e:  # noqa: BLE001 — один чат не роняет фан-аут
-            log.warning("Фан-аут: чат %s пропущен: %s", c.user_id, e)
+            continue
+        except Exception as e:  # noqa: BLE001 — один чат не роняет тик
+            log.warning("Инстант-доставка: чат %s пропущен: %s", c.user_id, e)
+            continue
+        sent_total += sent
+        if sent:
+            await asyncio.sleep(ctx.cfg.send_delay)
+    if sent_total:
+        log.info("Инстант-доставка: %d карточек за тик", sent_total)
+    return sent_total
+
+
+async def _deliver_instant_to_user(ctx: Ctx, cand: CandidateProfile,
+                                   recent: list[Vacancy]) -> int:
+    """Доставка одному кандидату: лимиты, перечитывание статуса, коммит на карточку."""
+    uid = cand.user_id
+    matched = [v for v in recent if repo.candidate_matches(cand, v)]
+    if not matched:
+        return 0
+    async with ctx.sessions() as s:
+        already = await repo.sent_ids(s, uid, [v.id for v in matched])
+        day_sent = await repo.sent_via_count(
+            s, uid, "instant", utcnow() - timedelta(hours=24))
+    todo = [v for v in matched if v.id not in already]
+    day_left = max(0, ctx.cfg.instant_max_per_day - day_sent)
+    todo = todo[:min(ctx.cfg.instant_max_per_tick, day_left)]
+    sent = 0
+    for v in todo:
+        async with ctx.sessions() as s:
+            # статус мог измениться между выборкой и отправкой (репорт,
+            # автоскрытие, закрытие рекрутером) — перечитываем
+            fresh = await repo.get_vacancy(s, v.id)
+            if fresh is None or fresh.status != "approved":
+                continue
+            await send_vacancy_card(ctx.bot, s, uid, fresh, uid)
+            try:
+                await repo.add_sent(s, uid, v.id, "instant")
+                await s.commit()
+            except IntegrityError:
+                await s.rollback()  # дубль от гонки тиков — считаем доставленным
+                continue
+        sent += 1
         await asyncio.sleep(ctx.cfg.send_delay)
-    if sent:
-        log.info("Фан-аут: вакансия %s доставлена %d кандидатам", vacancy_id, sent)
     return sent
 
 

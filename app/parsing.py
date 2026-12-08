@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import zlib
 from dataclasses import dataclass, field
@@ -368,6 +369,8 @@ def clean_title(title: str) -> str:
 # ------------------------------------------------------------------ дедуп
 
 _NONWORD_RE = re.compile(r"[\W_]+", re.UNICODE)
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_AT_MENTION_RE = re.compile(r"@[A-Za-z0-9_]+")
 
 
 def _norm_text(s: str) -> str:
@@ -380,6 +383,75 @@ def dedup_hash(title: str, company: str) -> str:
     """Отпечаток содержимого: совпал — это та же вакансия из другого источника."""
     blob = f"{_norm_text(title)}|{_norm_text(company)}"
     return f"{zlib.crc32(blob.encode('utf-8')) & 0xFFFFFFFF:08x}"
+
+
+def normalize_for_dedup(text: str) -> str:
+    """Канонический вид текста для дедупликации между источниками.
+
+    Нижний регистр, ё→е, без ссылок, @упоминаний, эмодзи и любых
+    небуквенно-цифровых символов, пробелы схлопнуты. Один и тот же пост,
+    переформатированный в трёх каналах, даёт одну и ту же строку.
+    """
+    s = (text or "").lower().replace("ё", "е")
+    s = _URL_RE.sub(" ", s)
+    s = _AT_MENTION_RE.sub(" ", s)
+    s = _NONWORD_RE.sub(" ", s)
+    return " ".join(s.split())
+
+
+def content_fingerprint(title: str, company: str, description: str) -> str:
+    """Отпечаток содержимого вакансии (sha256[:32]): заголовок|компания|описание."""
+    blob = "|".join((
+        normalize_for_dedup(title)[:60],
+        normalize_for_dedup(company)[:40],
+        normalize_for_dedup(description)[:400],
+    ))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
+
+
+def contact_dedup_key(title: str, company: str, contact_value: str) -> str:
+    """Ключ дедупа «один рекрутер — одна вакансия»: та же должность в той же
+    компании на тот же контакт. Пустой контакт → "" (ключа нет)."""
+    if not (contact_value or "").strip():
+        return ""
+    blob = "|".join((
+        normalize_for_dedup(title)[:60],
+        normalize_for_dedup(company)[:40],
+        contact_value.strip().lstrip("@").lower(),
+    ))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
+
+
+def normalize_tg_contact(raw: str) -> tuple[str, str] | None:
+    """Ручной ввод контакта: @name | name | t.me/name | https://t.me/name |
+    telegram.me/name → (username, url). None — не похоже на TG-контакт.
+
+    Username обязан соответствовать ^[A-Za-z][A-Za-z0-9_]{4,31}$ (правила
+    Telegram), иначе ссылка t.me/... соберётся кривой.
+    """
+    s = (raw or "").strip()
+    if not s:
+        return None
+    m = re.fullmatch(
+        r"(?:https?://)?(?:t\.me|telegram\.me)/([A-Za-z][A-Za-z0-9_]{4,31})/?",
+        s, re.IGNORECASE)
+    if m:
+        u = m.group(1)
+        return u, f"https://t.me/{u}"
+    m = re.fullmatch(r"@?([A-Za-z][A-Za-z0-9_]{4,31})", s)
+    if m:
+        u = m.group(1)
+        return u, f"https://t.me/{u}"
+    return None
+
+
+def normalize_channel_ref(raw: str) -> str:
+    """Ссылка на канал → голое имя: https://t.me/name, t.me/s/name, @name, name."""
+    s = (raw or "").strip()
+    s = re.sub(r"^https?://", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"^(?:t\.me|telegram\.me)/(?:s/)?", "", s, flags=re.IGNORECASE)
+    s = s.lstrip("@").strip()
+    return s.split("/")[0].split("?")[0].strip()
 
 
 # ------------------------------------------------------------------ русский язык

@@ -35,7 +35,6 @@ def cfg(tmp_path: Path) -> Config:
         admin_bot_token="2:test",
         admin_ids=(8111750343,),
         database_url=f"sqlite+aiosqlite:///{tmp_path}/test.db",
-        files_dir=str(tmp_path / "uploads"),
     )
 
 

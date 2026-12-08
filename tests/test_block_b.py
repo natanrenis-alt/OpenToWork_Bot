@@ -55,11 +55,19 @@ class TestDbHardening:
                 "ix_vacancy_reports_vac"} <= idx
 
     async def test_fingerprint_filled_and_stable(self, session):
-        v1 = await repo.insert_parsed_vacancy(session, make_pv(external_id="tg:b1/1"))
+        """A1: отпечаток — sha256[:32] от нормализованного содержимого."""
+        from app.parsing import content_fingerprint
+        v1 = await repo.insert_parsed_vacancy(
+            session, make_pv(external_id="tg:b1/1"))
         assert v1.fingerprint
-        fp = v1.fingerprint
-        v2 = await repo.insert_parsed_vacancy(session, make_pv(external_id="tg:b1/2"))
-        assert v2.fingerprint == fp  # одинаковое содержимое → один отпечаток
+        assert v1.fingerprint == content_fingerprint(
+            v1.title, v1.company, v1.description)
+        # одинаковое содержимое с разным форматированием → один отпечаток
+        assert content_fingerprint(
+            "Senior  PYTHON  Разработчик", "Acme  Corp.",
+            "Опыт от 3 лет.\nУдалённо!") == content_fingerprint(
+            "senior python разработчик", "acme corp.",
+            "опыт от 3 лет. удалённо")
 
     async def test_search_does_not_load_deferred_blobs(self, session):
         await repo.upsert_user(session, 1, "a")

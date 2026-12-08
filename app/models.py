@@ -139,6 +139,9 @@ class Vacancy(Base):
     url: Mapped[str] = mapped_column(String(512), default="")  # страница источника
     # отпечаток содержимого для кросс-источниковой дедупликации
     fingerprint: Mapped[str] = mapped_column(String(128), default="")
+    # ключ «один рекрутер — одна вакансия» (title+company+контакт); без
+    # личного контакта (kind username/user_id) — пустая строка
+    dedup_key: Mapped[str] = mapped_column(String(64), default="")
     roles: Mapped[list] = mapped_column(JSON, default=list)     # слаги (теггинг при вставке)
     status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
     posted_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
@@ -152,6 +155,7 @@ class Vacancy(Base):
         Index("ix_vacancies_status_posted", "status", "posted_at"),
         Index("ix_vacancies_status_approved", "status", "approved_at"),
         Index("ix_vacancies_fingerprint", "fingerprint"),
+        Index("ix_vacancies_dedup_key", "dedup_key"),
     )
 
 
@@ -163,6 +167,10 @@ class VacancyLike(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
     vacancy_id: Mapped[int] = mapped_column(ForeignKey("vacancies.id"), primary_key=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+    __table_args__ = (
+        Index("ix_vacancy_likes_vacancy", "vacancy_id"),
+    )
 
 
 class VacancyReport(Base):
@@ -179,6 +187,7 @@ class VacancyReport(Base):
 
     __table_args__ = (
         Index("ix_vacancy_reports_vac", "vacancy_id"),
+        Index("ix_vacancy_reports_user_vac", "user_id", "vacancy_id"),
     )
 
 
@@ -190,6 +199,10 @@ class ResumeLike(Base):
     recruiter_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
     candidate_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+    __table_args__ = (
+        Index("ix_resume_likes_candidate", "candidate_id"),
+    )
 
 
 class ResumeReport(Base):
@@ -214,6 +227,10 @@ class SentVacancy(Base):
     vacancy_id: Mapped[int] = mapped_column(ForeignKey("vacancies.id"), primary_key=True)
     via: Mapped[str] = mapped_column(String(16), default="instant")
     sent_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+    __table_args__ = (
+        Index("ix_sent_vacancies_vacancy", "vacancy_id"),
+    )
 
 
 # ---------------------------------------------------------------- инфраструктура
@@ -242,6 +259,13 @@ class Channel(Base):
     title: Mapped[str] = mapped_column(String(128), default="")
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     last_post_id: Mapped[int] = mapped_column(BigInteger, default=0)
+    # доверенный канал: вакансии с ролями одобряются без модерации (C4)
+    auto_approve: Mapped[bool] = mapped_column(Boolean, default=False)
+    # здоровье канала (E2): счётчик неудач подряд, последний успех/ошибка;
+    # при fail_count ≥ 96 (≈ сутки при интервале 15 мин) воркер выключает канал
+    fail_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_ok_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_error: Mapped[str] = mapped_column(String(256), default="")
     added_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 

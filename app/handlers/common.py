@@ -39,18 +39,6 @@ def lock_minutes(left: int) -> int:
     return max(1, (left + 59) // 60)
 
 
-async def _purge_wizard_files(state: FSMContext | None) -> None:
-    """Временные CV/фото визарда лежат на диске — удаляем при сбросе FSM."""
-    if state is None:
-        return
-    try:
-        data = await state.get_data()
-        from app.handlers.candidate import purge_wizard_files
-        purge_wizard_files(data)
-    except Exception:  # noqa: BLE001 — чистка файлов не должна ронять меню
-        log.debug("Временные файлы визарда не почистились", exc_info=True)
-
-
 # ---------------------------------------------------------------- middleware
 
 
@@ -116,22 +104,31 @@ async def access_middleware(handler, event, data):
                         await text_event.answer(texts.GATE_FAIL, reply_markup=gate_kb(
                             ctx.cfg.gate_channel, ctx.cfg.gate_chat))
                         return
-                    # 2) верификация «человек»
+                    # 2) верификация «человек». A4: раньше неверифицированный
+                    # пользователь в состоянии waiting_answer проходил дальше
+                    # по любым CallbackQuery (проверка была только у Message
+                    # с «/») — кнопки визардов открывались без верификации.
                     current = await state.get_state() if state else None
-                    if not dbuser.verified_at and current != Verify.waiting_answer:
-                        await _ask_verify()
-                        await session.commit()  # FSM-запись переживает выход
-                        return
-                    # команды посреди верификации не уводят из проверки (кроме /start,
-                    # который сам разрулит первичный флоу) — иначе /post и др. давали
-                    # бы доступ без верификации
-                    if (not dbuser.verified_at and current == Verify.waiting_answer
-                            and isinstance(event, Message)
-                            and (event.text or "").startswith("/")
-                            and not (event.text or "").startswith("/start")):
-                        await _ask_verify()
-                        await session.commit()
-                        return
+                    if not dbuser.verified_at:
+                        if isinstance(event, CallbackQuery):
+                            if (event.data or "") not in ("gate:check", "verify:retry"):
+                                await _ask_verify()
+                                await session.commit()  # FSM-запись переживает выход
+                                return
+                        else:
+                            if current != Verify.waiting_answer:
+                                await _ask_verify()
+                                await session.commit()
+                                return
+                            # команды посреди верификации не уводят из проверки
+                            # (кроме /start, который сам разрулит первичный флоу)
+                            if (current == Verify.waiting_answer
+                                    and isinstance(event, Message)
+                                    and (event.text or "").startswith("/")
+                                    and not (event.text or "").startswith("/start")):
+                                await _ask_verify()
+                                await session.commit()
+                                return
 
             data["dbuser"] = dbuser
             data["session"] = session
@@ -176,7 +173,6 @@ async def cmd_start(m: Message, state: FSMContext, ctx: Ctx, gate: Gate,
     Сюда попадают и не подписанные (middleware пропускает /start) — поэтому
     гейт проверяется самим хендлером: отписался — снова приветствие с кнопками.
     """
-    await _purge_wizard_files(state)
     await state.clear()
     if not dbuser.is_admin:
         subscribed = await gate.check(ctx.bot, m.from_user.id)
@@ -208,7 +204,6 @@ async def cmd_menu(m: Message, state: FSMContext, ctx: Ctx, dbuser, session):
 
 @router.message(Command("cancel"))
 async def cmd_cancel(m: Message, state: FSMContext, ctx: Ctx, dbuser, session):
-    await _purge_wizard_files(state)
     await state.clear()
     await m.answer(texts.CANCELLED)
     await show_main_menu(m, state, ctx, dbuser, session, greeting=False)
@@ -245,7 +240,6 @@ async def show_main_menu(m: Message, state: FSMContext, ctx: Ctx, dbuser,
                          session, greeting: bool = True):
     """Главное меню по реальным профилям (session обязателен: без него
     профильные пользователи видели выбор роли «Кто вы?»)."""
-    await _purge_wizard_files(state)
     await state.clear()
     cand = await repo.get_candidate(session, dbuser.id)
     rec = await repo.get_recruiter(session, dbuser.id)
@@ -406,9 +400,10 @@ async def settings_open(cb: CallbackQuery, session):
     rec = await repo.get_recruiter(session, cb.from_user.id)
     await cb.message.answer(
         "⚙️ <b>Настройки</b>", reply_markup=settings_kb(
-            active=bool(cand and cand.active),
+            has_cand=bool(cand), has_rec=bool(rec),
+            cand_active=bool(cand and cand.active),
             want_all=bool(cand and cand.want_all),
-            is_recruiter=bool(rec)))
+            rec_active=bool(rec and rec.active)))
 
 
 @router.callback_query(F.data == "settings:roles")
@@ -444,18 +439,44 @@ async def wantall_toggle(cb: CallbackQuery, session):
         texts.CAND_WANT_ALL_ON if cand.want_all else texts.CAND_WANT_ALL_OFF)
 
 
+@router.callback_query(F.data == "deact:cand")
+async def deact_cand(cb: CallbackQuery, session):
+    """Вкл/выкл профиль кандидата — отдельно от рекрутера (A5)."""
+    await cb.answer()
+    new = await repo.toggle_candidate_active(session, cb.from_user.id)
+    if new is None:
+        await cb.message.answer(texts.PROFILE_NO_CAND)
+        return
+    await cb.message.answer(
+        texts.ACTIVATED if new else texts.DEACTIVATED_CAND)
+
+
+@router.callback_query(F.data == "deact:rec")
+async def deact_rec(cb: CallbackQuery, session):
+    """Вкл/выкл профиль рекрутера — отдельно от кандидата (A5)."""
+    await cb.answer()
+    new = await repo.toggle_recruiter_active(session, cb.from_user.id)
+    if new is None:
+        await cb.message.answer(texts.PROFILE_NO_REC)
+        return
+    await cb.message.answer(
+        texts.ACTIVATED if new else texts.DEACTIVATED_REC)
+
+
 @router.callback_query(F.data == "deact:toggle")
 async def deact_toggle(cb: CallbackQuery, session):
+    """Обратно совместимый алиас (старые сообщения в чатах): переключает
+    оба существующих профиля сразу, как до A5."""
     await cb.answer()
     cand = await repo.get_candidate(session, cb.from_user.id)
     rec = await repo.get_recruiter(session, cb.from_user.id)
     msgs = []
     if cand:
         new = await repo.toggle_candidate_active(session, cb.from_user.id)
-        msgs.append(texts.ACTIVATED if new else texts.DEACTIVATED)
+        msgs.append(texts.ACTIVATED if new else texts.DEACTIVATED_CAND)
     if rec:
         new = await repo.toggle_recruiter_active(session, cb.from_user.id)
-        msgs.append(texts.ACTIVATED if new else texts.DEACTIVATED)
+        msgs.append(texts.ACTIVATED if new else texts.DEACTIVATED_REC)
     if not msgs:
         msgs = ["Профилей ещё нет — /start, чтобы создать."]
     await cb.message.answer("\n".join(msgs))

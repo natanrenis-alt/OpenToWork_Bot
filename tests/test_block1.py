@@ -6,7 +6,6 @@
 import inspect
 from dataclasses import replace
 from datetime import datetime, timedelta
-from pathlib import Path
 from types import SimpleNamespace
 
 from aiogram.fsm.storage.base import StorageKey
@@ -439,7 +438,7 @@ class TestTombstones:
         stale = Card(vacancy_id=2, slug="stale", title="Менеджер",
                      tldr="Старая вакансия на русском", source="telegram",
                      created_at=(utcnow() - timedelta(days=30)).isoformat())
-        nodate = Card(vacancy_id=3, slug="nodate", title="Менеджер",
+        nodate = Card(vacancy_id=3, slug="nodate", title="Аналитик",
                       tldr="Вакансия без даты на русском", source="telegram",
                       created_at="")
 
@@ -686,33 +685,54 @@ class TestDbStorage:
         assert (await fsm.get_data())["name"] == "Анна"
 
 
-class TestWizardFilesOutsideFsm:
-    async def test_cv_lives_on_disk_not_in_fsm(self, env):
+class TestWizardMediaFileIds:
+    """A8: временных файлов на диске больше нет — в FSM только file_id,
+    байты скачиваются один раз при сохранении профиля."""
+
+    async def test_cv_keeps_only_file_id_in_fsm(self, env, tmp_path):
         await set_state(env, 42, CandW.cv)
         await feed(env, upd(1, message=doc_msg(42)))
         assert await get_state(env, 42) == CandW.links.state
         fsm = await set_state(env, 42, None)
         data = await fsm.get_data()
-        assert "cv_blob" not in data  # байтов в FSM нет — только путь
+        assert "cv_blob" not in data
+        assert "cv_path" not in data          # файлов на диске больше нет
         assert data.get("cv_file_id") == "doc-file"
-        path = Path(str(data.get("cv_path") or ""))
-        assert path.exists()
-        assert path.read_bytes() == b"fake-file-bytes"
 
-    async def test_profile_gets_cv_and_temp_file_removed(self, env):
+    async def test_profile_gets_cv_bytes_downloaded_at_save(self, env):
         await run_candidate_wizard(env)
         await feed(env, upd(18, callback_query=cbq("fq:instant", 42)))
         async with env.sessions() as s:
             cand = await repo.get_candidate(s, 42)
             assert cand is not None
             await ensure_blobs(s, cand, "cv_blob")
-            assert cand.cv_blob == b"fake-file-bytes"  # байты дошли до профиля
-        uploads = Path(env.ctx.cfg.files_dir)
-        assert not any(uploads.iterdir())  # временный файл удалён
+            # байты скачаны при сохранении и дошли до профиля
+            assert cand.cv_blob == b"fake-file-bytes"
 
-    async def test_start_purges_wizard_files(self, env, tmp_path):
-        stray = tmp_path / "cv_stray.bin"
-        stray.write_bytes(b"orphan")
-        await set_state(env, 42, CandW.cv, {"cv_path": str(stray)})
-        await feed(env, upd(1, message=msg("/start", 42)))
-        assert not stray.exists()  # /start почистил временные файлы
+    async def test_failed_download_keeps_file_id_without_blob(self, env,
+                                                               monkeypatch):
+        """Скачивание упало — профиль сохраняется с file_id и пустым блобом,
+        пользователь ошибки не видит (A8)."""
+
+        async def _boom(bot, file_id):
+            return None
+
+        from app.handlers import candidate as cand_mod
+        monkeypatch.setattr(cand_mod, "_download", _boom)
+        await run_candidate_wizard(env)
+        await feed(env, upd(18, callback_query=cbq("fq:instant", 42)))
+        async with env.sessions() as s:
+            cand = await repo.get_candidate(s, 42)
+            assert cand is not None
+            await ensure_blobs(s, cand, "cv_blob")
+            assert cand.cv_blob is None
+            assert cand.cv_file_id == "doc-file"
+
+    async def test_no_temp_files_created(self, env, tmp_path):
+        """Визард не создаёт файлов на диске (FILES_DIR удалён из конфига)."""
+        assert not hasattr(env.ctx.cfg, "files_dir")
+        before = set(tmp_path.rglob("*"))
+        await run_candidate_wizard(env)
+        await feed(env, upd(18, callback_query=cbq("fq:instant", 42)))
+        after = set(tmp_path.rglob("*"))
+        assert before == after

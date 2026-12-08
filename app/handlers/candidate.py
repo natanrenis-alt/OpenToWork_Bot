@@ -2,10 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
-import uuid
-from pathlib import Path
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramForbiddenError
@@ -30,6 +27,8 @@ router = Router(name="candidate")
 
 CV_MAX_BYTES = 15 * 1024 * 1024
 ABOUT_MIN_CHARS = 100
+# допустимые расширения CV (B2.3): обычные форматы резюме
+CV_EXTENSIONS = (".pdf", ".doc", ".docx", ".rtf", ".txt", ".odt")
 
 
 class CandW(StatesGroup):
@@ -105,71 +104,42 @@ async def _download(bot: Bot, file_id: str) -> bytes | None:
         return None
 
 
-# ---------------------------------------------------------------- файлы визарда
-
-_WIZARD_FILE_KEYS = ("cv", "photo")
-
-
-def _wizard_file_path(ctx: Ctx, key: str) -> Path:
-    """Путь временного файла визарда в cfg.files_dir."""
-    directory = Path(ctx.cfg.files_dir)
-    directory.mkdir(parents=True, exist_ok=True)
-    return directory / f"{key}_{uuid.uuid4().hex}.bin"
-
-
-def read_wizard_blob(data: dict, key: str) -> bytes | None:
-    """Байты временного файла визарда (нет файла — None)."""
-    path = str(data.get(f"{key}_path") or "")
-    if not path:
-        return None
-    try:
-        return Path(path).read_bytes()
-    except OSError:
-        return None
-
-
-def purge_wizard_files(data: dict) -> None:
-    """Удалить временные файлы визарда (при сбросе FSM/сохранении профиля)."""
-    for key in _WIZARD_FILE_KEYS:
-        path = str(data.get(f"{key}_path") or "")
-        if not path:
-            continue
-        with contextlib.suppress(OSError):
-            Path(path).unlink(missing_ok=True)
-
-
 @router.message(CandW.cv, F.document)
-async def w_cv(m: Message, state: FSMContext, ctx: Ctx):
+async def w_cv(m: Message, state: FSMContext):
+    """CV: только документ допустимого формата (B2.3), не больше 15 МБ.
+
+    В FSM храним только file_id — байты скачаем один раз при сохранении
+    профиля (A8: никаких временных файлов на диске)."""
     doc: Document = m.document
     if (doc.file_size or 0) > CV_MAX_BYTES:
         await m.answer("Файл больше 15 МБ — пришлите, пожалуйста, полегче.")
         return
-    data = await bot_download_to_state(ctx, m, state, "cv", doc.file_id)
-    if data is None:
-        await m.answer("Не удалось скачать файл — попробуйте ещё раз.")
+    name = (doc.file_name or "").lower()
+    if not any(name.endswith(ext) for ext in CV_EXTENSIONS):
+        await m.answer(texts.CAND_CV_BAD_FORMAT)
         return
-    await state.update_data(cv_file_name=(doc.file_name or "cv.pdf")[:250])
+    await state.update_data(
+        cv_file_id=doc.file_id,
+        cv_file_name=(doc.file_name or "cv.pdf")[:250])
     await state.set_state(CandW.links)
     await m.answer(texts.CAND_LINKS)
 
 
-async def bot_download_to_state(ctx: Ctx, m: Message, state: FSMContext,
-                                key: str, file_id: str):
-    """Скачать файл и приложить к визарду.
+@router.message(CandW.cv, TEXT_OR_SKIP)
+async def w_cv_skip_msg(m: Message, state: FSMContext):
+    """CV необязателен (B2.2): /skip пропускает шаг."""
+    await state.update_data(cv_file_id="", cv_file_name="")
+    await state.set_state(CandW.links)
+    await m.answer(texts.CAND_LINKS)
 
-    Байты — на диск, в FSM только путь: блобы до 15 МБ в FSM-данных раздувают
-    память и не сериализуются в JSON-хранилище (DbStorage).
-    """
-    blob = await _download(ctx.bot, file_id)
-    if blob is None:
-        return None
-    path = _wizard_file_path(ctx, key)
-    path.write_bytes(blob)
-    data = await state.get_data()
-    data[f"{key}_path"] = str(path)
-    data[f"{key}_file_id"] = file_id
-    await state.set_data(data)
-    return data
+
+@router.callback_query(CandW.cv, F.data == "skip:cand_cv")
+async def skip_cv(cb: CallbackQuery, state: FSMContext):
+    """Кнопка «Пропустить» на шаге CV."""
+    await cb.answer()
+    await state.update_data(cv_file_id="", cv_file_name="")
+    await state.set_state(CandW.links)
+    await cb.message.answer(texts.CAND_LINKS)
 
 
 @router.message(CandW.cv)
@@ -203,12 +173,9 @@ async def _go_photo_cb(cb: CallbackQuery, state: FSMContext):
 
 
 @router.message(CandW.photo, F.photo)
-async def w_photo(m: Message, state: FSMContext, ctx: Ctx):
-    file_id = m.photo[-1].file_id
-    data = await bot_download_to_state(ctx, m, state, "photo", file_id)
-    if data is None:
-        await m.answer("Фото не скачалось — пришлите ещё раз или /skip.")
-        return
+async def w_photo(m: Message, state: FSMContext):
+    """Фото: в FSM только file_id, байты — при сохранении профиля (A8)."""
+    await state.update_data(photo_file_id=m.photo[-1].file_id)
     await _after_photo(m, state)
 
 
@@ -266,8 +233,15 @@ async def save_candidate_from_state(ctx: Ctx, session, user, data: dict,
                                     frequency: str):
     """Собрать профиль кандидата из FSM-данных визарда (вызывается на fq:*).
 
-    Фото/CV читаются с диска (времён визарда) и сразу чистятся.
+    A8: байты фото/CV скачиваются здесь — один раз, непосредственно перед
+    записью в БД (в FSM хранятся только file_id). Скачивание упало —
+    сохраняем профиль с file_id и пустым блобом: карточка всё равно уйдёт
+    по file_id, а пользователю ошибку не показываем.
     """
+    photo_file_id = data.get("photo_file_id", "")
+    cv_file_id = data.get("cv_file_id", "")
+    photo_blob = await _download(ctx.bot, photo_file_id) if photo_file_id else None
+    cv_blob = await _download(ctx.bot, cv_file_id) if cv_file_id else None
     cand = await repo.set_candidate(
         session, user.id,
         display_name=data.get("name", ""),
@@ -276,17 +250,16 @@ async def save_candidate_from_state(ctx: Ctx, session, user, data: dict,
         country=data.get("country", ""),
         links=data.get("links", ""),
         contact=f"@{user.username}" if user.username else "",
-        photo_blob=read_wizard_blob(data, "photo"),
-        photo_file_id=data.get("photo_file_id", ""),
+        photo_blob=photo_blob,
+        photo_file_id=photo_file_id,
         video_file_id=data.get("video_file_id", ""),
-        cv_blob=read_wizard_blob(data, "cv"),
-        cv_file_id=data.get("cv_file_id", ""),
+        cv_blob=cv_blob,
+        cv_file_id=cv_file_id,
         cv_file_name=data.get("cv_file_name", ""),
         roles=data.get("sel_roles", []),
         levels=data.get("sel_levels", []),
         frequency=frequency,
     )
-    purge_wizard_files(data)  # байты уже в профиле — временные файлы не нужны
     return cand
 
 

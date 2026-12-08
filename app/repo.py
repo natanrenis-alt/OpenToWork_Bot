@@ -6,19 +6,36 @@
 """
 from __future__ import annotations
 
-import hashlib
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from .models import (
-    Broadcast, CandidateProfile, Channel, KV, ResumeLike, ResumeReport,
+    Broadcast, CandidateProfile, Channel, FsmRecord, KV, ResumeLike, ResumeReport,
     RecruiterProfile, SeenExternalId, SentVacancy, User, Vacancy, VacancyLike,
     VacancyReport, utcnow,
 )
-from .parsing import ParsedVacancy
+from .parsing import (
+    ParsedVacancy, contact_dedup_key, content_fingerprint,
+)
 from .roles import match_candidate, tag_vacancy_roles
+
+
+# ---------------------------------------------------------------- дедуп ключей
+
+
+def compute_dedup_keys(title: str, company: str, description: str,
+                       contact_value: str) -> tuple[str, str]:
+    """(fingerprint, dedup_key) вакансии — единая точка вычисления.
+
+    Используется и при вставке новых вакансий, и при бэкфилле старых строк
+    (init_db): пока формула одна — ключи совпадают.
+    """
+    return (
+        content_fingerprint(title, company, description),
+        contact_dedup_key(title, company, contact_value),
+    )
 
 
 # ---------------------------------------------------------------- пользователи
@@ -237,13 +254,21 @@ async def toggle_recruiter_active(s, user_id: int) -> bool | None:
 # ---------------------------------------------------------------- вакансии
 
 
-async def insert_parsed_vacancy(s, pv: ParsedVacancy) -> Vacancy | None:
+async def insert_parsed_vacancy(s, pv: ParsedVacancy, *, ttl_days: int = 21,
+                               auto_approve: bool = False) -> Vacancy | None:
     """Новая вакансия из воркера/рекрутера. None — дубликат.
 
-    Дубликат определяется по external_id среди живых вакансий И надгробий
-    (TTL-удалённые из каталога возвращаться не должны). Гонку «проверили —
-    вставили» между двумя воркерами ловит savepoint: IntegrityError по
-    unique-индексу откатывает только вставку, сессия остаётся рабочей.
+    Дубликат по external_id (живая вакансия или надгробие от TTL-удаления)
+    ИЛИ по содержимому: та же вакансия из другого источника/репост в том же
+    канале узнаются по fingerprint (title|company|description) или dedup_key
+    (title|company|контакт) среди НЕ устаревших по TTL вакансий любого
+    статуса — отклонённое админом в модерацию не возвращается.
+
+    auto_approve: источник доверенный и у вакансии есть роли — сразу
+    approved (мимо предложки), доставкой займётся instant_delivery_tick.
+
+    Гонку «проверили — вставили» между двумя воркерами ловит savepoint:
+    IntegrityError по unique-индексу откатывает только вставку.
     """
     if await vacancy_exists(s, pv.external_id):
         return None
@@ -259,11 +284,23 @@ async def insert_parsed_vacancy(s, pv: ParsedVacancy) -> Vacancy | None:
         posted_dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
     else:
         posted_dt = dt
+    # контакт для dedup_key — только личный (username/user_id)
+    dedup_contact = (primary.value if primary and primary.is_personal else "")
+    fingerprint, dedup_key = compute_dedup_keys(
+        pv.title, pv.company, pv.description, dedup_contact)
+    ttl_border = utcnow() - timedelta(days=ttl_days)
+    dup_cond = Vacancy.fingerprint == fingerprint
+    if dedup_key:
+        dup_cond = dup_cond | (Vacancy.dedup_key == dedup_key)
+    if await s.scalar(select(Vacancy.id).where(
+            Vacancy.posted_at >= ttl_border, dup_cond).limit(1)):
+        return None  # уже видели это содержимое — и отклонённое не возвращаем
     v = Vacancy(
         source=pv.source or "unknown",
         external_id=pv.external_id,
         # отпечаток содержимого: одна и та же вакансия из разных источников
-        fingerprint=_fingerprint(pv),
+        fingerprint=fingerprint,
+        dedup_key=dedup_key,
         title=(pv.title or "")[:250],
         company=(pv.company or "")[:120],
         salary=(pv.salary or "")[:120],
@@ -287,6 +324,12 @@ async def insert_parsed_vacancy(s, pv: ParsedVacancy) -> Vacancy | None:
         status="pending",
         posted_at=posted_dt,
     )
+    if auto_approve and v.roles:
+        # доверенный источник: дедуп пройден, роли есть — сразу в общий пул
+        v.status = "approved"
+        v.approved_at = utcnow()
+        v.decided_by = 0
+        v.pushed_at = utcnow()
     try:
         async with s.begin_nested():
             s.add(v)
@@ -294,13 +337,6 @@ async def insert_parsed_vacancy(s, pv: ParsedVacancy) -> Vacancy | None:
     except IntegrityError:
         return None  # дубликат пролез мимо проверки (гонка) — не ошибка
     return v
-
-
-def _fingerprint(pv: ParsedVacancy) -> str:
-    """Хэш содержимого вакансии — для поиска дублей между источниками."""
-    raw = "\n".join((pv.title or "", pv.company or "", pv.salary or "",
-                     pv.location or "", (pv.description or "")[:500]))
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
 async def get_vacancy(s, vacancy_id: int) -> Vacancy | None:
@@ -590,6 +626,15 @@ async def add_sent(s, user_id: int, vacancy_id: int, via: str = "instant") -> No
     await s.flush()
 
 
+async def sent_via_count(s, user_id: int, via: str, since: datetime) -> int:
+    """Сколько карточек ушло пользователю через via с момента since
+    (лимиты мгновенной доставки — INSTANT_MAX_PER_DAY)."""
+    return int(await s.scalar(
+        select(func.count()).select_from(SentVacancy).where(
+            SentVacancy.user_id == user_id, SentVacancy.via == via,
+            SentVacancy.sent_at >= since)) or 0)
+
+
 async def mark_digest_done(s, user_ids: list[int]) -> None:
     if not user_ids:
         return
@@ -615,6 +660,20 @@ async def kv_set(s, key: str, value: str) -> None:
     await s.flush()
 
 
+async def kv_del(s, key: str) -> None:
+    await s.execute(delete(KV).where(KV.key == key))
+
+
+async def delete_stale_fsm(s, days: int = 7) -> int:
+    """FSM-записи старше days (брошенные анкеты) — чистим раз в сутки.
+
+    Отдельно от delete_expired_vacancies (A8): fsm_records не связаны с
+    вакансиями и не должны зависеть от TTL-уборки."""
+    border = utcnow() - timedelta(days=days)
+    res = await s.execute(delete(FsmRecord).where(FsmRecord.updated_at < border))
+    return int(res.rowcount or 0)
+
+
 # ---------------------------------------------------------------- каналы
 
 
@@ -626,7 +685,9 @@ async def list_channels(s, *, enabled: bool | None = None) -> list[Channel]:
 
 
 async def add_channel(s, name: str, added_by: int | None = None) -> Channel | None:
-    name = name.strip().lstrip("@").split("/")[-1]
+    from .parsing import normalize_channel_ref
+
+    name = normalize_channel_ref(name)
     if not name:
         return None
     exists = await s.scalar(select(Channel.id).where(Channel.name == name))
@@ -639,7 +700,9 @@ async def add_channel(s, name: str, added_by: int | None = None) -> Channel | No
 
 
 async def del_channel(s, name: str) -> bool:
-    name = name.strip().lstrip("@")
+    from .parsing import normalize_channel_ref
+
+    name = normalize_channel_ref(name)
     res = await s.execute(delete(Channel).where(Channel.name == name))
     return bool(res.rowcount)
 
@@ -647,6 +710,80 @@ async def del_channel(s, name: str) -> bool:
 async def set_channel_cursor(s, name: str, last_post_id: int) -> None:
     await s.execute(
         update(Channel).where(Channel.name == name).values(last_post_id=last_post_id))
+
+
+async def get_channel(s, name: str) -> Channel | None:
+    return await s.scalar(select(Channel).where(Channel.name == name))
+
+
+async def toggle_channel_enabled(s, name: str) -> Channel | None:
+    """Вкл/выкл канал админом. Включение сбрасывает здоровье (E2):
+    fail_count/last_error обнуляются, kv-ключ «уже писали» удаляется."""
+    ch = await get_channel(s, name)
+    if ch is None:
+        return None
+    ch.enabled = not ch.enabled
+    if ch.enabled:
+        ch.fail_count = 0
+        ch.last_error = ""
+        await kv_del(s, f"chan_alerted:{ch.name}")
+    await s.flush()
+    return ch
+
+
+async def toggle_channel_auto_approve(s, name: str) -> Channel | None:
+    """Переключить автоодобрение вакансий канала (C4)."""
+    ch = await get_channel(s, name)
+    if ch is None:
+        return None
+    ch.auto_approve = not ch.auto_approve
+    await s.flush()
+    return ch
+
+
+async def channel_fail(s, name: str, error: str, *, max_fails: int = 96) -> None:
+    """Неудачное чтение канала: +1 к счётчику, запомнить ошибку; при
+    max_fails подряд — выключить канал (здоровье, E2)."""
+    ch = await get_channel(s, name)
+    if ch is None:
+        return
+    ch.fail_count = (ch.fail_count or 0) + 1
+    ch.last_error = (error or "")[:250]
+    if ch.fail_count >= max_fails:
+        ch.enabled = False
+    await s.flush()
+
+
+async def channel_ok(s, name: str) -> None:
+    """Успешное чтение страницы с постами: сброс счётчика неудач."""
+    ch = await get_channel(s, name)
+    if ch is None:
+        return
+    ch.fail_count = 0
+    ch.last_error = ""
+    ch.last_ok_at = utcnow()
+    await s.flush()
+
+
+async def channel_source_stats(s, days: int = 7) -> dict[str, dict[str, int]]:
+    """Вставки вакансий по источникам channel:<name> за days дней (E3).
+
+    Один агрегирующий запрос GROUP BY source, status →
+    {source: {"total": N, "approved": A, "rejected": R}}.
+    """
+    border = utcnow() - timedelta(days=days)
+    rows = (await s.execute(
+        select(Vacancy.source, Vacancy.status, func.count())
+        .where(Vacancy.source.startswith("channel:"),
+               Vacancy.created_at >= border)
+        .group_by(Vacancy.source, Vacancy.status))).all()
+    out: dict[str, dict[str, int]] = {}
+    for source, status, cnt in rows:
+        bucket = out.setdefault(source, {"total": 0, "approved": 0, "rejected": 0})
+        bucket["total"] += int(cnt or 0)
+        if status in bucket:
+            bucket[status] += int(cnt or 0)
+    return out
 
 
 # ---------------------------------------------------------------- рассылки
@@ -667,6 +804,18 @@ async def update_broadcast(s, broadcast_id: int, *, sent: int, failed: int,
         if status:
             b.status = status
         await s.flush()
+
+
+async def interrupt_broadcasts(s) -> list[Broadcast]:
+    """Рассылки в статусе running пометить interrupted (старт после
+    рестарта, A6): фоновая задача умерла вместе с процессом. Возвращает
+    список прерванных — по ним отправляется уведомление админу."""
+    rows = list(await s.scalars(
+        select(Broadcast).where(Broadcast.status == "running")))
+    for b in rows:
+        b.status = "interrupted"
+    await s.flush()
+    return rows
 
 
 # ---------------------------------------------------------------- статистика

@@ -10,7 +10,7 @@ import logging
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine,
 )
@@ -76,17 +76,37 @@ _MIGRATIONS_PG = (
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS banned BOOLEAN NOT NULL DEFAULT FALSE",
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS verify_locked_until TIMESTAMP",
     "ALTER TABLE vacancies ADD COLUMN IF NOT EXISTS fingerprint VARCHAR(128) NOT NULL DEFAULT ''",
+    "ALTER TABLE vacancies ADD COLUMN IF NOT EXISTS dedup_key VARCHAR(64) NOT NULL DEFAULT ''",
+    "ALTER TABLE channels ADD COLUMN IF NOT EXISTS auto_approve BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE channels ADD COLUMN IF NOT EXISTS fail_count INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE channels ADD COLUMN IF NOT EXISTS last_ok_at TIMESTAMP",
+    "ALTER TABLE channels ADD COLUMN IF NOT EXISTS last_error VARCHAR(256) NOT NULL DEFAULT ''",
     "CREATE INDEX IF NOT EXISTS ix_vacancies_status_approved ON vacancies (status, approved_at)",
     "CREATE INDEX IF NOT EXISTS ix_vacancies_fingerprint ON vacancies (fingerprint)",
+    "CREATE INDEX IF NOT EXISTS ix_vacancies_dedup_key ON vacancies (dedup_key)",
     "CREATE INDEX IF NOT EXISTS ix_vacancy_reports_vac ON vacancy_reports (vacancy_id)",
+    "CREATE INDEX IF NOT EXISTS ix_vacancy_reports_user_vac ON vacancy_reports (user_id, vacancy_id)",
+    "CREATE INDEX IF NOT EXISTS ix_vacancy_likes_vacancy ON vacancy_likes (vacancy_id)",
+    "CREATE INDEX IF NOT EXISTS ix_resume_likes_candidate ON resume_likes (candidate_id)",
+    "CREATE INDEX IF NOT EXISTS ix_sent_vacancies_vacancy ON sent_vacancies (vacancy_id)",
 )
 _MIGRATIONS_SQLITE = (
     "ALTER TABLE users ADD COLUMN banned BOOLEAN NOT NULL DEFAULT FALSE",
     "ALTER TABLE users ADD COLUMN verify_locked_until TIMESTAMP",
     "ALTER TABLE vacancies ADD COLUMN fingerprint VARCHAR(128) NOT NULL DEFAULT ''",
+    "ALTER TABLE vacancies ADD COLUMN dedup_key VARCHAR(64) NOT NULL DEFAULT ''",
+    "ALTER TABLE channels ADD COLUMN auto_approve BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE channels ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE channels ADD COLUMN last_ok_at TIMESTAMP",
+    "ALTER TABLE channels ADD COLUMN last_error VARCHAR(256) NOT NULL DEFAULT ''",
     "CREATE INDEX IF NOT EXISTS ix_vacancies_status_approved ON vacancies (status, approved_at)",
     "CREATE INDEX IF NOT EXISTS ix_vacancies_fingerprint ON vacancies (fingerprint)",
+    "CREATE INDEX IF NOT EXISTS ix_vacancies_dedup_key ON vacancies (dedup_key)",
     "CREATE INDEX IF NOT EXISTS ix_vacancy_reports_vac ON vacancy_reports (vacancy_id)",
+    "CREATE INDEX IF NOT EXISTS ix_vacancy_reports_user_vac ON vacancy_reports (user_id, vacancy_id)",
+    "CREATE INDEX IF NOT EXISTS ix_vacancy_likes_vacancy ON vacancy_likes (vacancy_id)",
+    "CREATE INDEX IF NOT EXISTS ix_resume_likes_candidate ON resume_likes (candidate_id)",
+    "CREATE INDEX IF NOT EXISTS ix_sent_vacancies_vacancy ON sent_vacancies (vacancy_id)",
 )
 
 
@@ -110,6 +130,7 @@ async def init_db(engine: AsyncEngine) -> None:
             if is_pg:
                 await conn.execute(
                     text(f"SELECT pg_advisory_unlock({_ADVISORY_LOCK_KEY})"))
+    await backfill_dedup_keys(engine)
     # сиды каналов — только если таблица пуста (админ мог всё удалить намеренно)
     from sqlalchemy import func, select
     async with AsyncSession(engine) as s:
@@ -118,6 +139,49 @@ async def init_db(engine: AsyncEngine) -> None:
             s.add_all([Channel(name=name) for name in SEED_CHANNELS])
             await s.commit()
             log.info("Seed: добавлено %d стартовых каналов парсинга", len(SEED_CHANNELS))
+
+
+async def backfill_dedup_keys(engine: AsyncEngine,
+                              batch: int = 500) -> int:
+    """Одноразовый бэкфилл ключей дедупа для старых строк (schema v1).
+
+    Строки с dedup_key='' и непустым contact_value получают пересчитанные
+    fingerprint и dedup_key (пачками по 500, чтобы не держать всю таблицу
+    в памяти). Идемпотентно: строк с уже заполненным ключом не касается.
+    Возвращает число обновлённых строк.
+    """
+    from sqlalchemy import update
+
+    from .models import Vacancy
+    from .repo import compute_dedup_keys
+    updated = 0
+    async with AsyncSession(engine) as s:
+        last_id = 0
+        while True:
+            rows = (await s.execute(
+                select(Vacancy.id, Vacancy.title, Vacancy.company,
+                       Vacancy.description, Vacancy.contact_kind,
+                       Vacancy.contact_value)
+                .where(Vacancy.id > last_id,
+                       Vacancy.dedup_key == "",
+                       Vacancy.contact_value != "")
+                .order_by(Vacancy.id).limit(batch))).all()
+            if not rows:
+                break
+            last_id = rows[-1].id
+            for row in rows:
+                fp, dk = compute_dedup_keys(
+                    row.title, row.company, row.description,
+                    row.contact_value if row.contact_kind in ("username", "user_id")
+                    else "")
+                await s.execute(
+                    update(Vacancy).where(Vacancy.id == row.id)
+                    .values(fingerprint=fp, dedup_key=dk))
+                updated += 1
+            await s.commit()
+    if updated:
+        log.info("Бэкфилл ключей дедупа: обновлено %d вакансий", updated)
+    return updated
 
 
 def make_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:

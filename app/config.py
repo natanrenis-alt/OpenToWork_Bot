@@ -82,9 +82,9 @@ class Config:
     # --- Telegram ---
     bot_token: str = field(default_factory=lambda: _env("BOT_TOKEN"))
     admin_bot_token: str = field(default_factory=lambda: _env("ADMIN_BOT_TOKEN"))
-    # Telegram ID владельца (8111750343 — из проекта А) + кого добавят позже
+    # Telegram ID админов (god mode). Дефолта нет: прод без ADMIN_IDS не стартует
     admin_ids: tuple[int, ...] = field(default_factory=lambda: tuple(
-        int(x) for x in _env("ADMIN_IDS", "8111750343").replace(",", " ").split()
+        int(x) for x in _env("ADMIN_IDS").replace(",", " ").split()
         if x.strip().isdigit()
     ))
 
@@ -119,6 +119,11 @@ class Config:
     browse_page_size: int = field(default_factory=lambda: _env_int("BROWSE_PAGE_SIZE", 5))
     search_page_size: int = field(default_factory=lambda: _env_int("SEARCH_PAGE_SIZE", 4))
 
+    # --- мгновенная доставка (A3): цикл вместо фан-аута по клику админа ---
+    instant_tick_sec: int = field(default_factory=lambda: _env_int("INSTANT_TICK_SEC", 60))
+    instant_max_per_tick: int = field(default_factory=lambda: _env_int("INSTANT_MAX_PER_TICK", 3))
+    instant_max_per_day: int = field(default_factory=lambda: _env_int("INSTANT_MAX_PER_DAY", 15))
+
     # --- прочее ---
     gate_cache_sec: int = field(default_factory=lambda: _env_int("GATE_CACHE_SEC", 300))
     gate_neg_cache_sec: int = field(default_factory=lambda: _env_int("GATE_NEG_CACHE_SEC", 10))
@@ -127,13 +132,21 @@ class Config:
         "REPORT_AUTOHIDE_THRESHOLD", 3))
     # сколько дней помнить external_id вакансий, удалённых по TTL (надгробия)
     tombstone_days: int = field(default_factory=lambda: _env_int("TOMBSTONE_DAYS", 90))
-    # временные файлы визарда (CV/фото): на диске, не в FSM и не в памяти
-    files_dir: str = field(default_factory=lambda: _env("FILES_DIR", "./data/uploads"))
+    # hirify: одобрять вакансии с ролями без модерации (C4)
+    hirify_auto_approve: bool = field(default_factory=lambda: _env_bool(
+        "HIRIFY_AUTO_APPROVE", False))
+    # чат модерации (C5): если задан — алерты предложки идут туда, а не
+    # первому админу; допустим отрицательный id группы
+    moderation_chat_id: int = field(default_factory=lambda: _env_int(
+        "MODERATION_CHAT_ID", 0))
     log_level: str = field(default_factory=lambda: _env("LOG_LEVEL", "INFO"))
 
     @property
     def admin_chat_id(self) -> int:
-        """Кому предложка шлёт карточки на модерацию — первый админ."""
+        """Кому предложка шлёт карточки и алерты: отдельный чат модерации
+        (MODERATION_CHAT_ID, например группа) или первый админ."""
+        if self.moderation_chat_id:
+            return self.moderation_chat_id
         return self.admin_ids[0] if self.admin_ids else 0
 
     def is_admin(self, user_id: int) -> bool:

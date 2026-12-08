@@ -5,6 +5,9 @@
 Потоки обслуживания (все — asyncio-задачи в одном процессе):
   · pump_moderation — каждые 20 с: pending-вакансии, не показанные админу,
     уходят карточками в предложку с кнопками «Одобрить / Отклонить»;
+  · instant_loop — каждые INSTANT_TICK_SEC: пользователе-ориентированная
+    мгновенная доставка одобренных вакансий (A3 — переживает рестарты,
+    не зависит от клика админа, доохватывает новых кандидатов);
   · digests_tick — раз в минуту смотрит на часы: 10:00 МСК (07:00 UTC) —
     ежедневный дайджест, понедельник — еженедельный;
   · cleanup_tick — подстраховка уборки вакансий старше 3 недель
@@ -18,7 +21,8 @@ import logging
 import signal
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -29,12 +33,13 @@ from aiogram.exceptions import (
 )
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import ErrorEvent, Update
+from sqlalchemy import select
 
 from app import repo, texts
 from app.adminbot import render_moderation_card, router as adminbot_router
 from app.config import load_config
 from app.db import init_db, make_engine, make_session_factory
-from app.distribution import Ctx, run_digests
+from app.distribution import Ctx, instant_delivery_tick, run_digests
 from app.fsm_storage import DbStorage
 from app.gate import Gate
 from app.handlers.admin import router as admin_router
@@ -50,6 +55,7 @@ MODERATION_PUMP_SEC = 20
 TICK_SEC = 60
 PUMP_MAX_FAILS = 5
 ADMIN_DOWN_LOG_SEC = 600  # «предложка недоступна» — не чаще раза в 10 минут
+MSK = ZoneInfo("Europe/Moscow")
 
 # счётчик неудач отправки по вакансии: после PUMP_MAX_FAILS снимаем с очереди
 _PUMP_FAILS: dict[int, int] = {}
@@ -229,6 +235,14 @@ async def _send_admin_card(ctx: Ctx, text: str, v) -> None:
     raise RuntimeError("предложка: флуд-контроль не отпустил за 3 попытки")
 
 
+def _msk_now() -> datetime:
+    """Сейчас по Москве — единая точка для планировщика и антискрейпа.
+
+    Отдельная функция, чтобы тесты могли подменить время (A7).
+    """
+    return datetime.now(MSK)
+
+
 async def run_scheduler_tick(ctx: Ctx) -> dict[str, int] | None:
     """Один тик планировщика. Состояние «последний день» — в БД (kv), не в памяти.
 
@@ -238,14 +252,17 @@ async def run_scheduler_tick(ctx: Ctx) -> dict[str, int] | None:
     маркер коммитится ДО рассылки, поэтому рестарт не задваивает дайджест,
     а поскольку окно у дайджеста — per-candidate (last_digest_at),
     упавшая рассылка не теряет вакансии.
+
+    A7: час, дата и день недели берутся по Москве целиком — раньше час
+    считался в МСК, а дата/weekday в UTC, и при DIGEST_HOUR_MSK < 3
+    еженедельный дайджест уходил не в тот день.
     """
-    now = datetime.now(timezone.utc)
-    msk_hour = (now.hour + 3) % 24
+    now = _msk_now()
     today = now.strftime("%Y-%m-%d")
     report: dict[str, int] | None = None
     async with ctx.sessions() as s:
         # дайджесты: сегодня ещё не запускали и время уже ≥ digest_hour_msk
-        if (msk_hour >= ctx.cfg.digest_hour_msk
+        if (now.hour >= ctx.cfg.digest_hour_msk
                 and (await repo.kv_get(s, "digest_last_day")) != today):
             await repo.kv_set(s, "digest_last_day", today)
             await s.commit()  # маркер раньше рассылки: рестарт не повторит её
@@ -258,10 +275,39 @@ async def run_scheduler_tick(ctx: Ctx) -> dict[str, int] | None:
             await s.commit()
             removed = await repo.delete_expired_vacancies(
                 s, ctx.cfg.vacancy_ttl_days, tombstone_days=ctx.cfg.tombstone_days)
+            # A8: FSM-записи старше недели — мусор от брошенных анкет
+            stale_fsm = await repo.delete_stale_fsm(s, days=7)
             await s.commit()
-            if removed:
-                log.info("Уборка (бот): удалено %d старых вакансий", removed)
+            if removed or stale_fsm:
+                log.info("Уборка (бот): удалено %d старых вакансий, %d FSM-записей",
+                         removed, stale_fsm)
+        # E2: алерт об отключённых по здоровью каналах (не чаще раза)
+        await _alert_disabled_channels(ctx, s)
     return report
+
+
+async def _alert_disabled_channels(ctx: Ctx, s) -> None:
+    """Каналы, отключённые воркером по здоровью (fail_count ≥ 96), о которых
+    ещё не писали (kv-ключ chan_alerted:<name>) — одно сообщение админу."""
+    from app.models import Channel
+
+    rows = list(await s.scalars(select(Channel).where(Channel.enabled.is_(False))))
+    for ch in rows:
+        if ch.fail_count < 96:
+            continue  # отключён вручную, а не по здоровью
+        key = f"chan_alerted:{ch.name}"
+        if await repo.kv_get(s, key):
+            continue
+        await repo.kv_set(s, key, "1")
+        try:
+            await ctx.admin_bot.send_message(
+                ctx.cfg.admin_chat_id,
+                texts.ALERT_CHANNEL_DISABLED.format(
+                    name=ch.name, fails=ch.fail_count,
+                    error=ch.last_error or "—"),
+                parse_mode="HTML")
+        except Exception as e:  # noqa: BLE001 — алерт не должен ронять тик
+            log.warning("Алерт о канале %s не ушёл: %s", ch.name, e)
 
 
 async def schedulers_tick(ctx: Ctx) -> None:
@@ -274,6 +320,17 @@ async def schedulers_tick(ctx: Ctx) -> None:
         await asyncio.sleep(TICK_SEC)
 
 
+async def instant_loop(ctx: Ctx) -> None:
+    """Цикл мгновенной доставки (A3): раз в INSTANT_TICK_SEC раздаёт
+    одобренные вакансии кандидатам с frequency=instant."""
+    while True:
+        try:
+            await instant_delivery_tick(ctx)
+        except Exception:  # noqa: BLE001 — цикл не умирает
+            log.exception("Инстант-доставка споткнулась — продолжаю")
+        await asyncio.sleep(ctx.cfg.instant_tick_sec)
+
+
 async def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -281,6 +338,11 @@ async def main() -> None:
     cfg = load_config()
     if not cfg.bot_token or not cfg.admin_bot_token:
         raise SystemExit("Нужны BOT_TOKEN и ADMIN_BOT_TOKEN (см. .env.example)")
+    if not cfg.admin_ids:
+        raise SystemExit(
+            "Нужен ADMIN_IDS: список Telegram ID администраторов через запятую "
+            "(например ADMIN_IDS=123456789). Без него не работают ни предложка, "
+            "ни алерты модерации (см. .env.example)")
 
     engine = make_engine(cfg.database_url)
     await init_db(engine)
@@ -293,6 +355,17 @@ async def main() -> None:
     ctx = Ctx(cfg=cfg, sessions=sessions, bot=bot, admin_bot=admin_bot)
     gate = Gate(cfg.gate_channel, cfg.gate_chat, cfg.gate_cache_sec,
                 neg_cache_sec=cfg.gate_neg_cache_sec)
+
+    # A6: рассылки, «зависшие» в running из-за рестарта — помечаем и
+    # сообщаем админу (иначе они навсегда остаются «идущими» в журнале)
+    async with sessions() as s:
+        interrupted = await repo.interrupt_broadcasts(s)
+        await s.commit()
+    for b in interrupted:
+        with contextlib.suppress(Exception):
+            await admin_bot.send_message(
+                cfg.admin_chat_id,
+                texts.ALERT_BROADCAST_INTERRUPTED.format(bid=b.id))
 
     dp = build_dispatcher(ctx, gate)
     adp = build_admin_dispatcher(ctx)
@@ -325,6 +398,7 @@ async def main() -> None:
 
     pump = asyncio.create_task(pump_moderation(ctx))
     tick = asyncio.create_task(schedulers_tick(ctx))
+    instant = asyncio.create_task(instant_loop(ctx))
 
     # Сигналы обрабатываем сами: у двух start_polling свои обработчики
     # затирают друг друга (выживает только последний) — из-за этого
@@ -343,7 +417,7 @@ async def main() -> None:
     try:
         # умер один из поллингов (например, отозван токен) — процесс должен
         # упасть, чтобы Railway перезапустил контейнер, а не молчал часами
-        exited = await wait_services([*pollings, pump, tick], stop_task)
+        exited = await wait_services([*pollings, pump, tick, instant], stop_task)
     finally:
         for p in pollings:
             p.cancel()
@@ -351,8 +425,9 @@ async def main() -> None:
             await asyncio.gather(*pollings)
         pump.cancel()
         tick.cancel()
+        instant.cancel()
         stop_task.cancel()
-        for t in (*pollings, pump, tick, stop_task):
+        for t in (*pollings, pump, tick, instant, stop_task):
             with contextlib.suppress(asyncio.CancelledError):
                 await t
         await bot.session.close()

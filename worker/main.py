@@ -131,7 +131,9 @@ class Worker:
                 )
                 if not pv.has_direct_contact:
                     continue  # прямой контакт рекрутера — обязательное требование
-                if await repo.insert_parsed_vacancy(s, pv):
+                if await repo.insert_parsed_vacancy(
+                        s, pv, ttl_days=self.cfg.vacancy_ttl_days,
+                        auto_approve=ch.auto_approve):
                     inserted += 1
             if new_posts:
                 await repo.set_channel_cursor(s, ch.name, max(p["id"] for p in new_posts))
@@ -177,7 +179,9 @@ class Worker:
                     skipped += 1
                     continue
                 pv = card_to_parsed(card, text, res.contacts)
-                if await repo.insert_parsed_vacancy(s, pv):
+                if await repo.insert_parsed_vacancy(
+                        s, pv, ttl_days=self.cfg.vacancy_ttl_days,
+                        auto_approve=self.cfg.hirify_auto_approve):
                     inserted += 1
             except HirifyNoFreeContacts:
                 log.warning("Hirify: бесплатные контакты исчерпаны — остаток пропускаю")

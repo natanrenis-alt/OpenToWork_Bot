@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from aiogram import F, Router, html
@@ -23,6 +24,10 @@ from app.keyboards import (
 log = logging.getLogger("otw.admin")
 
 router = Router(name="admin")
+
+# A6.1: живые ссылки на фоновые рассылки — иначе GC может убить задачу
+# на полпути (asyncio держит только слабые ссылки на задачи)
+_BG_TASKS: set[asyncio.Task] = set()
 
 
 class BcW(StatesGroup):
@@ -118,7 +123,8 @@ async def bc_text(m: Message, state: FSMContext):
                    reply_markup=broadcast_target_kb())
 
 
-@router.callback_query(BcW.confirm, F.data.startswith("bc:"))
+@router.callback_query(BcW.confirm, F.data.in_(("bc:all", "bc:cand", "bc:rec",
+                                                "bc:cancel")))
 async def bc_target(cb: CallbackQuery, ctx: Ctx, state: FSMContext, session):
     if not is_admin(ctx.cfg, cb.from_user.id):
         await cb.answer("Только для админа", show_alert=True)
@@ -150,9 +156,9 @@ async def bc_go(cb: CallbackQuery, ctx: Ctx, state: FSMContext, session):
     await session.commit()
     await cb.answer("Запущено")
     await cb.message.answer("🚀 Рассылка запущена — отчёт придёт сюда.")
-    import asyncio
-
-    asyncio.create_task(run_broadcast(ctx, bid, text, target))
+    task = asyncio.create_task(run_broadcast(ctx, bid, text, target))
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
 
 
 # ---------------------------------------------------------------- каналы парсинга
