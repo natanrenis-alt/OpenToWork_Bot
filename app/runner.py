@@ -262,6 +262,10 @@ async def run_scheduler_tick(ctx: Ctx) -> dict[str, int] | None:
     A7: час, дата и день недели берутся по Москве целиком — раньше час
     считался в МСК, а дата/weekday в UTC, и при DIGEST_HOUR_MSK < 3
     еженедельный дайджест уходил не в тот день.
+
+    v1.3: еженедельный дайджест больше не привязан жёстко к дню недели:
+    если бот лежал весь weekly_weekday, он догоняет в первый же
+    следующий ежедневный запуск (маркер weekly_digest_last_day).
     """
     now = _msk_now()
     today = now.strftime("%Y-%m-%d")
@@ -271,10 +275,21 @@ async def run_scheduler_tick(ctx: Ctx) -> dict[str, int] | None:
         if (now.hour >= ctx.cfg.digest_hour_msk
                 and (await repo.kv_get(s, "digest_last_day")) != today):
             await repo.kv_set(s, "digest_last_day", today)
-            await s.commit()  # маркер раньше рассылки: рестарт не повторит её
-            report = await run_digests(
-                ctx, weekly=now.weekday() == ctx.cfg.weekly_weekday)
-            log.info("Дайджесты: %s", report)
+            # v1.3: догон еженедельного — scheduled это дата weekly_weekday
+            # текущей недели (МСК); недельный прогон нужен, если после неё
+            # его ещё не было (лежали в день запуска — дайджест не пропадает)
+            scheduled = (now.date() - timedelta(
+                days=(now.weekday() - ctx.cfg.weekly_weekday) % 7)).isoformat()
+            last_weekly = await repo.kv_get(s, "weekly_digest_last_day") or ""
+            weekly = last_weekly < scheduled
+            await s.commit()  # маркеры раньше рассылки: рестарт не повторит её
+            report = await run_digests(ctx, weekly=weekly)
+            if weekly:
+                # маркер после рассылки: упавший недельный прогон повторится
+                # (задвоений нет — окна per-candidate по last_digest_at)
+                await repo.kv_set(s, "weekly_digest_last_day", today)
+                await s.commit()
+            log.info("Дайджесты (weekly=%s): %s", weekly, report)
         # страховочная уборка (основная — воркер) — раз в сутки
         if now.hour == 12 and (await repo.kv_get(s, "cleanup_last_day")) != today:
             await repo.kv_set(s, "cleanup_last_day", today)
@@ -283,10 +298,12 @@ async def run_scheduler_tick(ctx: Ctx) -> dict[str, int] | None:
                 s, ctx.cfg.vacancy_ttl_days, tombstone_days=ctx.cfg.tombstone_days)
             # A8: FSM-записи старше недели — мусор от брошенных анкет
             stale_fsm = await repo.delete_stale_fsm(s, days=7)
+            # v1.3: чистка kv — дневные счётчики, протухшие флаги
+            kv_removed = await repo.cleanup_kv(s)
             await s.commit()
-            if removed or stale_fsm:
-                log.info("Уборка (бот): удалено %d старых вакансий, %d FSM-записей",
-                         removed, stale_fsm)
+            if removed or stale_fsm or kv_removed:
+                log.info("Уборка (бот): удалено %d старых вакансий, %d FSM-записей, %d kv-ключей",
+                         removed, stale_fsm, kv_removed)
             # C1: авторам approved-вакансий, до TTL-удаления которых
             # осталось ≤ VACANCY_EXPIRY_WARN_DAYS дней, — предложение
             # продлить (один раз на вакансию, KV exp_warn:<id>)

@@ -1023,6 +1023,65 @@ async def kv_del(s, key: str) -> None:
     await s.execute(delete(KV).where(KV.key == key))
 
 
+# ---------------------------------------------------------------- чистка kv (v1.3)
+
+# сколько дней живёт флаг «рекрутеру уже отправляли уведомление о лайке»
+RLIKE_NOTIFY_TTL_DAYS = 30
+
+
+def _is_iso_date(value: str) -> bool:
+    """Строго дата YYYY-MM-DD (ключи/значения kv датируются по МСК)."""
+    if len(value) != 10 or value[4] != "-" or value[7] != "-":
+        return False
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
+
+
+async def cleanup_kv(s, today: str | None = None) -> int:
+    """Суточная чистка kv: протухшие дневные счётчики и флаги по удалённым
+    строкам. Возвращает число удалённых ключей.
+
+    v1.3: kv росла бесконечно — search:*/rlike_n:* (дата в ключе),
+    paid:* (дата МСК в значении), rlike_notified:* (значение — дата,
+    TTL RLIKE_NOTIFY_TTL_DAYS; старые значения «1» — легаси, чистятся)
+    и exp_warn:*/chan_alerted:* (вакансия/канал удалены — флаг больше
+    не нужен) никогда не удалялись. today — дата МСК (для тестов).
+    """
+    today = today or _msk_date()
+    ttl_border = (datetime.strptime(today, "%Y-%m-%d")
+                  - timedelta(days=RLIKE_NOTIFY_TTL_DAYS)).strftime("%Y-%m-%d")
+    rows = (await s.execute(select(KV.key, KV.value))).all()
+    stale: list[str] = []
+    for key, val in rows:
+        if key.startswith(("search:", "rlike_n:")):
+            tail = key.rsplit(":", 1)[-1]
+            # счётчик прошлого дня никогда больше не читается
+            if _is_iso_date(tail) and tail < today:
+                stale.append(key)
+        elif key.startswith("paid:"):
+            # «за этот файл уже платил сегодня» — уже не сегодня
+            if _is_iso_date(val) and val < today:
+                stale.append(key)
+        elif key.startswith("rlike_notified:"):
+            if not _is_iso_date(val) or val < ttl_border:
+                stale.append(key)
+        elif key.startswith("exp_warn:"):
+            tail = key.split(":", 1)[1]
+            if not tail.isdigit() or await s.get(Vacancy, int(tail)) is None:
+                stale.append(key)
+        elif key.startswith("chan_alerted:"):
+            name = key.split(":", 1)[1]
+            if await s.scalar(
+                    select(Channel.id).where(Channel.name == name)) is None:
+                stale.append(key)
+    if stale:
+        await s.execute(delete(KV).where(KV.key.in_(stale)))
+    return len(stale)
+
+
 async def delete_stale_fsm(s, days: int = 7) -> int:
     """FSM-записи старше days (брошенные анкеты) — чистим раз в сутки.
 

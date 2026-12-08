@@ -314,16 +314,19 @@ class Worker:
         return inserted, skipped
 
     async def cleanup_pass(self, s: AsyncSession) -> None:
-        """Раз в сутки: вакансии старше TTL удаляются вместе с хвостами."""
+        """Раз в сутки: вакансии старше TTL удаляются вместе с хвостами,
+        kv чистится от протухших ключей (v1.3: счётчики прошлых дней,
+        флаги по удалённым вакансиям/каналам)."""
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         if self._last_cleanup and (now - self._last_cleanup) < timedelta(hours=20):
             return
         removed = await repo.delete_expired_vacancies(
             s, self.cfg.vacancy_ttl_days, tombstone_days=self.cfg.tombstone_days)
+        kv_removed = await repo.cleanup_kv(s)
         self._last_cleanup = now
-        if removed:
-            log.info("Уборка: удалено %d вакансий старше %d дней",
-                     removed, self.cfg.vacancy_ttl_days)
+        if removed or kv_removed:
+            log.info("Уборка: удалено %d вакансий старше %d дней, %d kv-ключей",
+                     removed, self.cfg.vacancy_ttl_days, kv_removed)
 
     # ------------------------------------------------------------ сессия hirify
 

@@ -1120,7 +1120,8 @@ async def _notify_candidate_of_like(cb: CallbackQuery, ctx: Ctx, session,
                                     cid: int) -> None:
     """Уведомление кандидату о лайке — ОДИН раз на пару рекрутер-кандидат
     (B2: снять и поставить лайк заново не повторяет уведомление; KV-ключ
-    rlike_notified:<rid>:<cid>). Плюс дневной лимит RESUME_LIKE_NOTIFY_PER_DAY
+    rlike_notified:<rid>:<cid>, значение — дата МСК: чистится уборкой kv
+    через RLIKE_NOTIFY_TTL_DAYS). Плюс дневной лимит RESUME_LIKE_NOTIFY_PER_DAY
     на рекрутера (админ без лимита): сверх лимита лайк ставится, уведомления
     нет. В уведомлении — кнопка «Написать рекрутеру» (если контакт
     распознан) и строка с компанией."""
@@ -1160,7 +1161,10 @@ async def _notify_candidate_of_like(cb: CallbackQuery, ctx: Ctx, session,
         raw = await repo.kv_get(session, _rlike_day_key(rid))
         sent_today = int(raw) if raw and raw.isdigit() else 0
         await repo.kv_set(session, _rlike_day_key(rid), str(sent_today + 1))
-    await repo.kv_set(session, once_key, "1")
+    # значение — дата МСК (v1.3): уборка kv удаляет флаг через 30 дней
+    from app.repo import _msk_date
+
+    await repo.kv_set(session, once_key, _msk_date())
 
 
 @router.callback_query(F.data.startswith("cv:"))
