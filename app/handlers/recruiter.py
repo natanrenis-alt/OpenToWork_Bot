@@ -988,18 +988,22 @@ async def _show_search_page(m: Message, ctx: Ctx, session, user_id: int,
         await m.answer(texts.SEARCH_LIMIT_REACHED)
         return
     page_ids = page_ids[:left]
+    # v1.2: id в FSM могли устареть — кандидат мог скрыться от рекрутеров
+    # (searchable=0), выключить анкету или заблокировать бота уже после
+    # того, как попал в выдачу. Перепроверяем видимость: скрытые анкеты
+    # не показываются и не списывают дневной бюджет.
+    visible = await repo.visible_candidates(session, page_ids)
     shown = 0
-    for cid in page_ids:
-        c = await repo.get_candidate(session, cid)
-        if c:
-            await send_candidate_card(ctx.bot, session, user_id, c, user_id)
-            shown += 1
-            await asyncio.sleep(ctx.cfg.send_delay)
+    for c in visible:
+        await send_candidate_card(ctx.bot, session, user_id, c, user_id)
+        shown += 1
+        await asyncio.sleep(ctx.cfg.send_delay)
     if shown and not ctx.cfg.is_admin(user_id):
         await repo.bump_search_counter(session, user_id, shown)
-    # B9: сдвигаем ровно на показанное — дневной лимит мог обрезать страницу,
-    # и += page_size терял бы часть результатов навсегда
-    new_offset = offset + shown
+    # B9: сдвигаем ровно на просмотренные id — дневной лимит мог обрезать
+    # страницу (остаток не потеряется), а скрытые анкеты пропускаем:
+    # сдвиг по «показанным» зацикливал бы страницу на скрытом хвосте
+    new_offset = offset + len(page_ids)
     await state.update_data(offset=new_offset)
     if new_offset < total:
         await m.answer(

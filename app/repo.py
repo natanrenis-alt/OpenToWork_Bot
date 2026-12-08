@@ -283,6 +283,28 @@ async def search_candidates(s, words: list[str], *, role: str = "",
     return out
 
 
+async def visible_candidates(s, ids: list[int]) -> list[CandidateProfile]:
+    """Кандидаты из списка id, которых ещё можно показывать рекрутеру.
+
+    v1.2: страницы выдачи берут анкеты по id из FSM — между запросом и
+    следующей страницей кандидат мог скрыться (searchable=0), выключить
+    анкету или заблокировать бота. Перед показом перепроверяем тот же
+    предикат, что и в поиске (active + searchable + не blocked/banned);
+    порядок исходной выдачи сохраняется.
+    """
+    if not ids:
+        return []
+    rows = list(await s.scalars(
+        select(CandidateProfile)
+        .join(User, User.id == CandidateProfile.user_id)
+        .where(CandidateProfile.user_id.in_(ids),
+               CandidateProfile.active.is_(True),
+               CandidateProfile.searchable.is_(True),
+               User.blocked.is_(False), User.banned.is_(False))))
+    by_id = {c.user_id: c for c in rows}
+    return [by_id[i] for i in ids if i in by_id]
+
+
 # ---------------------------------------------------------------- антискрейп поиска (D5)
 
 
