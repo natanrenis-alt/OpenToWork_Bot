@@ -199,14 +199,17 @@ class TestMyVacancies:
             await repo.upsert_user(s, 42, "u42")
             await repo.set_recruiter(s, 42, display_name="R", contact="@r")
             v1 = await repo.insert_parsed_vacancy(
-                s, make_pv(external_id="my:1", title="Pending Job One"))
+                s, make_pv(external_id="my:1", title="Pending Job One",
+                           roles_blob="Python"))
             v1.author_user_id = 42
             v2 = await repo.insert_parsed_vacancy(
-                s, make_pv(external_id="my:2", title="Approved Job Two"))
+                s, make_pv(external_id="my:2", title="Approved Job Two",
+                           roles_blob="Python"))
             v2.author_user_id = 42
             await repo.decide_vacancy(s, v2.id, True, 1)
             v3 = await repo.insert_parsed_vacancy(
-                s, make_pv(external_id="my:3", title="Rejected Job Three"))
+                s, make_pv(external_id="my:3", title="Rejected Job Three",
+                           roles_blob="Python"))
             v3.author_user_id = 42
             await repo.decide_vacancy(s, v3.id, False, 1, note="Дубликат")
             await s.commit()

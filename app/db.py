@@ -51,6 +51,25 @@ def normalize_db_url(url: str) -> str:
                        urlencode(query), parts.fragment))
 
 
+def _sqlite_savepoint_fix(engine: AsyncEngine) -> AsyncEngine:
+    """Официальный рецепт SQLAlchemy для pysqlite/aiosqlite: без него
+    SAVEPOINT не работает — RELEASE внешнего savepoint молча КОММИТИТ
+    транзакцию (B1: бронь instant-доставки тогда не откатывается при
+    неудачной отправке). Отключаем имплицитные транзакции драйвера и
+    выдаём BEGIN сами."""
+    from sqlalchemy import event
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _sqlite_autocommit(dbapi_connection, connection_record):  # noqa: ANN001
+        dbapi_connection.isolation_level = None
+
+    @event.listens_for(engine.sync_engine, "begin")
+    def _sqlite_begin(conn):  # noqa: ANN001
+        conn.exec_driver_sql("BEGIN")
+
+    return engine
+
+
 def make_engine(database_url: str) -> AsyncEngine:
     """Engine по URL. SQLite-путь автоматически получает каталог data/."""
     database_url = normalize_db_url(database_url)
@@ -59,7 +78,8 @@ def make_engine(database_url: str) -> AsyncEngine:
         path = database_url.split("///", 1)[-1]
         if path and path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        return create_async_engine(database_url, echo=False)
+        engine = create_async_engine(database_url, echo=False)
+        return _sqlite_savepoint_fix(engine)
     # PostgreSQL (Railway): пул щадящий, сервис один на процесс
     return create_async_engine(database_url, echo=False, pool_pre_ping=True, pool_size=5, max_overflow=5)
 

@@ -47,7 +47,7 @@ from app.handlers.candidate import router as candidate_router
 from app.handlers.common import access_middleware, router as common_router
 from app.handlers.recruiter import router as recruiter_router
 from app.keyboards import moderation_kb
-from app.models import utcnow
+from app.models import User, utcnow
 
 log = logging.getLogger("otw.runner")
 
@@ -184,7 +184,10 @@ async def pump_once(ctx: Ctx) -> None:
         for i, v in enumerate(vacs):
             if i:
                 await asyncio.sleep(1.3)  # темп: один чат — не спринт
-            text = await render_moderation_card(v)
+            # B6: username автора — для проверки «контакт ≠ автор» в карточке
+            author = (await s.get(User, v.author_user_id)
+                      if v.author_user_id else None)
+            text = await render_moderation_card(v, author.username if author else "")
             try:
                 await _send_admin_card(ctx, text, v)
             except Exception as e:  # noqa: BLE001 — не теряем остальные

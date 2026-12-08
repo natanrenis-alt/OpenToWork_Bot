@@ -106,11 +106,9 @@ async def send_candidate_card(bot: Bot, s: AsyncSession, chat_id: int,
     await ensure_blobs(s, c, "photo_blob", "cv_blob")
     caption = candidate_card_caption(c, likes)
     has_cv = bool(c.cv_blob or c.cv_file_id)
-    contact_url = ""
-    if c.contact.startswith("@"):
-        contact_url = f"https://t.me/{c.contact.lstrip('@')}"
-    elif c.contact.startswith("http"):
-        contact_url = c.contact
+    # B4: контакт — актуальный username из Telegram, иначе tg://user?id=…
+    # (ручной http-контакт профиля сохраняется как есть)
+    contact_url = repo.candidate_contact_url(c, await s.get(User, c.user_id))
     kb = candidate_actions_kb(c.user_id, contact_url, likes, liked, has_cv,
                               self_view, has_video=bool(c.video_file_id))
     too_long = _visible_len(caption) > CAPTION_LIMIT
@@ -174,59 +172,88 @@ async def ensure_blobs(s: AsyncSession, c: CandidateProfile, *attrs: str) -> Non
 
 INSTANT_WINDOW_HOURS = 48  # окно «свежих» одобренных вакансий на тик
 
+# счётчик неудач отправки на пару (user, vacancy): после 3 подряд карточка
+# помечается via='failed' и больше не пробуется (B1)
+_INSTANT_FAILS: dict[tuple[int, int], int] = {}
+_INSTANT_MAX_FAILS = 3
+# батч-запросы лимитируем: не больше 500 user_id в IN (B1)
+_USER_BATCH = 500
+
 
 async def instant_delivery_tick(ctx: Ctx) -> int:
     """Пользователе-ориентированный цикл мгновенной доставки (A3).
 
-    Раньше фан-аут запускался кликом админа и терялся при рестарте: часть
-    кандидатов не получала вакансию, а новоявленные кандидаты — вообще
-    ничего из уже одобренного. Теперь бот сам раз в INSTANT_TICK_SEC
-    обходит кандидатов с frequency=instant и раздаёт им всё одобренное за
-    48 часов, что ещё не отправлено. Лимиты — на пользователя: не больше
-    INSTANT_MAX_PER_TICK карточек за тик и INSTANT_MAX_PER_DAY за сутки;
-    остаток не теряется («Вакансии за неделю» + следующие тики).
-    Возвращает число доставленных карточек.
+    Бот раз в INSTANT_TICK_SEC обходит кандидатов с frequency=instant и
+    раздаёт им всё одобренное за 48 часов, что ещё не отправлено. Лимиты —
+    на пользователя: не больше INSTANT_MAX_PER_TICK карточек за тик и
+    INSTANT_MAX_PER_DAY за сутки; остаток не теряется («Вакансии за
+    неделю» + следующие тики).
+
+    B1: уже-отправленное и дневные счётчики читаются БАТЧАМИ (по два
+    запроса на пачку до 500 кандидатов, а не по два на каждого), свежие
+    вакансии идут от новых к старым, а отправка идёт по схеме «сначала
+    бронь в sent_vacancies, потом карточка» — упавший коммит больше не
+    даёт дублей. Возвращает число доставленных карточек.
     """
     async with ctx.sessions() as s:
         since = utcnow() - timedelta(hours=INSTANT_WINDOW_HOURS)
         recent = list(await s.scalars(
             select(Vacancy).where(
                 Vacancy.status == "approved",
-                Vacancy.approved_at >= since)))
+                Vacancy.approved_at >= since)
+            .order_by(Vacancy.approved_at.desc())))
         if not recent:
             return 0
         candidates = await repo.candidates_for_instant(s)
+    if not candidates:
+        return 0
+    vacancy_ids = [v.id for v in recent]
     sent_total = 0
-    for c in candidates:
-        try:
-            sent = await _deliver_instant_to_user(ctx, c, recent)
-        except TelegramForbiddenError:
-            async with ctx.sessions() as s:
-                await repo.mark_blocked(s, c.user_id)
-                await s.commit()
-            continue
-        except Exception as e:  # noqa: BLE001 — один чат не роняет тик
-            log.warning("Инстант-доставка: чат %s пропущен: %s", c.user_id, e)
-            continue
-        sent_total += sent
-        if sent:
-            await asyncio.sleep(ctx.cfg.send_delay)
+    for i in range(0, len(candidates), _USER_BATCH):
+        chunk = candidates[i:i + _USER_BATCH]
+        uids = [c.user_id for c in chunk]
+        async with ctx.sessions() as s:
+            already = await repo.sent_map(s, uids, vacancy_ids)
+            day_counts = await repo.instant_day_counts(
+                s, uids, utcnow() - timedelta(hours=24))
+        for c in chunk:
+            try:
+                sent = await _deliver_instant_to_user(
+                    ctx, c, recent,
+                    already.get(c.user_id, set()),
+                    day_counts.get(c.user_id, 0))
+            except TelegramForbiddenError:
+                async with ctx.sessions() as s:
+                    await repo.mark_blocked(s, c.user_id)
+                    await s.commit()
+                continue
+            except Exception as e:  # noqa: BLE001 — один чат не роняет тик
+                log.warning("Инстант-доставка: чат %s пропущен: %s", c.user_id, e)
+                continue
+            sent_total += sent
+            if sent:
+                await asyncio.sleep(ctx.cfg.send_delay)
     if sent_total:
         log.info("Инстант-доставка: %d карточек за тик", sent_total)
     return sent_total
 
 
 async def _deliver_instant_to_user(ctx: Ctx, cand: CandidateProfile,
-                                   recent: list[Vacancy]) -> int:
-    """Доставка одному кандидату: лимиты, перечитывание статуса, коммит на карточку."""
+                                   recent: list[Vacancy], already: set[int],
+                                   day_sent: int) -> int:
+    """Доставка одному кандидату: лимиты, перечитывание статуса, коммит на карточку.
+
+    B1: «сначала бронь, потом отправка» — строка sent_vacancies вставляется
+    в savepoint ДО отправки: упавший коммит не даёт дублей, а гонка двух
+    тиков ловится IntegrityError. Неудачная отправка откатывает бронь и
+    считается в _INSTANT_FAILS: после 3 подряд вакансия помечается
+    via='failed' и больше не пробуется (битая разметка не блокирует
+    остальные вакансии пользователя).
+    """
     uid = cand.user_id
     matched = [v for v in recent if repo.candidate_matches(cand, v)]
     if not matched:
         return 0
-    async with ctx.sessions() as s:
-        already = await repo.sent_ids(s, uid, [v.id for v in matched])
-        day_sent = await repo.sent_via_count(
-            s, uid, "instant", utcnow() - timedelta(hours=24))
     todo = [v for v in matched if v.id not in already]
     day_left = max(0, ctx.cfg.instant_max_per_day - day_sent)
     todo = todo[:min(ctx.cfg.instant_max_per_tick, day_left)]
@@ -238,14 +265,40 @@ async def _deliver_instant_to_user(ctx: Ctx, cand: CandidateProfile,
             fresh = await repo.get_vacancy(s, v.id)
             if fresh is None or fresh.status != "approved":
                 continue
-            await send_vacancy_card(ctx.bot, s, uid, fresh, uid)
             try:
-                await repo.add_sent(s, uid, v.id, "instant")
-                await s.commit()
+                async with s.begin_nested():
+                    await repo.add_sent(s, uid, v.id, "instant")
             except IntegrityError:
-                await s.rollback()  # дубль от гонки тиков — считаем доставленным
+                continue  # дубль от гонки тиков — считаем доставленным
+            try:
+                await send_vacancy_card(ctx.bot, s, uid, fresh, uid)
+            except TelegramForbiddenError:
+                await s.rollback()
+                raise
+            except Exception as e:  # noqa: BLE001 — карточка не роняет тик
+                await s.rollback()
+                fails = _INSTANT_FAILS.get((uid, v.id), 0) + 1
+                if fails >= _INSTANT_MAX_FAILS:
+                    _INSTANT_FAILS.pop((uid, v.id), None)
+                    try:
+                        async with s.begin_nested():
+                            await repo.add_sent(s, uid, v.id, "failed")
+                        await s.commit()
+                    except IntegrityError:
+                        await s.rollback()
+                    log.error("Инстант: вакансия %s не доходит пользователю %s "
+                              "после %d попыток — больше не пробуем (%s)",
+                              v.id, uid, fails, e)
+                else:
+                    _INSTANT_FAILS[(uid, v.id)] = fails
+                    log.warning("Инстант: карточка %s пользователю %s не дошла "
+                                "(%d/%d): %s", v.id, uid, fails,
+                                _INSTANT_MAX_FAILS, e)
                 continue
+            await s.commit()
+            _INSTANT_FAILS.pop((uid, v.id), None)
         sent += 1
+        day_sent += 1
         await asyncio.sleep(ctx.cfg.send_delay)
     return sent
 

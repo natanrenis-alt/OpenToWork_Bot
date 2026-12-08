@@ -49,6 +49,16 @@ async def upsert_user(s, user_id: int, username: str = "", first_name: str = "",
                  is_admin=is_admin)
         s.add(u)
     else:
+        new_username = (username or "").strip()
+        if new_username and new_username != u.username:
+            # username сменился: у кандидатов обновляем автогенерированный
+            # контакт (пустой или @…), ручные http-ссылки не трогаем (B4)
+            await s.execute(
+                update(CandidateProfile)
+                .where(CandidateProfile.user_id == user_id,
+                       or_(CandidateProfile.contact == "",
+                           CandidateProfile.contact.like("@%")))
+                .values(contact=f"@{new_username}"))
         if username:
             u.username = username
         if first_name:
@@ -61,6 +71,20 @@ async def upsert_user(s, user_id: int, username: str = "", first_name: str = "",
         u.last_seen = utcnow()
     await s.flush()
     return u
+
+
+def candidate_contact_url(c: CandidateProfile, user: User | None) -> str:
+    """Актуальная ссылка на кандидата для кнопки «Написать» (B4).
+
+    Приоритет: ручной http-контакт профиля как есть → текущий username из
+    Telegram → глубинная ссылка tg://user?id=… (без username Telegram
+    может ограничивать написание, но связь возможна).
+    """
+    if (c.contact or "").startswith("http"):
+        return c.contact
+    if user is not None and user.username:
+        return f"https://t.me/{user.username}"
+    return f"tg://user?id={c.user_id}"
 
 
 async def get_user(s, user_id: int) -> User | None:
@@ -96,14 +120,33 @@ async def mark_blocked(s, user_id: int, blocked: bool = True) -> None:
         await s.flush()
 
 
-async def set_banned(s, user_id: int, banned: bool = True) -> bool:
-    """Настоящий бан админом (P0-4). False — пользователя нет в БД."""
+async def set_banned(s, user_id: int, banned: bool = True) -> int | None:
+    """Настоящий бан админом (P0-4). None — пользователя нет в БД.
+
+    B8: при бане закрываются все pending/approved вакансии пользователя и
+    деактивируются его профили (кандидат/рекрутер). При разбане ничего не
+    восстанавливается — профили включаются вручную. Возвращает число
+    закрытых вакансий (при разбане — 0)."""
     u = await s.get(User, user_id)
     if u is None:
-        return False
+        return None
     u.banned = banned
+    closed = 0
+    if banned:
+        res = await s.execute(
+            update(Vacancy)
+            .where(Vacancy.author_user_id == user_id,
+                   Vacancy.status.in_(("pending", "approved")))
+            .values(status="closed"))
+        closed = int(res.rowcount or 0)
+        await s.execute(update(CandidateProfile)
+                        .where(CandidateProfile.user_id == user_id)
+                        .values(active=False))
+        await s.execute(update(RecruiterProfile)
+                        .where(RecruiterProfile.user_id == user_id)
+                        .values(active=False))
     await s.flush()
-    return True
+    return closed
 
 
 async def all_user_ids(s, *, only_active_profiles: bool = False,
@@ -172,7 +215,7 @@ def candidate_matches(c: CandidateProfile, v: Vacancy) -> bool:
 
 async def search_candidates(s, words: list[str], *, role: str = "",
                             level: str = "", country: str = "",
-                            only_photo: bool = False, limit: int = 50,
+                            only_photo: bool = False, limit: int = 200,
                             ) -> list[CandidateProfile]:
     """Поиск кандидатов: слова (title/about/company), роль, уровень, страна, фото.
 
@@ -180,6 +223,9 @@ async def search_candidates(s, words: list[str], *, role: str = "",
     updated_at DESC (D4): кто недавно обновлялся, тот выше. Роли/уровни/
     страна — Python-фильтр (lower() в SQLite не умеет кириллицу, а тут
     нужна переносимость); limit применяется ПОСЛЕ фильтров.
+
+    B9: % и _ из запроса пользователя экранируются (поиск «100%» больше
+    не матчит всех подряд), лимит выдачи — SEARCH_MAX_RESULTS.
     """
     q = (
         select(CandidateProfile)
@@ -190,10 +236,13 @@ async def search_candidates(s, words: list[str], *, role: str = "",
     )
     if words:
         for w in words:
-            like = f"%{w.lower()}%"
-            q = q.where(func.lower(CandidateProfile.title).like(like)
-                        | func.lower(CandidateProfile.about).like(like)
-                        | func.lower(func.coalesce(CandidateProfile.links, "")).like(like))
+            # B9: % и _ — служебные символы LIKE, экранируем их
+            esc = w.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            like = f"%{esc}%"
+            q = q.where(func.lower(CandidateProfile.title).like(like, escape="\\")
+                        | func.lower(CandidateProfile.about).like(like, escape="\\")
+                        | func.lower(func.coalesce(CandidateProfile.links, "")).like(
+                            like, escape="\\"))
     if only_photo:
         # фильтр в SQL: не тянем deferred-блобы ради проверки
         q = q.where(or_(CandidateProfile.photo_file_id != "",
@@ -319,14 +368,17 @@ async def delete_recruiter(s, user_id: int) -> bool:
 
 
 async def insert_parsed_vacancy(s, pv: ParsedVacancy, *, ttl_days: int = 21,
-                               auto_approve: bool = False) -> Vacancy | None:
+                               auto_approve: bool = False,
+                               author_user_id: int | None = None) -> Vacancy | None:
     """Новая вакансия из воркера/рекрутера. None — дубликат.
 
     Дубликат по external_id (живая вакансия или надгробие от TTL-удаления)
     ИЛИ по содержимому: та же вакансия из другого источника/репост в том же
     канале узнаются по fingerprint (title|company|description) или dedup_key
     (title|company|контакт) среди НЕ устаревших по TTL вакансий любого
-    статуса — отклонённое админом в модерацию не возвращается.
+    статуса — отклонённое админом в модерацию не возвращается. ИСКЛЮЧЕНИЕ
+    (B5): собственные rejected/closed вакансии того же рекрутера дублем не
+    считаются — исправленную версию можно отправить заново.
 
     auto_approve: источник доверенный и у вакансии есть роли — сразу
     approved (мимо предложки), доставкой займётся instant_delivery_tick.
@@ -356,17 +408,24 @@ async def insert_parsed_vacancy(s, pv: ParsedVacancy, *, ttl_days: int = 21,
     dup_cond = Vacancy.fingerprint == fingerprint
     if dedup_key:
         dup_cond = dup_cond | (Vacancy.dedup_key == dedup_key)
+    if author_user_id is not None:
+        # свои отклонённые/закрытые — не дубликат (B5: повторная отправка
+        # после отказа/закрытия разрешена тому же автору)
+        dup_cond = dup_cond & ~(
+            (Vacancy.author_user_id == author_user_id)
+            & Vacancy.status.in_(("rejected", "closed")))
     if await s.scalar(select(Vacancy.id).where(
             Vacancy.posted_at >= ttl_border, dup_cond).limit(1)):
         return None  # уже видели это содержимое — и отклонённое не возвращаем
     v = Vacancy(
         source=pv.source or "unknown",
         external_id=pv.external_id,
+        author_user_id=author_user_id,
         # отпечаток содержимого: одна и та же вакансия из разных источников
         fingerprint=fingerprint,
         dedup_key=dedup_key,
         title=(pv.title or "")[:250],
-        company=(pv.company or "")[:120],
+        company=(pv.company or "")[:80],
         salary=(pv.salary or "")[:120],
         work_format=pv.work_format[:60],
         employment=pv.employment[:60],
@@ -402,6 +461,24 @@ async def insert_parsed_vacancy(s, pv: ParsedVacancy, *, ttl_days: int = 21,
     except IntegrityError:
         return None  # дубликат пролез мимо проверки (гонка) — не ошибка
     return v
+
+
+async def find_live_duplicate(s, pv: ParsedVacancy, *,
+                              ttl_days: int = 21) -> Vacancy | None:
+    """Живой дубликат (pending/approved) того же содержимого — чтобы
+    объяснить рекрутеру, ПОЧЕМУ вакансия не принята (B5): «уже опубликована
+    или ждёт модерации», а не безликое «уже отправлена ранее»."""
+    primary = pv.primary_contact
+    dedup_contact = (primary.value if primary and primary.is_personal else "")
+    fingerprint, dedup_key = compute_dedup_keys(
+        pv.title, pv.company, pv.description, dedup_contact)
+    ttl_border = utcnow() - timedelta(days=ttl_days)
+    dup_cond = Vacancy.fingerprint == fingerprint
+    if dedup_key:
+        dup_cond = dup_cond | (Vacancy.dedup_key == dedup_key)
+    return await s.scalar(select(Vacancy).where(
+        Vacancy.posted_at >= ttl_border, dup_cond,
+        Vacancy.status.in_(("pending", "approved"))).limit(1))
 
 
 async def get_vacancy(s, vacancy_id: int) -> Vacancy | None:
@@ -506,6 +583,22 @@ async def decide_vacancy(s, vacancy_id: int, approved: bool, admin_id: int,
     v.approved_at = utcnow() if approved else None
     v.decided_by = admin_id
     v.rejection_note = note[:250]
+    await s.flush()
+    return v
+
+
+async def restore_vacancy(s, vacancy_id: int) -> Vacancy | None:
+    """B7: вернуть автоскрытую вакансию в публикацию (hidden → approved).
+
+    approved_at НЕ меняем — повторной рассылки не будет (окно «свежих»
+    считается от него). Открытые репорты закрываются, чтобы порог
+    автоскрытия не сработал сразу снова. None — вакансии нет или она не в
+    статусе hidden."""
+    v = await s.get(Vacancy, vacancy_id)
+    if v is None or v.status != "hidden":
+        return None
+    v.status = "approved"
+    await close_vacancy_reports(s, vacancy_id)
     await s.flush()
     return v
 
@@ -653,12 +746,18 @@ async def add_resume_report(s, reporter_id: int, candidate_id: int,
     return rep
 
 
-async def unresolved_vacancy_reporters(s, vacancy_id: int) -> int:
-    """Сколько разных пользователей оставили нерешённые репорты."""
-    return int(await s.scalar(
-        select(func.count(func.distinct(VacancyReport.user_id))).where(
-            VacancyReport.vacancy_id == vacancy_id,
-            VacancyReport.resolved.is_(False))) or 0)
+async def unresolved_vacancy_reporters(s, vacancy_id: int,
+                                      *, ignore_user: int | None = None) -> int:
+    """Сколько разных пользователей оставили нерешённые репорты.
+
+    B7: жалобы автора самой вакансии (накрутка конкурентом в обе стороны)
+    не считаются — ignore_user."""
+    q = select(func.count(func.distinct(VacancyReport.user_id))).where(
+        VacancyReport.vacancy_id == vacancy_id,
+        VacancyReport.resolved.is_(False))
+    if ignore_user is not None:
+        q = q.where(VacancyReport.user_id != ignore_user)
+    return int(await s.scalar(q) or 0)
 
 
 async def close_vacancy_reports(s, vacancy_id: int) -> int:
@@ -728,6 +827,38 @@ async def sent_ids(s, user_id: int, vacancy_ids: list[int]) -> set[int]:
     q = select(SentVacancy.vacancy_id).where(
         SentVacancy.user_id == user_id, SentVacancy.vacancy_id.in_(vacancy_ids))
     return set(await s.scalars(q))
+
+
+async def sent_map(s, user_ids: list[int],
+                   vacancy_ids: list[int]) -> dict[int, set[int]]:
+    """Какие вакансии уже отправлены каким пользователям — ОДИН запрос
+    на пачку пользователей (B1: раньше по два запроса на каждого
+    кандидата каждую минуту)."""
+    out: dict[int, set[int]] = {uid: set() for uid in user_ids}
+    if not user_ids or not vacancy_ids:
+        return out
+    rows = (await s.execute(
+        select(SentVacancy.user_id, SentVacancy.vacancy_id).where(
+            SentVacancy.user_id.in_(user_ids),
+            SentVacancy.vacancy_id.in_(vacancy_ids)))).all()
+    for uid, vid in rows:
+        out.setdefault(uid, set()).add(vid)
+    return out
+
+
+async def instant_day_counts(s, user_ids: list[int],
+                             since: datetime) -> dict[int, int]:
+    """Сколько инстант-карточек ушло каждому пользователю с момента since —
+    один GROUP BY запрос на пачку (B1)."""
+    if not user_ids:
+        return {}
+    rows = (await s.execute(
+        select(SentVacancy.user_id, func.count())
+        .where(SentVacancy.user_id.in_(user_ids),
+               SentVacancy.via == "instant",
+               SentVacancy.sent_at >= since)
+        .group_by(SentVacancy.user_id))).all()
+    return {uid: int(cnt or 0) for uid, cnt in rows}
 
 
 async def add_sent(s, user_id: int, vacancy_id: int, via: str = "instant") -> None:

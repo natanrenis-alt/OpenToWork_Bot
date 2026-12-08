@@ -174,6 +174,15 @@ def report_action_kb(kind: str, report_id: int) -> InlineKeyboardMarkup:
     ])
 
 
+def autohide_kb(vacancy_id: int) -> InlineKeyboardMarkup:
+    """B7: кнопки на алерте об автоскрытии вакансии по жалобам — вернуть в
+    публикацию (rest:) или оставить скрытой (keep:)."""
+    return _kb([
+        [cb("↩️ Вернуть в публикацию", f"rest:{vacancy_id}")],
+        [cb("🗑 Оставить скрытой", f"keep:{vacancy_id}")],
+    ])
+
+
 def edit_profile_kb(has_cand: bool, has_rec: bool) -> InlineKeyboardMarkup:
     """Меню редактирования существующего профиля (без перезапуска визарда)."""
     rows = [[cb("👤 Профиль", "profile:view")]]
@@ -306,12 +315,18 @@ def search_filters_kb() -> InlineKeyboardMarkup:
     ])
 
 
-def pager_kb(prefix: str, offset: int, page_size: int, total: int) -> InlineKeyboardMarkup:
-    """Пагинация: prefix — 'vac'/'spg'/'fav' и т.п., offset — текущий сдвиг."""
+def pager_kb(prefix: str, offset: int, page_size: int, total: int,
+             *, next_offset: int | None = None) -> InlineKeyboardMarkup:
+    """Пагинация: prefix — 'vac'/'spg'/'fav' и т.п., offset — текущий сдвиг.
+
+    next_offset — куда ведёт «Ещё ›»: по умолчанию offset+page_size, но если
+    страница оказалась короче (B9: дневной лимит обрезал выдачу поиска),
+    следующий сдвиг = ровно на показанное, а не на целую страницу."""
     rows = []
     left = cb("‹ Назад", f"{prefix}:{max(0, offset - page_size)}") if offset > 0 else None
-    right = (cb("Ещё ›", f"{prefix}:{offset + page_size}")
-             if offset + page_size < total else None)
+    if next_offset is None:
+        next_offset = offset + page_size
+    right = cb("Ещё ›", f"{prefix}:{next_offset}") if next_offset < total else None
     if left or right:
         row = [b for b in (left, right) if b]
         rows.append(row)

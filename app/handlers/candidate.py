@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from aiogram import Bot, F, Router
+from aiogram import Bot, F, Router, html
 from aiogram.exceptions import TelegramForbiddenError
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
@@ -376,14 +376,25 @@ async def repv_reason(cb: CallbackQuery, ctx: Ctx, session):
         # с этого пользователя на эту вакансию уже есть нерешённый репорт
         await cb.answer(texts.REPORT_DUP, show_alert=True)
         return
-    # авто-скрытие: нерешённых жалоб от разных людей больше порога (0 — выкл)
+    # авто-скрытие: нерешённых жалоб от разных людей больше порога (0 — выкл);
+    # жалобы автора самой вакансии не считаются (B7)
     threshold = ctx.cfg.report_autohide_threshold
-    reporters = (await repo.unresolved_vacancy_reporters(session, vid)
-                 if threshold > 0 else 0)
+    reporters = (await repo.unresolved_vacancy_reporters(
+        session, vid, ignore_user=v.author_user_id) if threshold > 0 else 0)
     if threshold > 0 and reporters >= threshold:
-        v.status = "rejected"
+        v.status = "hidden"  # B7: не rejected — модератор может вернуть
         v.rejection_note = "авто: жалобы"
         await _alert_autohidden(ctx, vid, reporters, threshold)
+        # рекрутеру-автору — уведомление (не критично, если не дошло)
+        if v.author_user_id:
+            try:
+                await ctx.bot.send_message(
+                    v.author_user_id,
+                    texts.NOTIFY_VAC_AUTOHIDDEN.format(
+                        title=html.quote((v.title or "")[:80])),
+                    parse_mode="HTML")
+            except Exception as e:  # noqa: BLE001
+                log.debug("Уведомление о скрытии не дошлось автору: %s", e)
     likes, liked = await vacancy_like_state(session, vid, cb.from_user.id)
     try:
         await cb.message.edit_reply_markup(reply_markup=vacancy_full_kb(
@@ -393,7 +404,6 @@ async def repv_reason(cb: CallbackQuery, ctx: Ctx, session):
     await cb.answer(texts.REPORT_THANKS, show_alert=False)
     # алерт админу в предложку: id репорта + кнопки «скрыть/отклонить»
     try:
-        from aiogram import html
         await ctx.admin_bot.send_message(
             ctx.cfg.admin_chat_id,
             texts.ALERT_NEW_REPORT.format(
@@ -410,12 +420,16 @@ async def repv_reason(cb: CallbackQuery, ctx: Ctx, session):
 
 async def _alert_autohidden(ctx: Ctx, vacancy_id: int, reporters: int,
                             threshold: int) -> None:
-    """«Вакансия скрыта автоматически» — админу в предложку."""
+    """«Вакансия скрыта автоматически» — админу в предложку с кнопками
+    «вернуть в публикацию»/«оставить скрытой» (B7)."""
+    from app.keyboards import autohide_kb
+
     try:
         await ctx.admin_bot.send_message(
             ctx.cfg.admin_chat_id,
             texts.ALERT_AUTOHIDDEN.format(vid=vacancy_id, n=reporters,
                                           threshold=threshold),
-            parse_mode="HTML")
+            parse_mode="HTML",
+            reply_markup=autohide_kb(vacancy_id))
     except Exception as e:  # noqa: BLE001
         log.warning("Алерт об авто-скрытии не ушёл: %s", e)

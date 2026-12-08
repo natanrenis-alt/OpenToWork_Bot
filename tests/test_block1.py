@@ -365,7 +365,8 @@ class TestAutohide:
             await feed(env, upd(uid, callback_query=cbq(f"repv:{vid}:spam", uid)))
         async with env.sessions() as s:
             v = await repo.get_vacancy(s, vid)
-            assert v.status == "rejected"
+            # B7: автоскрытие ставит hidden (не rejected) — модератор может вернуть
+            assert v.status == "hidden"
             assert v.rejection_note == "авто: жалобы"
         assert "скрыта автоматически" in sent(env.admin_bot)
 

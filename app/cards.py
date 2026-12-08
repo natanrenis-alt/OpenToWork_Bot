@@ -19,6 +19,7 @@ from .roles import ROLES_BY_SLUG
 E = html_mod.escape
 
 CLASSIC_TEXT_LIMIT = 4096
+EXPANDABLE_MIN_CHARS = 300  # длиннее — сворачиваемая цитата (B10)
 _TAG_RE = re.compile(r"<[^>]+>")
 
 
@@ -32,18 +33,14 @@ def _fmt_date(dt: datetime | None) -> str:
     return dt.strftime("%d.%m.%Y")
 
 
-def _teaser(text: str, maxlen: int = 220) -> str:
-    text = (text or "").strip()
+def _body_html(text: str) -> str:
+    """Тело описания (B10): короткое — обычным текстом, длиннее 300
+    символов — одним <blockquote expandable> без дублирующего teaser'а."""
     if not text:
         return ""
-    first = text.split("\n\n", 1)[0].strip()
-    if len(first) <= maxlen:
-        return first
-    cut = first[:maxlen]
-    dot = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
-    if dot > maxlen // 2:
-        cut = cut[: dot + 1]
-    return cut.rstrip(" ,;:-") + "…"
+    if len(text) > EXPANDABLE_MIN_CHARS:
+        return f"<blockquote expandable>{E(text)}</blockquote>"
+    return E(text)
 
 
 def _desc(text: str, limit: int) -> str:
@@ -114,13 +111,7 @@ def _vacancy_impl(v: Vacancy, likes: int, desc_limit: int) -> str:
 
     full = _desc(v.description, desc_limit)
     if full:
-        teaser = _teaser(full)
-        esc = E(full)
-        if teaser and teaser != full and len(full) > len(teaser) + 80:
-            lines.append(E(teaser))
-            lines.append(f"<blockquote expandable>{esc}</blockquote>")
-        else:
-            lines.append(esc)
+        lines.append(_body_html(full))
 
     if v.contact_kind == "channel":
         lines.append(
@@ -173,13 +164,7 @@ def candidate_card_caption(c: CandidateProfile, likes: int = 0) -> str:
 
     about = _desc(c.about, 1200)
     if about:
-        teaser = _teaser(about)
-        esc = E(about)
-        if teaser and teaser != about and len(about) > len(teaser) + 80:
-            lines.append(E(teaser))
-            lines.append(f"<blockquote expandable>{esc}</blockquote>")
-        else:
-            lines.append(esc)
+        lines.append(_body_html(about))
 
     if c.links:
         lines.append(f"🔗 {E(c.links)}")

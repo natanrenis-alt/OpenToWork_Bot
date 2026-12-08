@@ -96,7 +96,7 @@ async def _notify_recruiter(ctx: Ctx, v: Vacancy, approved: bool,
 
 
 @router.callback_query(F.data.startswith("mod:"))
-async def moderate(cb: CallbackQuery, ctx: Ctx):
+async def moderate(cb: CallbackQuery, ctx: Ctx, state: FSMContext):
     if not _admin_only(ctx, cb.from_user.id):
         await cb.answer("Только для админа", show_alert=True)
         return
@@ -109,6 +109,25 @@ async def moderate(cb: CallbackQuery, ctx: Ctx):
             await cb.message.edit_reply_markup(
                 reply_markup=mod_reject_reasons_kb(vid))
         return
+    # B11: без ролей одобрять нельзя (MOD_REQUIRE_ROLES) — вакансия без
+    # ролей видна только кандидатам с «Все вакансии» и фактически теряется
+    if verdict == "ok" and ctx.cfg.mod_require_roles:
+        async with ctx.sessions() as s:
+            v = await repo.get_vacancy(s, vid)
+            roles_empty = v is None or not (v.roles or [])
+        if roles_empty:
+            if v is None:
+                await cb.answer("Уже решена ранее", show_alert=False)
+                return
+            await cb.answer("Сначала проставьте роли 🎭", show_alert=True)
+            await state.update_data({f"mr_sel:{vid}": []})
+            with contextlib.suppress(Exception):
+                await cb.message.answer(
+                    f"🎭 <b>Роли вакансии #{vid}</b>\n\n"
+                    "Вакансия без ролей видна только кандидатам с «Все "
+                    "вакансии» — проставьте хотя бы одну.",
+                    reply_markup=moderation_roles_kb(vid, 0, set()))
+            return
     async with ctx.sessions() as s:
         v = await repo.decide_vacancy(s, vid, verdict == "ok", cb.from_user.id)
         if v is None:
@@ -224,7 +243,8 @@ async def moderation_role_page(cb: CallbackQuery, ctx: Ctx, state: FSMContext):
 @router.callback_query(F.data.startswith("mrd:"))
 async def moderation_roles_done(cb: CallbackQuery, ctx: Ctx, state: FSMContext):
     """«Готово»: вакансия получает выбранные роли, клавиатура карточки
-    возвращается (C3.2)."""
+    возвращается (C3.2). B11: ролей по-прежнему нет — предупреждение
+    повторяется, клавиатура выбора ролей остаётся."""
     if not _admin_only(ctx, cb.from_user.id):
         await cb.answer("Только для админа", show_alert=True)
         return
@@ -239,6 +259,9 @@ async def moderation_roles_done(cb: CallbackQuery, ctx: Ctx, state: FSMContext):
         v.roles = [r for r in sel if r in ROLES_BY_SLUG]
         await s.commit()
     await state.update_data({f"mr_sel:{vid}": None})
+    if not v.roles and ctx.cfg.mod_require_roles:
+        await cb.answer("Сначала проставьте роли 🎭", show_alert=True)
+        return  # клавиатура ролей остаётся на месте
     await cb.answer("Роли обновлены")
     with contextlib.suppress(Exception):
         await cb.message.edit_text(
@@ -295,6 +318,43 @@ async def vacancy_report_action(cb: CallbackQuery, ctx: Ctx):
         await cb.message.edit_reply_markup(reply_markup=None)
 
 
+@router.callback_query(F.data.startswith("rest:"))
+async def restore_hidden_vacancy(cb: CallbackQuery, ctx: Ctx):
+    """B7: «Вернуть в публикацию» на алерте об автоскрытии — hidden →
+    approved (без повторной рассылки: approved_at не меняется)."""
+    if not _admin_only(ctx, cb.from_user.id):
+        await cb.answer("Только для админа", show_alert=True)
+        return
+    vid = int(cb.data.split(":")[1])
+    async with ctx.sessions() as s:
+        v = await repo.restore_vacancy(s, vid)
+        if v is None:
+            await cb.answer("Вакансия не найдена или не скрыта", show_alert=True)
+            return
+        await s.commit()
+    await cb.answer("Вакансия возвращена")
+    with contextlib.suppress(Exception):
+        await cb.message.edit_reply_markup(reply_markup=None)
+    with contextlib.suppress(Exception):
+        await cb.message.reply(
+            f"✅ Вакансия #{vid} снова в публикации — репорты по ней закрыты.")
+
+
+@router.callback_query(F.data.startswith("keep:"))
+async def keep_hidden_vacancy(cb: CallbackQuery, ctx: Ctx):
+    """B7: «Оставить скрытой» — репорты закрываются, кнопки убираются."""
+    if not _admin_only(ctx, cb.from_user.id):
+        await cb.answer("Только для админа", show_alert=True)
+        return
+    vid = int(cb.data.split(":")[1])
+    async with ctx.sessions() as s:
+        closed = await repo.close_vacancy_reports(s, vid)
+        await s.commit()
+    await cb.answer(f"Оставлена скрытой, репортов закрыто: {closed}")
+    with contextlib.suppress(Exception):
+        await cb.message.edit_reply_markup(reply_markup=None)
+
+
 @router.callback_query(F.data.startswith("rpr:"))
 async def resume_report_action(cb: CallbackQuery, ctx: Ctx):
     """Кнопки на алерте репорта анкеты: скрыть анкету / отклонить жалобу."""
@@ -329,14 +389,24 @@ async def resume_report_action(cb: CallbackQuery, ctx: Ctx):
         await cb.message.edit_reply_markup(reply_markup=None)
 
 
-def _moderation_extra(v) -> str:
+def _moderation_extra(v, author_username: str = "") -> str:
     """Строка источника под карточкой: считается заранее, чтобы вместе
-    с карточкой гарантированно влезть в лимит сообщения."""
+    с карточкой гарантированно влезть в лимит сообщения.
+
+    B6: если контакт вакансии не совпадает с username автора — предупреждение
+    (рекрутер может указать чужой @username, модератор этого не видел)."""
     from html import escape as url_escape
 
     bits = [f"📦 Источник: <b>{html.quote(v.source)}</b>"]
     if v.author_user_id:
         bits.append(f"рекрутер <code>{v.author_user_id}</code>")
+        a = (author_username or "").strip().lstrip("@").lower()
+        c = (v.contact_value or "").strip().lstrip("@").lower()
+        if a != c:
+            who = (author_username or "").strip().lstrip("@") or "нет"
+            bits.append(
+                f"⚠️ контакт @{html.quote((v.contact_value or '').lstrip('@'))} "
+                f"≠ username автора @{html.quote(who)}")
     role_titles = [ROLES_BY_SLUG[r].title for r in (v.roles or []) if r in ROLES_BY_SLUG]
     if role_titles:
         bits.append("роли: " + html.quote(", ".join(role_titles[:4])))
@@ -350,9 +420,9 @@ def _moderation_extra(v) -> str:
     return "\n\n" + " · ".join(bits)
 
 
-async def render_moderation_card(v) -> str:
+async def render_moderation_card(v, author_username: str = "") -> str:
     """Карточка для предложки: вакансия (ужатая под лимит минус строка
     источника) + бейдж источника, ролей и ссылки на оригинал."""
-    extra = _moderation_extra(v)
+    extra = _moderation_extra(v, author_username)
     base = vacancy_card_html(v, 0, max_len=4096 - len(extra) - 20)
     return base + extra

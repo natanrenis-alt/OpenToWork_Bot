@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import zlib
+import uuid
 
 from aiogram import F, Router, html
 from aiogram.filters import Command
@@ -19,7 +19,7 @@ from app.keyboards import (
     REPORT_REASONS, format_kb, pager_kb, report_action_kb, report_reasons_kb,
     search_filters_kb, skip_kb, vac_level_kb, vac_mode_kb, vac_preview_kb,
 )
-from app.keyboards import _kb, cb as cbb
+from app.keyboards import _kb, cb as cbb, url as urlb
 from app.models import utcnow
 from app.parsing import TGContact, normalize_tg_contact
 from app.roles import ROLES_BY_SLUG
@@ -249,11 +249,14 @@ QUICK_TEXT_MIN = 100
 
 def _quick_pv(data: dict, user_id: int):
     """Собрать ParsedVacancy из вставленного текста (+оверрайды заголовка
-    и контакта из FSM)."""
+    и контакта из FSM).
+
+    B5: external_id — uuid4, а не crc32 текста (28 бит, коллизии):
+    исправленная после отказа вакансия больше не получает тот же id."""
     text = data.get("v_fulltext", "")
-    digest = zlib.crc32(text.encode("utf-8")) & 0xFFFFFFF
-    pv = parse_vacancy_text(text, source="recruiter",
-                            external_id=f"recruiter:{user_id}:{digest:08x}")
+    pv = parse_vacancy_text(
+        text, source="recruiter",
+        external_id=f"recruiter:{user_id}:{uuid.uuid4().hex[:16]}")
     if data.get("v_title"):
         pv.title = data["v_title"][:200]
     if data.get("v_contact"):
@@ -346,13 +349,12 @@ async def vac_preview_action(cb: CallbackQuery, state: FSMContext, session,
     data = await state.get_data()
     pv = _quick_pv(data, cb.from_user.id)
     v = await repo.insert_parsed_vacancy(
-        session, pv, ttl_days=ctx.cfg.vacancy_ttl_days)
+        session, pv, ttl_days=ctx.cfg.vacancy_ttl_days,
+        author_user_id=cb.from_user.id)
     if v:
-        v.author_user_id = cb.from_user.id
-        await session.flush()
         await cb.message.answer(texts.VAC_SUBMITTED)
     else:
-        await cb.message.answer("Такая вакансия уже отправлена ранее.")
+        await _answer_duplicate(cb.message, session, ctx, pv)
     await state.clear()
 
 
@@ -547,9 +549,8 @@ async def _submit_vacancy(m: Message, session, ctx: Ctx, user_id: int, data: dic
     """Сборка вакансии рекрутера и постановка в очередь модерации.
 
     Вакансии рекрутеров всегда идут в модерацию (без автоодобрения):
-    контакт и содержимое проверяет админ."""
-    digest = zlib.crc32(
-        f"{data.get('v_title', '')}{data.get('v_desc', '')}".encode("utf-8")) & 0xFFFFFFF
+    контакт и содержимое проверяет админ. B5: external_id — uuid4, чтобы
+    исправленная версия после отказа/закрытия не считалась дублем."""
     body = data.get("v_desc", "")
     title = data.get("v_title", "")
     lines = [title]
@@ -567,7 +568,7 @@ async def _submit_vacancy(m: Message, session, ctx: Ctx, user_id: int, data: dic
     pv = parse_vacancy_text(
         "\n".join(lines),
         source="recruiter",
-        external_id=f"recruiter:{user_id}:{digest:08x}",
+        external_id=f"recruiter:{user_id}:{uuid.uuid4().hex[:16]}",
     )
     pv.title = title
     if data.get("v_company"):
@@ -583,11 +584,22 @@ async def _submit_vacancy(m: Message, session, ctx: Ctx, user_id: int, data: dic
                               f"@{contact_username}",
                               f"https://t.me/{contact_username}")]
     v = await repo.insert_parsed_vacancy(
-        session, pv, ttl_days=ctx.cfg.vacancy_ttl_days)
+        session, pv, ttl_days=ctx.cfg.vacancy_ttl_days,
+        author_user_id=user_id)
     if v:
-        v.author_user_id = user_id
-        await session.flush()
         await m.answer(texts.VAC_SUBMITTED)
+    else:
+        await _answer_duplicate(m, session, ctx, pv)
+
+
+async def _answer_duplicate(m: Message, session, ctx: Ctx, pv) -> None:
+    """B5: объяснить рекрутеру, почему вакансия не принята. Живой дубликат
+    (pending/approved того же содержимого) — «уже опубликована или ждёт
+    модерации», прочее (например, чужая отклонённая) — прежний текст."""
+    live = await repo.find_live_duplicate(
+        session, pv, ttl_days=ctx.cfg.vacancy_ttl_days)
+    if live is not None:
+        await m.answer(texts.VAC_DUP_LIVE)
     else:
         await m.answer("Такая вакансия уже отправлена ранее.")
 
@@ -601,6 +613,7 @@ _VAC_STATUS = {
     "approved": "✅ опубликована",
     "rejected": "❌ отклонена",
     "closed": "🛑 снята с публикации",
+    "hidden": "🚫 скрыта по жалобам",
 }
 
 
@@ -842,7 +855,7 @@ async def _run_search(m: Message, ctx: Ctx, session, state: FSMContext,
         level=data.get("f_level", ""),
         country=data.get("f_country", ""),
         only_photo=data.get("f_photo", False),
-        limit=100)
+        limit=ctx.cfg.search_max_results)
     if not cands:
         await m.answer(texts.SEARCH_EMPTY)
         return
@@ -893,10 +906,15 @@ async def _show_search_page(m: Message, ctx: Ctx, session, user_id: int,
             await asyncio.sleep(ctx.cfg.send_delay)
     if shown and not ctx.cfg.is_admin(user_id):
         await repo.bump_search_counter(session, user_id, shown)
-    if offset + ctx.cfg.search_page_size < total:
+    # B9: сдвигаем ровно на показанное — дневной лимит мог обрезать страницу,
+    # и += page_size терял бы часть результатов навсегда
+    new_offset = offset + shown
+    await state.update_data(offset=new_offset)
+    if new_offset < total:
         await m.answer(
             f"Найдено анкет: {total}",
-            reply_markup=pager_kb("spg", offset, ctx.cfg.search_page_size, total))
+            reply_markup=pager_kb("spg", offset, ctx.cfg.search_page_size,
+                                  total, next_offset=new_offset))
     else:
         await m.answer(f"Найдено анкет: {total} — это всё. /search — новый поиск.")
 
@@ -983,20 +1001,63 @@ async def like_resume(cb: CallbackQuery, ctx: Ctx, session):
         return
     liked, count = await repo.toggle_resume_like(session, cb.from_user.id, cid)
     if liked:
-        # уведомление кандидату: «ваш профиль лайкнули»
-        rec = await repo.get_recruiter(session, cb.from_user.id)
-        who = (rec.display_name if rec and rec.display_name
-               else (cb.from_user.first_name or "Рекрутер"))
-        company = f" ({rec.company})" if rec and rec.company else ""
-        try:
-            await ctx.bot.send_message(
-                cid, texts.NOTIFY_RESUME_LIKE.format(
-                    who=html.quote(who), company=html.quote(company)),
-                parse_mode="HTML")
-        except Exception as e:  # noqa: BLE001 — кандидат мог заблокировать бота
-            log.debug("Уведомление о лайке не дошло: %s", e)
+        await _notify_candidate_of_like(cb, ctx, session, cid)
     await cb.answer(f"❤️ {count}" if liked else "💔 Убрано из избранного")
     await _edit_resume_kb(cb, ctx, session, cid, count, liked)
+
+
+def _rlike_day_key(recruiter_id: int) -> str:
+    """Ключ дневного счётчика уведомлений рекрутера (дата по МСК)."""
+    from app.repo import _msk_date
+
+    return f"rlike_n:{recruiter_id}:{_msk_date()}"
+
+
+async def _notify_candidate_of_like(cb: CallbackQuery, ctx: Ctx, session,
+                                    cid: int) -> None:
+    """Уведомление кандидату о лайке — ОДИН раз на пару рекрутер-кандидат
+    (B2: снять и поставить лайк заново не повторяет уведомление; KV-ключ
+    rlike_notified:<rid>:<cid>). Плюс дневной лимит RESUME_LIKE_NOTIFY_PER_DAY
+    на рекрутера (админ без лимита): сверх лимита лайк ставится, уведомления
+    нет. В уведомлении — кнопка «Написать рекрутеру» (если контакт
+    распознан) и строка с компанией."""
+    rid = cb.from_user.id
+    once_key = f"rlike_notified:{rid}:{cid}"
+    if await repo.kv_get(session, once_key):
+        return
+    is_admin = ctx.cfg.is_admin(rid)
+    if not is_admin:
+        raw = await repo.kv_get(session, _rlike_day_key(rid))
+        sent_today = int(raw) if raw and raw.isdigit() else 0
+        if sent_today >= ctx.cfg.resume_like_notify_per_day:
+            return  # лимит исчерпан: лайк сохранён, уведомление — нет
+    rec = await repo.get_recruiter(session, rid)
+    who = (rec.display_name if rec and rec.display_name
+           else (cb.from_user.first_name or "Рекрутер"))
+    company_line = ("\n🏢 Компания: " + html.quote(rec.company)
+                    if rec and rec.company else "")
+    contact_url = ""
+    if rec and rec.contact:
+        normalized = normalize_tg_contact(rec.contact)
+        if normalized:
+            contact_url = normalized[1]
+    kb = None
+    if contact_url:
+        kb = _kb([[urlb("✉️ Написать рекрутеру", contact_url, style="primary")]])
+    try:
+        await ctx.bot.send_message(
+            cid, texts.NOTIFY_RESUME_LIKE.format(
+                who=html.quote(who), company_line=company_line),
+            parse_mode="HTML", reply_markup=kb)
+    except Exception as e:  # noqa: BLE001 — кандидат мог заблокировать бота
+        log.debug("Уведомление о лайке не дошло: %s", e)
+        return
+    # счётчики двигаем только после успешной отправки
+    if not is_admin:
+        raw = await repo.kv_get(session, _rlike_day_key(rid))
+        sent_today = int(raw) if raw and raw.isdigit() else 0
+        await repo.kv_set(session, _rlike_day_key(rid), str(sent_today + 1))
+    await repo.kv_set(session, once_key, "1")
 
 
 @router.callback_query(F.data.startswith("cv:"))
@@ -1076,14 +1137,13 @@ async def _edit_resume_kb(cb: CallbackQuery, ctx: Ctx, session, cid: int,
     from app.distribution import ensure_blobs
     from app.keyboards import candidate_actions_kb
     await ensure_blobs(session, cand, "cv_blob")
-    contact_url = ""
-    if cand.contact.startswith("@"):
-        contact_url = f"https://t.me/{cand.contact.lstrip('@')}"
-    elif cand.contact.startswith("http"):
-        contact_url = cand.contact
+    # B4: контакт — по актуальному username из Telegram (или tg://user?id)
+    user = await repo.get_user(session, cid)
+    contact_url = repo.candidate_contact_url(cand, user)
     has_cv = bool(cand.cv_blob or cand.cv_file_id)
     try:
         await cb.message.edit_reply_markup(reply_markup=candidate_actions_kb(
-            cid, contact_url, likes, liked, has_cv))
+            cid, contact_url, likes, liked, has_cv,
+            has_video=bool(cand.video_file_id)))
     except Exception:  # noqa: BLE001
         pass

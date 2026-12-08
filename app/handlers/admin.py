@@ -388,7 +388,10 @@ async def cmd_resolve_r(m: Message, ctx: Ctx, session):
 
 @router.message(Command("ban"))
 async def cmd_ban(m: Message, ctx: Ctx, session):
-    """Настоящий бан (P0-4): пользователь вообще не обслуживается ботом."""
+    """Настоящий бан (P0-4): пользователь вообще не обслуживается ботом.
+
+    B8: при бане закрываются его pending/approved вакансии и деактивируются
+    профили кандидата/рекрутера."""
     if not is_admin(ctx.cfg, m.from_user.id):
         return
     parts = (m.text or "").split()
@@ -399,10 +402,12 @@ async def cmd_ban(m: Message, ctx: Ctx, session):
     if ctx.cfg.is_admin(uid):
         await m.answer("Админа забанить нельзя.")
         return
-    if await repo.set_banned(session, uid, True):
-        await m.answer(f"🚫 Пользователь {uid} забанен — бот его больше не обслуживает.")
-    else:
+    closed = await repo.set_banned(session, uid, True)
+    if closed is None:
         await m.answer(f"Пользователя {uid} нет в базе.")
+    else:
+        await m.answer(f"🚫 Пользователь {uid} забанен — бот его больше не "
+                       f"обслуживает. Закрыто вакансий: {closed}.")
 
 
 @router.message(Command("unban"))
@@ -414,7 +419,10 @@ async def cmd_unban(m: Message, ctx: Ctx, session):
         await m.answer("Формат: /unban &lt;telegram_id&gt;")
         return
     uid = int(parts[1].lstrip("@"))
-    if await repo.set_banned(session, uid, False):
-        await m.answer(f"✅ Пользователь {uid} разбанен.")
-    else:
+    res = await repo.set_banned(session, uid, False)
+    if res is None:
         await m.answer(f"Пользователя {uid} нет в базе.")
+    else:
+        # B8: профили и вакансии не восстанавливаем — включаются вручную
+        await m.answer(f"✅ Пользователь {uid} разбанен. Профили и вакансии "
+                       "не восстанавливаются — включите их вручную.")
