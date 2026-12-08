@@ -109,4 +109,4 @@ class TestBotCommands:
         assert len(calls) == 1
         assert [c.command for c in calls[0].commands] == [
             c for c, _ in BOT_COMMANDS]
-        assert len(BOT_COMMANDS) == 8
+        assert len(BOT_COMMANDS) == 9  # /profile добавлен (B1)

@@ -20,9 +20,10 @@ from app.fsm_storage import bind_session, unbind_session
 from app.gate import Gate
 from app.handlers import filters
 from app.keyboards import (
-    edit_profile_kb, freq_kb, gate_kb, levels_kb, main_menu_kb, roles_kb,
-    role_choice_kb, settings_kb, verify_retry_kb,
+    confirm_delete_kb, freq_kb, gate_kb, levels_kb, main_menu_kb,
+    profile_edit_kb, roles_kb, role_choice_kb, settings_kb, verify_retry_kb,
 )
+from app.parsing import normalize_tg_contact
 from app.verification import COOLDOWN_SEC, MAX_ATTEMPTS, MathTask, check_answer, make_task
 
 log = logging.getLogger("otw.common")
@@ -32,6 +33,16 @@ router = Router(name="common")
 
 class Verify(StatesGroup):
     waiting_answer = State()
+
+
+class CandEdit(StatesGroup):
+    """Редактирование одного поля профиля кандидата (B1.3)."""
+    value = State()
+
+
+class RecEdit(StatesGroup):
+    """Редактирование одного поля профиля рекрутера (B1.3)."""
+    value = State()
 
 
 def lock_minutes(left: int) -> int:
@@ -329,30 +340,38 @@ async def role_pick(cb: CallbackQuery, state: FSMContext, ctx: Ctx, session):
     from app.handlers.recruiter import RecW
 
     await cb.answer()
-    has_cand = await repo.get_candidate(session, cb.from_user.id) is not None
-    has_rec = await repo.get_recruiter(session, cb.from_user.id) is not None
+    cand = await repo.get_candidate(session, cb.from_user.id)
+    rec = await repo.get_recruiter(session, cb.from_user.id)
+    has_cand, has_rec = cand is not None, rec is not None
 
-    # существующие профили не перезаписываем: визард затирает фото/CV/ссылки
+    # существующие профили не перезаписываем: визард затирает фото/CV/ссылки.
+    # Вместо него — меню редактирования отдельных полей (B1)
     if cb.data == "role:cand":
         if has_cand:
-            await cb.message.answer(texts.PROFILE_EXISTS_CAND,
-                                    reply_markup=edit_profile_kb(True, has_rec))
+            await cb.message.answer(
+                texts.PROFILE_EXISTS_CAND,
+                reply_markup=profile_edit_kb(
+                    True, has_rec,
+                    has_contact=bool((cand.contact or "").strip())))
             return
         await state.set_state(CandW.name)
         await cb.message.answer(texts.CAND_NAME)
         return
     if cb.data == "role:rec":
         if has_rec:
-            await cb.message.answer(texts.PROFILE_EXISTS_REC,
-                                    reply_markup=edit_profile_kb(has_cand, True))
+            await cb.message.answer(
+                texts.PROFILE_EXISTS_REC,
+                reply_markup=profile_edit_kb(has_cand, True))
             return
         await state.set_state(RecW.name)
         await cb.message.answer(texts.REC_NAME)
         return
     # role:both — визарды только для отсутствующих профилей
     if has_cand and has_rec:
-        await cb.message.answer(texts.PROFILE_EXISTS_BOTH,
-                                reply_markup=edit_profile_kb(True, True))
+        await cb.message.answer(
+            texts.PROFILE_EXISTS_BOTH,
+            reply_markup=profile_edit_kb(
+                True, True, has_contact=bool((cand.contact or "").strip())))
         return
     if has_cand:
         # кандидат есть — сразу недостающий профиль рекрутера
@@ -374,23 +393,320 @@ async def role_switch(cb: CallbackQuery, session):
 # ---------------------------------------------------------------- профиль / настройки
 
 
-@router.callback_query(F.data == "profile:view")
-async def profile_view(cb: CallbackQuery, ctx: Ctx, session, state: FSMContext):
-    await cb.answer()
-    cand = await repo.get_candidate(session, cb.from_user.id)
-    rec = await repo.get_recruiter(session, cb.from_user.id)
+async def show_profile(m_or_cb, ctx: Ctx, session, state: FSMContext,
+                       user) -> None:
+    """Карточки профилей + меню редактирования (B1.1: /profile и profile:view).
+
+    Кандидату без контакта — предупреждение (B4): рекрутеры смогут только
+    поставить лайк.
+    """
+    m = m_or_cb.message if isinstance(m_or_cb, CallbackQuery) else m_or_cb
+    cand = await repo.get_candidate(session, user.id)
+    rec = await repo.get_recruiter(session, user.id)
+    if not cand and not rec:
+        await m.answer(texts.ROLE_CHOICE, reply_markup=role_choice_kb())
+        return
     if cand:
-        await send_candidate_card(ctx.bot, session, cb.from_user.id, cand,
-                                  cb.from_user.id, self_view=True)
+        await send_candidate_card(ctx.bot, session, user.id, cand,
+                                  user.id, self_view=True)
+        if not (cand.contact or "").strip():
+            await m.answer(texts.PROFILE_NO_CONTACT_WARN)
     if rec:
         who = f"{rec.display_name}"
         if rec.company:
             who += f" · {rec.company}"
-        await cb.message.answer(
+        await m.answer(
             f"🧑‍💼 <b>Ваш профиль рекрутера</b>\n\n{who}\n"
             f"Контакт: {rec.contact}")
-    if not cand and not rec:
-        await cb.message.answer(texts.ROLE_CHOICE, reply_markup=role_choice_kb())
+    await m.answer(
+        texts.PROFILE_TITLE,
+        reply_markup=profile_edit_kb(
+            has_cand=bool(cand), has_rec=bool(rec),
+            has_contact=bool(cand and (cand.contact or "").strip())))
+
+
+@router.message(Command("profile"))
+async def cmd_profile(m: Message, ctx: Ctx, session, state: FSMContext):
+    await show_profile(m, ctx, session, state, m.from_user)
+
+
+@router.callback_query(F.data == "profile:view")
+async def profile_view(cb: CallbackQuery, ctx: Ctx, session, state: FSMContext):
+    await cb.answer()
+    await show_profile(cb, ctx, session, state, cb.from_user)
+
+
+# --- редактирование полей (B1) ---
+
+_CAND_FIELDS = {"name", "title", "about", "cv", "links", "media",
+                "country", "contact"}
+_REC_FIELDS = {"name", "company", "about", "contact"}
+
+
+@router.callback_query(CandEdit.value, F.data == "pe:c:contact_tg")
+async def pe_cand_contact_tg(cb: CallbackQuery, state: FSMContext, session,
+                             ctx: Ctx):
+    """«Взять из Telegram»: подставить @username пользователя (B1.5).
+
+    Зарегистрирован ДО общего pe:c:* — иначе его съедает startswith-фильтр.
+    """
+    await cb.answer()
+    username = cb.from_user.username or ""
+    if not username:
+        await cb.message.answer(texts.PROFILE_NO_TG_USERNAME)
+        return
+    cand = await repo.get_candidate(session, cb.from_user.id)
+    if cand:
+        cand.contact = f"@{username}"
+    await state.clear()
+    await cb.message.answer("✅ Контакт обновлён.")
+    await show_profile(cb, ctx, session, state, cb.from_user)
+
+
+@router.callback_query(F.data.startswith("pe:c:"))
+async def pe_candidate(cb: CallbackQuery, state: FSMContext, session,
+                       ctx: Ctx, dbuser):
+    """Кнопка поля профиля кандидата: pe:c:<field> | pe:c:delete | ..."""
+    field = cb.data.split(":", 2)[2]
+    if field == "delete":
+        await cb.answer()
+        await cb.message.answer(texts.PROFILE_DELETE_CONFIRM,
+                                reply_markup=confirm_delete_kb("c"))
+        return
+    if field == "delete_ok":
+        await cb.answer()
+        await repo.delete_candidate(session, cb.from_user.id)
+        await cb.message.answer(texts.PROFILE_DELETED_CAND)
+        await show_main_menu(cb.message, state, ctx, dbuser, session,
+                             greeting=False)
+        return
+    if field not in _CAND_FIELDS:
+        await cb.answer()
+        return
+    cand = await repo.get_candidate(session, cb.from_user.id)
+    if cand is None:
+        await cb.answer("Профиль кандидата не найден", show_alert=True)
+        return
+    await cb.answer()
+    await state.set_state(CandEdit.value)
+    await state.update_data(edit_field=field)
+    ask = texts.PROFILE_EDIT_ASK_CANDIDATE[field]
+    kb = None
+    if field == "contact":
+        # B1.5: контакт можно взять из Telegram одной кнопкой
+        from app.keyboards import _kb, cb as _cbb
+        kb = _kb([[_cbb(texts.TAKE_FROM_TELEGRAM_BTN, "pe:c:contact_tg")]])
+    await cb.message.answer(ask, reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("pe:r:"))
+async def pe_recruiter(cb: CallbackQuery, state: FSMContext, session,
+                       ctx: Ctx, dbuser):
+    """Кнопка поля профиля рекрутера: pe:r:<field> | pe:r:delete | ..."""
+    field = cb.data.split(":", 2)[2]
+    if field == "delete":
+        await cb.answer()
+        await cb.message.answer(texts.PROFILE_DELETE_CONFIRM,
+                                reply_markup=confirm_delete_kb("r"))
+        return
+    if field == "delete_ok":
+        await cb.answer()
+        await repo.delete_recruiter(session, cb.from_user.id)
+        await cb.message.answer(texts.PROFILE_DELETED_REC)
+        await show_main_menu(cb.message, state, ctx, dbuser, session,
+                             greeting=False)
+        return
+    if field not in _REC_FIELDS:
+        await cb.answer()
+        return
+    rec = await repo.get_recruiter(session, cb.from_user.id)
+    if rec is None:
+        await cb.answer("Профиль рекрутера не найден", show_alert=True)
+        return
+    await cb.answer()
+    await state.set_state(RecEdit.value)
+    await state.update_data(edit_field=field)
+    await cb.message.answer(texts.PROFILE_EDIT_ASK_RECRUITER[field])
+
+
+@router.callback_query(F.data == "pe:cancel")
+async def pe_cancel(cb: CallbackQuery, state: FSMContext):
+    await cb.answer()
+    await state.clear()
+    await cb.message.answer(texts.CANCELLED)
+
+
+# --- приём нового значения поля (B1.4) ---
+
+# поле FSM → колонка CandidateProfile (name ≠ display_name!)
+_CAND_COL = {"name": "display_name", "title": "title", "about": "about",
+             "links": "links", "country": "country"}
+_CAND_TEXT_MAX = {"name": 120, "title": 120, "about": 4000,
+                  "links": 500, "country": 60}
+
+
+async def _show_updated_profile(m: Message, ctx: Ctx, session,
+                                state: FSMContext, user) -> None:
+    await state.clear()
+    await m.answer("✅ Сохранено. Обновлённая карточка:")
+    await show_profile(m, ctx, session, state, user)
+
+
+@router.message(CandEdit.value, filters.TEXT_OR_SKIP)
+async def cand_edit_value(m: Message, state: FSMContext, ctx: Ctx, session):
+    """Новое значение текстового поля профиля кандидата."""
+    from app.handlers.candidate import ABOUT_MIN_CHARS
+
+    data = await state.get_data()
+    field = data.get("edit_field", "")
+    text = (m.text or "").strip()
+    skipped = text.startswith("/skip")
+    cand = await repo.get_candidate(session, m.from_user.id)
+    if cand is None:
+        await state.clear()
+        await m.answer(texts.PROFILE_NO_PROFILES)
+        return
+    if field == "about":
+        if skipped or len(text) < ABOUT_MIN_CHARS:
+            await m.answer(
+                f"Слишком коротко: {len(text)} символов из {ABOUT_MIN_CHARS}. "
+                "Расскажите чуть подробнее — опыт, стек, чего хотите.")
+            return
+        cand.about = text[:_CAND_TEXT_MAX["about"]]
+    elif field == "contact":
+        if skipped:
+            await m.answer(texts.CONTACT_INVALID)
+            return
+        normalized = normalize_tg_contact(text)
+        if normalized is None:
+            await m.answer(texts.CONTACT_INVALID)
+            return
+        cand.contact = f"@{normalized[0]}"[:120]
+    elif field in ("links",):
+        cand.links = "" if skipped else text[:_CAND_TEXT_MAX["links"]]
+    elif field == "cv":
+        if not skipped:
+            await m.answer(texts.CAND_CV_INVALID)
+            return
+        # /skip убирает CV из профиля
+        cand.cv_blob = None
+        cand.cv_file_id = ""
+        cand.cv_file_name = ""
+    elif field == "media":
+        if not skipped:
+            await m.answer(texts.NEED_PHOTO)
+            return
+        # /skip убирает фото и видео
+        cand.photo_blob = None
+        cand.photo_file_id = ""
+        cand.video_file_id = ""
+    elif field in _CAND_TEXT_MAX:
+        if skipped or not text:
+            await m.answer(texts.NEED_TEXT)
+            return
+        setattr(cand, _CAND_COL[field], text[:_CAND_TEXT_MAX[field]])
+    else:
+        await state.clear()
+        return
+    await _show_updated_profile(m, ctx, session, state, m.from_user)
+
+
+@router.message(CandEdit.value, F.document)
+async def cand_edit_cv(m: Message, state: FSMContext, ctx: Ctx, session):
+    """Новое CV: только документ допустимого формата (валидация как в визарде)."""
+    from pathlib import PurePosixPath
+
+    from app.handlers.candidate import CV_EXTENSIONS, _download
+
+    data = await state.get_data()
+    if data.get("edit_field") != "cv":
+        await m.answer(texts.NEED_TEXT)
+        return
+    cand = await repo.get_candidate(session, m.from_user.id)
+    if cand is None:
+        await state.clear()
+        return
+    name = (m.document.file_name or "").lower()
+    ext = PurePosixPath(name).suffix
+    if ext not in CV_EXTENSIONS:
+        await m.answer(texts.CAND_CV_BAD_FORMAT)
+        return
+    blob = await _download(ctx.bot, m.document.file_id)
+    cand.cv_blob = blob  # None при сбое скачивания — file_id всё равно есть
+    cand.cv_file_id = m.document.file_id
+    cand.cv_file_name = (m.document.file_name or "cv.pdf")[:250]
+    await _show_updated_profile(m, ctx, session, state, m.from_user)
+
+
+@router.message(CandEdit.value, F.photo | F.video)
+async def cand_edit_media(m: Message, state: FSMContext, ctx: Ctx, session):
+    """Новое фото или видео профиля (как в визарде)."""
+    from app.handlers.candidate import _download
+
+    data = await state.get_data()
+    if data.get("edit_field") != "media":
+        await m.answer(texts.NEED_TEXT)
+        return
+    cand = await repo.get_candidate(session, m.from_user.id)
+    if cand is None:
+        await state.clear()
+        return
+    if m.photo:
+        cand.photo_file_id = m.photo[-1].file_id
+        cand.photo_blob = await _download(ctx.bot, cand.photo_file_id)
+    else:
+        cand.video_file_id = m.video.file_id
+    await _show_updated_profile(m, ctx, session, state, m.from_user)
+
+
+@router.message(CandEdit.value)
+async def cand_edit_invalid(m: Message):
+    await m.answer(texts.NEED_TEXT)
+
+
+@router.message(RecEdit.value, filters.TEXT_OR_SKIP)
+async def rec_edit_value(m: Message, state: FSMContext, ctx: Ctx, session):
+    """Новое значение поля профиля рекрутера."""
+    data = await state.get_data()
+    field = data.get("edit_field", "")
+    text = (m.text or "").strip()
+    skipped = text.startswith("/skip")
+    rec = await repo.get_recruiter(session, m.from_user.id)
+    if rec is None:
+        await state.clear()
+        await m.answer(texts.PROFILE_NO_PROFILES)
+        return
+    if field == "contact":
+        if skipped:
+            await m.answer(texts.CONTACT_INVALID)
+            return
+        normalized = normalize_tg_contact(text)
+        if normalized is None:
+            await m.answer(texts.CONTACT_INVALID)
+            return
+        rec.contact = f"@{normalized[0]}"[:120]
+    elif field == "name":
+        if skipped or not text:
+            await m.answer(texts.NEED_TEXT)
+            return
+        rec.display_name = text[:120]
+    elif field in ("company", "about"):
+        if skipped:
+            setattr(rec, field, "")
+        elif not text:
+            await m.answer(texts.NEED_TEXT)
+            return
+        else:
+            setattr(rec, field, text[:2000] if field == "about" else text[:120])
+    else:
+        await state.clear()
+        return
+    await _show_updated_profile(m, ctx, session, state, m.from_user)
+
+
+@router.message(RecEdit.value)
+async def rec_edit_invalid(m: Message):
+    await m.answer(texts.NEED_TEXT)
 
 
 @router.callback_query(F.data == "settings:open")
@@ -601,7 +917,12 @@ async def freq_pick(cb: CallbackQuery, state: FSMContext, ctx: Ctx, session):
 
 async def finish_candidate_wizard(cb: CallbackQuery, state: FSMContext, ctx: Ctx,
                                   session):
-    """Профиль создан: показать карточку и меню; role:both → визард рекрутера."""
+    """Профиль создан: показать карточку и меню; role:both → визард рекрутера.
+
+    B2.4: после завершения визарда сразу показываем «первую подборку» —
+    вакансии за неделю под профиль (если пусто — обещаем прислать)."""
+    from app.handlers.candidate import show_vacancies
+
     data = await state.get_data()
     both_pending = bool(data.get("both_pending"))
     await state.clear()
@@ -630,3 +951,6 @@ async def finish_candidate_wizard(cb: CallbackQuery, state: FSMContext, ctx: Ctx
                 is_admin=bool(dbuser and dbuser.is_admin)))
     else:
         await show_main_menu(cb.message, state, ctx, dbuser, session)
+    # первая подборка: что уже одобрено под профиль кандидата
+    await show_vacancies(cb.message, ctx, session, cb.from_user.id,
+                         empty_text=texts.FIRST_MATCH_EMPTY)

@@ -109,22 +109,23 @@ async def rec_about_invalid(m: Message):
 
 
 @router.message(RecW.contact, TEXT_OR_SKIP)
-async def rec_contact(m: Message, state: FSMContext, session, ctx: Ctx):
+async def rec_contact(m: Message, state: FSMContext, session):
+    """Контакт рекрутера: @username или ссылка t.me/... (валидация B3 —
+    раньше из ссылки собирался кривой t.me/https://t.me/...)."""
     contact = (m.text or "").strip()
     if contact.startswith("/skip"):
         contact = f"@{m.from_user.username}" if m.from_user.username else ""
-    if not contact:
-        await m.answer("Нужен контакт: @username, на который кандидаты будут писать.")
+    normalized = normalize_tg_contact(contact)
+    if normalized is None:
+        await m.answer(texts.CONTACT_INVALID)
         return
-    if not (contact.startswith("@") or contact.startswith("http")):
-        contact = "@" + contact.lstrip("@")
     data = await state.get_data()
     await repo.set_recruiter(
         session, m.from_user.id,
         display_name=data.get("rec_name", ""),
         company=data.get("rec_company", ""),
         about=data.get("rec_about", ""),
-        contact=contact[:120])
+        contact=("@" + normalized[0])[:120])
     await state.clear()
     await m.answer(texts.REC_DONE)
 

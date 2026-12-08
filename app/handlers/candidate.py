@@ -267,7 +267,7 @@ async def save_candidate_from_state(ctx: Ctx, session, user, data: dict,
 
 
 async def show_vacancies(m: Message, ctx: Ctx, session, user_id: int,
-                         offset: int = 0):
+                         offset: int = 0, empty_text: str | None = None):
     cand = await repo.get_candidate(session, user_id)
     if not cand:
         await m.answer(texts.ROLE_CHOICE, reply_markup=role_choice_kb())
@@ -275,7 +275,7 @@ async def show_vacancies(m: Message, ctx: Ctx, session, user_id: int,
     vacs, total = await repo.week_vacancies(
         session, cand, limit=ctx.cfg.browse_page_size, offset=offset)
     if not vacs and offset == 0:
-        await m.answer(texts.NO_VACANCIES)
+        await m.answer(empty_text or texts.NO_VACANCIES)
         return
     seen = await repo.sent_ids(session, user_id, [v.id for v in vacs])
     for v in vacs:

@@ -181,6 +181,42 @@ def edit_profile_kb(has_cand: bool, has_rec: bool) -> InlineKeyboardMarkup:
     return _kb(rows)
 
 
+def profile_edit_kb(has_cand: bool, has_rec: bool,
+                    has_contact: bool = True) -> InlineKeyboardMarkup:
+    """Редактирование полей профилей (B1): по кнопке на поле.
+
+    Кандидат: имя, должность, о себе, CV, ссылки, фото/видео, страна,
+    контакт + роли/периодичность + удаление. Рекрутер: имя, компания,
+    о себе, контакт + удаление. Вакансии рекрутера при удалении профиля
+    не трогаются.
+    """
+    rows: list[list[InlineKeyboardButton]] = []
+    if has_cand:
+        rows.append([cb("✏️ Имя", "pe:c:name"), cb("💼 Должность", "pe:c:title")])
+        rows.append([cb("📝 О себе", "pe:c:about"), cb("📄 CV", "pe:c:cv")])
+        rows.append([cb("🔗 Ссылки", "pe:c:links"), cb("📸 Фото/видео", "pe:c:media")])
+        rows.append([cb("🌍 Страна", "pe:c:country"),
+                     cb("✉️ Указать контакт" if not has_contact
+                        else "✉️ Контакт", "pe:c:contact")])
+        rows.append([cb("🎭 Роли и уровень", "settings:roles"),
+                     cb("📩 Периодичность", "settings:freq")])
+        rows.append([cb("🗑 Удалить профиль", "pe:c:delete")])
+    if has_rec:
+        rows.append([cb("✏️ Имя", "pe:r:name"), cb("🏢 Компания", "pe:r:company")])
+        rows.append([cb("📝 О себе", "pe:r:about"), cb("✉️ Контакт", "pe:r:contact")])
+        rows.append([cb("🗑 Удалить профиль рекрутера", "pe:r:delete")])
+    rows.append([cb("⬅️ В меню", "menu:main")])
+    return _kb(rows)
+
+
+def confirm_delete_kb(kind: str) -> InlineKeyboardMarkup:
+    """Подтверждение удаления профиля: kind = 'c' | 'r'."""
+    return _kb([
+        [cb("🗑 Да, удалить", f"pe:{kind}:delete_ok")],
+        [cb("✖️ Отмена", "pe:cancel")],
+    ])
+
+
 # ---------------------------------------------------------------- меню
 
 

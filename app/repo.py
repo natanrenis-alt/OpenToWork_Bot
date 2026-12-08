@@ -147,6 +147,24 @@ async def toggle_candidate_active(s, user_id: int) -> bool | None:
     return c.active
 
 
+async def delete_candidate(s, user_id: int) -> bool:
+    """Удалить профиль кандидата (B1.6): сам профиль, лайки на него и
+    закрытие его открытых репортов. Вакансии не трогаем (их нет у
+    кандидата), User остаётся. False — профиля не было."""
+    c = await s.get(CandidateProfile, user_id)
+    if c is None:
+        return False
+    await s.delete(c)
+    await s.execute(delete(ResumeLike).where(ResumeLike.candidate_id == user_id))
+    await s.execute(
+        update(ResumeReport)
+        .where(ResumeReport.candidate_id == user_id,
+               ResumeReport.resolved.is_(False))
+        .values(resolved=True))
+    await s.flush()
+    return True
+
+
 def candidate_matches(c: CandidateProfile, v: Vacancy) -> bool:
     return match_candidate(c.roles or [], c.levels or [], bool(c.want_all),
                            v.roles or [], v.grade or "")
@@ -249,6 +267,19 @@ async def toggle_recruiter_active(s, user_id: int) -> bool | None:
     r.active = not r.active
     await s.flush()
     return r.active
+
+
+async def delete_recruiter(s, user_id: int) -> bool:
+    """Удалить профиль рекрутера (B1.6): профиль и его лайки анкет.
+    Вакансии рекрутера НЕ удаляются (могут быть уже опубликованы).
+    False — профиля не было."""
+    r = await s.get(RecruiterProfile, user_id)
+    if r is None:
+        return False
+    await s.delete(r)
+    await s.execute(delete(ResumeLike).where(ResumeLike.recruiter_id == user_id))
+    await s.flush()
+    return True
 
 
 # ---------------------------------------------------------------- вакансии
