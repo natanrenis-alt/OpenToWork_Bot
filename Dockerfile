@@ -16,5 +16,9 @@ COPY app/ app/
 COPY worker/ worker/
 COPY tools/ tools/
 
+# D3: непривилегированный пользователь; каталог data/ для SQLite — его
+RUN useradd -m app && mkdir -p /srv/data && chown -R app:app /srv
+USER app
+
 # бот и воркер стартуют своей командой (railway.json / docker-compose)
 CMD ["python", "-m", "app.runner"]

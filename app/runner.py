@@ -423,7 +423,8 @@ async def main() -> None:
             "(например ADMIN_IDS=123456789). Без него не работают ни предложка, "
             "ни алерты модерации (см. .env.example)")
 
-    engine = make_engine(cfg.database_url)
+    engine = make_engine(cfg.database_url, pool_size=cfg.db_pool_size,
+                         max_overflow=cfg.db_max_overflow)
     await init_db(engine)
     sessions = make_session_factory(engine)
 

@@ -70,8 +70,15 @@ def _sqlite_savepoint_fix(engine: AsyncEngine) -> AsyncEngine:
     return engine
 
 
-def make_engine(database_url: str) -> AsyncEngine:
-    """Engine по URL. SQLite-путь автоматически получает каталог data/."""
+def make_engine(database_url: str, *, pool_size: int = 10,
+                max_overflow: int = 20) -> AsyncEngine:
+    """Engine по URL. SQLite-путь автоматически получает каталог data/.
+
+    D1: для PostgreSQL пул стал шире (DB_POOL_SIZE/DB_MAX_OVERFLOW,
+    timeout 30 c, recycle 30 мин) — сессия живёт всё время хендлера, а
+    хендлеры ленты/поиска отправляют карточки с паузами: старых 5+5 не
+    хватало при 15+ одновременных пользователях. Для SQLite пул не
+    настраиваем (одно соединение на файл)."""
     database_url = normalize_db_url(database_url)
     if database_url.startswith("sqlite"):
         # sqlite+aiosqlite:///./data/opentowork.db → ./data
@@ -80,8 +87,11 @@ def make_engine(database_url: str) -> AsyncEngine:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         engine = create_async_engine(database_url, echo=False)
         return _sqlite_savepoint_fix(engine)
-    # PostgreSQL (Railway): пул щадящий, сервис один на процесс
-    return create_async_engine(database_url, echo=False, pool_pre_ping=True, pool_size=5, max_overflow=5)
+    # PostgreSQL (Railway)
+    return create_async_engine(
+        database_url, echo=False, pool_pre_ping=True,
+        pool_size=pool_size, max_overflow=max_overflow,
+        pool_timeout=30, pool_recycle=1800)
 
 
 # Бот и воркер стартуют одновременно: в PostgreSQL инициализацию схемы
@@ -89,19 +99,23 @@ def make_engine(database_url: str) -> AsyncEngine:
 _ADVISORY_LOCK_KEY = 727001
 
 # Точечные миграции для уже существующих баз: create_all не расширяет
-# готовые таблицы. PostgreSQL поддерживает IF NOT EXISTS у всего; SQLite —
-# только у CREATE INDEX, поэтому ALTER там идут через «пробуем, ошибку
-# игнорируем» (savepoint ниже).
-_MIGRATIONS_PG = (
-    "ALTER TABLE users ADD COLUMN IF NOT EXISTS banned BOOLEAN NOT NULL DEFAULT FALSE",
-    "ALTER TABLE users ADD COLUMN IF NOT EXISTS verify_locked_until TIMESTAMP",
-    "ALTER TABLE vacancies ADD COLUMN IF NOT EXISTS fingerprint VARCHAR(128) NOT NULL DEFAULT ''",
-    "ALTER TABLE vacancies ADD COLUMN IF NOT EXISTS dedup_key VARCHAR(64) NOT NULL DEFAULT ''",
-    "ALTER TABLE vacancies ADD COLUMN IF NOT EXISTS extensions INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE channels ADD COLUMN IF NOT EXISTS auto_approve BOOLEAN NOT NULL DEFAULT FALSE",
-    "ALTER TABLE channels ADD COLUMN IF NOT EXISTS fail_count INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE channels ADD COLUMN IF NOT EXISTS last_ok_at TIMESTAMP",
-    "ALTER TABLE channels ADD COLUMN IF NOT EXISTS last_error VARCHAR(256) NOT NULL DEFAULT ''",
+# готовые таблицы. D2: колонки описаны кортежами (таблица, колонка,
+# DDL-тип с DEFAULT) и добавляются через _ensure_column — по inspect, без
+# «пробуем и глотаем любую ошибку»: реальная проблема миграции теперь
+# видна в логе и роняет старт, а не прячется.
+_MIGRATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("users", "banned", "BOOLEAN NOT NULL DEFAULT FALSE"),
+    ("users", "verify_locked_until", "TIMESTAMP"),
+    ("vacancies", "fingerprint", "VARCHAR(128) NOT NULL DEFAULT ''"),
+    ("vacancies", "dedup_key", "VARCHAR(64) NOT NULL DEFAULT ''"),
+    ("vacancies", "extensions", "INTEGER NOT NULL DEFAULT 0"),
+    ("channels", "auto_approve", "BOOLEAN NOT NULL DEFAULT FALSE"),
+    ("channels", "fail_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("channels", "last_ok_at", "TIMESTAMP"),
+    ("channels", "last_error", "VARCHAR(256) NOT NULL DEFAULT ''"),
+)
+# Индексы: CREATE INDEX IF NOT EXISTS поддерживается обоими диалектами
+_MIGRATION_INDEXES: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS ix_vacancies_status_approved ON vacancies (status, approved_at)",
     "CREATE INDEX IF NOT EXISTS ix_vacancies_fingerprint ON vacancies (fingerprint)",
     "CREATE INDEX IF NOT EXISTS ix_vacancies_dedup_key ON vacancies (dedup_key)",
@@ -111,25 +125,42 @@ _MIGRATIONS_PG = (
     "CREATE INDEX IF NOT EXISTS ix_resume_likes_candidate ON resume_likes (candidate_id)",
     "CREATE INDEX IF NOT EXISTS ix_sent_vacancies_vacancy ON sent_vacancies (vacancy_id)",
 )
-_MIGRATIONS_SQLITE = (
-    "ALTER TABLE users ADD COLUMN banned BOOLEAN NOT NULL DEFAULT FALSE",
-    "ALTER TABLE users ADD COLUMN verify_locked_until TIMESTAMP",
-    "ALTER TABLE vacancies ADD COLUMN fingerprint VARCHAR(128) NOT NULL DEFAULT ''",
-    "ALTER TABLE vacancies ADD COLUMN dedup_key VARCHAR(64) NOT NULL DEFAULT ''",
-    "ALTER TABLE vacancies ADD COLUMN extensions INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE channels ADD COLUMN auto_approve BOOLEAN NOT NULL DEFAULT FALSE",
-    "ALTER TABLE channels ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE channels ADD COLUMN last_ok_at TIMESTAMP",
-    "ALTER TABLE channels ADD COLUMN last_error VARCHAR(256) NOT NULL DEFAULT ''",
-    "CREATE INDEX IF NOT EXISTS ix_vacancies_status_approved ON vacancies (status, approved_at)",
-    "CREATE INDEX IF NOT EXISTS ix_vacancies_fingerprint ON vacancies (fingerprint)",
-    "CREATE INDEX IF NOT EXISTS ix_vacancies_dedup_key ON vacancies (dedup_key)",
-    "CREATE INDEX IF NOT EXISTS ix_vacancy_reports_vac ON vacancy_reports (vacancy_id)",
-    "CREATE INDEX IF NOT EXISTS ix_vacancy_reports_user_vac ON vacancy_reports (user_id, vacancy_id)",
-    "CREATE INDEX IF NOT EXISTS ix_vacancy_likes_vacancy ON vacancy_likes (vacancy_id)",
-    "CREATE INDEX IF NOT EXISTS ix_resume_likes_candidate ON resume_likes (candidate_id)",
-    "CREATE INDEX IF NOT EXISTS ix_sent_vacancies_vacancy ON sent_vacancies (vacancy_id)",
-)
+
+
+def _ensure_column(conn, table: str, column: str, ddl: str) -> bool:
+    """ALTER TABLE … ADD COLUMN, только если колонки нет (по inspect).
+
+    Возвращает True, если колонка добавлена. Прочие исключения (нет
+    таблицы, нет прав и т.п.) пробрасываются наверх после log.exception —
+    ошибки миграций не глотаются (D2).
+    """
+    from sqlalchemy import inspect
+
+    existing = {c["name"] for c in inspect(conn).get_columns(table)}
+    if column in existing:
+        return False
+    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
+    return True
+
+
+def _run_migrations(conn) -> int:
+    """Колонки + индексы в одной транзакции инициализации. Возвращает
+    число добавленных колонок."""
+    added = 0
+    for table, column, ddl in _MIGRATION_COLUMNS:
+        try:
+            if _ensure_column(conn, table, column, ddl):
+                added += 1
+        except Exception:
+            log.exception("Миграция колонки %s.%s провалилась", table, column)
+            raise
+    for stmt in _MIGRATION_INDEXES:
+        try:
+            conn.execute(text(stmt))
+        except Exception:
+            log.exception("Миграция индекса провалилась: %s", stmt)
+            raise
+    return added
 
 
 async def init_db(engine: AsyncEngine) -> None:
@@ -141,13 +172,9 @@ async def init_db(engine: AsyncEngine) -> None:
                 text(f"SELECT pg_advisory_lock({_ADVISORY_LOCK_KEY})"))
         try:
             await conn.run_sync(Base.metadata.create_all)
-            migrations = _MIGRATIONS_PG if is_pg else _MIGRATIONS_SQLITE
-            for stmt in migrations:
-                try:
-                    async with conn.begin_nested():
-                        await conn.execute(text(stmt))
-                except Exception:  # noqa: BLE001 — колонка/индекс уже есть
-                    log.debug("Миграция пропущена: %s", stmt)
+            added = await conn.run_sync(_run_migrations)
+            if added:
+                log.info("Миграции: добавлено колонок %d", added)
         finally:
             if is_pg:
                 await conn.execute(

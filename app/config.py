@@ -95,6 +95,12 @@ class Config:
     # --- БД: PostgreSQL на Railway (DATABASE_URL), SQLite для локали/тестов ---
     database_url: str = field(default_factory=lambda: _env_db_url(
         "sqlite+aiosqlite:///./data/opentowork.db"))
+    # D1: пул соединений. Сессия живёт всё время хендлера, а хендлеры ленты
+    # и поиска отправляют карточки с паузами — 5+5 исчерпывается при 15+
+    # одновременных пользователях
+    db_pool_size: int = field(default_factory=lambda: _env_int("DB_POOL_SIZE", 10))
+    db_max_overflow: int = field(default_factory=lambda: _env_int(
+        "DB_MAX_OVERFLOW", 20))
 
     # --- воркер ---
     worker_interval_min: int = field(default_factory=lambda: _env_int("WORKER_INTERVAL_MIN", 15))

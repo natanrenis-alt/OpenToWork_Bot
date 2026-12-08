@@ -6,7 +6,7 @@ from aiogram.types import BufferedInputFile, ErrorEvent, Update
 from sqlalchemy import text
 
 from app import repo, texts
-from app.db import _MIGRATIONS_PG, init_db, make_engine
+from app.db import _MIGRATION_INDEXES, init_db, make_engine
 from app.distribution import ensure_blobs
 from app.keyboards import role_choice_kb
 from app.models import VacancyLike
@@ -23,8 +23,9 @@ ADMIN = 8111750343
 
 
 class TestDbHardening:
-    def test_pg_migrations_use_if_not_exists(self):
-        for stmt in _MIGRATIONS_PG:
+    def test_migration_indexes_use_if_not_exists(self):
+        """D2: индексы идут через CREATE INDEX IF NOT EXISTS (оба диалекта)."""
+        for stmt in _MIGRATION_INDEXES:
             assert "IF NOT EXISTS" in stmt
 
     async def test_migrations_restore_dropped_column_and_indexes(self, tmp_path):

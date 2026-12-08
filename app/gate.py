@@ -18,6 +18,7 @@ log = logging.getLogger("otw.gate")
 
 _OK_STATUSES = {"member", "administrator", "creator"}
 _ADMIN_STATUSES = {"administrator", "creator"}
+_CACHE_MAX_ENTRIES = 5000  # D4: потолок кэша гейта
 
 
 def _is_member(member) -> bool:
@@ -46,9 +47,14 @@ class Gate:
         Положительный ответ живёт cache_sec, отрицательный — neg_cache_sec.
         При ошибке API результат в кэш не пишется: возвращаем последнюю
         положительную запись (если была), иначе False.
+
+        D4: кэш ограничен — при >5000 записей перед поиском выбрасываем
+        просроченные (раньше словарь рос без ограничений).
         """
-        hit = self._cache.get(user_id)
         now = time.monotonic()
+        if len(self._cache) > _CACHE_MAX_ENTRIES:
+            self._cleanup(now)
+        hit = self._cache.get(user_id)
         if hit and now - hit[0] < (self.cache_sec if hit[1] else self.neg_cache_sec):
             return hit[1]
         try:
@@ -63,6 +69,16 @@ class Gate:
             return bool(hit and hit[1])
         self._cache[user_id] = (now, ok)
         return ok
+
+    def _cleanup(self, now: float) -> None:
+        """D4: выбрасываем записи старше cache_sec — кэш не растёт вечно."""
+        stale = [uid for uid, (ts, _ok) in self._cache.items()
+                 if now - ts >= self.cache_sec]
+        for uid in stale:
+            del self._cache[uid]
+        if stale:
+            log.debug("Гейт: чистка кэша — удалено %d просроченных записей",
+                      len(stale))
 
     def invalidate(self, user_id: int) -> None:
         self._cache.pop(user_id, None)

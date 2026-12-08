@@ -58,7 +58,9 @@ def _parse_iso(raw: str) -> datetime | None:
 class Worker:
     def __init__(self, cfg: Config, channel_pause: float = 2.0) -> None:
         self.cfg = cfg
-        self.engine = make_engine(cfg.database_url)
+        self.engine = make_engine(cfg.database_url,
+                                  pool_size=cfg.db_pool_size,
+                                  max_overflow=cfg.db_max_overflow)
         self.sessions = make_session_factory(self.engine)
         self.channels = ChannelClient()
         self.channel_pause = channel_pause
