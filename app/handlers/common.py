@@ -341,10 +341,10 @@ async def kb_post(m: Message, state: FSMContext, ctx: Ctx, session):
 
 
 @router.message(StateFilter(None), F.text == "🔎 Кандидаты")
-async def kb_candidates(m: Message, state: FSMContext, session):
+async def kb_candidates(m: Message, state: FSMContext, ctx: Ctx, session):
     """То же, что /search (рекрутер)."""
     from app.handlers.recruiter import start_search_flow
-    await start_search_flow(m, state, session)
+    await start_search_flow(m, state, session, ctx)
 
 
 @router.callback_query(F.data == "menu:main")
@@ -800,7 +800,8 @@ async def _settings_screen(ctx: Ctx, session, user) -> tuple[str, object]:
         cand_active=bool(cand and cand.active),
         want_all=bool(cand and cand.want_all),
         rec_active=bool(rec and rec.active),
-        is_admin=ctx.cfg.is_admin(user.id))
+        is_admin=ctx.cfg.is_admin(user.id),
+        cand_searchable=bool(cand and cand.searchable))
     return "⚙️ <b>Настройки</b>", kb
 
 
@@ -843,6 +844,18 @@ async def wantall_toggle(cb: CallbackQuery, session):
     cand.want_all = not cand.want_all
     await cb.message.answer(
         texts.CAND_WANT_ALL_ON if cand.want_all else texts.CAND_WANT_ALL_OFF)
+
+
+@router.callback_query(F.data == "vis:toggle")
+async def vis_toggle(cb: CallbackQuery, session):
+    """v1.2: скрыть/показать анкету рекрутерам — отдельно от active.
+    Лента вакансий и подборка не трогаются."""
+    await cb.answer()
+    new = await repo.toggle_candidate_searchable(session, cb.from_user.id)
+    if new is None:
+        await cb.message.answer(texts.PROFILE_NO_CAND)
+        return
+    await cb.message.answer(texts.SEARCHABLE_ON if new else texts.SEARCHABLE_OFF)
 
 
 @router.callback_query(F.data == "deact:cand")

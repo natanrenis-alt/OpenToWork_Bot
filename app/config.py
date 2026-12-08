@@ -148,6 +148,14 @@ class Config:
     # --- антискрейп поиска кандидатов (D5) ---
     search_daily_limit: int = field(default_factory=lambda: _env_int(
         "SEARCH_DAILY_LIMIT", 150))
+    # v1.2: CV и видео тратят тот же дневной бюджет очками — иначе лимит
+    # считал только карточки, а файлы (там PII: телефоны, почты) качались
+    # без ограничений. Повторная выгрузка того же файла тому же рекрутеру
+    # в тот же день бесплатна (данные у него уже есть)
+    search_cv_cost: int = field(default_factory=lambda: _env_int(
+        "SEARCH_CV_COST", 3))
+    search_video_cost: int = field(default_factory=lambda: _env_int(
+        "SEARCH_VIDEO_COST", 2))
     # верхний потолок выдачи поиска кандидатов (B9)
     search_max_results: int = field(default_factory=lambda: _env_int(
         "SEARCH_MAX_RESULTS", 200))

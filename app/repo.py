@@ -182,13 +182,28 @@ async def get_candidate(s, user_id: int) -> CandidateProfile | None:
 
 
 async def toggle_candidate_active(s, user_id: int) -> bool | None:
-    """Вкл/выкл видимость профиля. Возвращает новое состояние (None — профиля нет)."""
+    """Вкл/выкл участие в подборе (лента instant/дайджестов).
+
+    v1.2: видимость рекрутерам — отдельный флаг searchable
+    (toggle_candidate_searchable); deactivate больше не прячет анкету."""
     c = await s.get(CandidateProfile, user_id)
     if c is None:
         return None
     c.active = not c.active
     await s.flush()
     return c.active
+
+
+async def toggle_candidate_searchable(s, user_id: int) -> bool | None:
+    """Вкл/выкл видимость анкеты рекрутерам (v1.2): поиск, избранное,
+    лайки/CV/видео. Лента вакансий (active) не трогается — кандидат
+    может спрятаться от рекрутеров, не теряя подбор."""
+    c = await s.get(CandidateProfile, user_id)
+    if c is None:
+        return None
+    c.searchable = not c.searchable
+    await s.flush()
+    return c.searchable
 
 
 async def delete_candidate(s, user_id: int) -> bool:
@@ -231,8 +246,10 @@ async def search_candidates(s, words: list[str], *, role: str = "",
     q = (
         select(CandidateProfile)
         .join(User, User.id == CandidateProfile.user_id)
-        .where(CandidateProfile.active.is_(True), User.blocked.is_(False),
-               User.banned.is_(False))
+        .where(CandidateProfile.active.is_(True),
+               # v1.2: скрытые от рекрутеров анкеты в выдаче не участвуют
+               CandidateProfile.searchable.is_(True),
+               User.blocked.is_(False), User.banned.is_(False))
         .order_by(CandidateProfile.updated_at.desc())
     )
     if words:
@@ -289,9 +306,31 @@ async def search_shown_today(s, user_id: int) -> int:
 
 
 async def bump_search_counter(s, user_id: int, shown: int) -> None:
-    """Учесть показанные карточки в дневном счётчике (D5)."""
+    """Начислить очки дневного бюджета (D5; v1.2: карточка = 1 очко,
+    CV/video — весом SEARCH_CV_COST/SEARCH_VIDEO_COST)."""
     total = await search_shown_today(s, user_id) + shown
     await kv_set(s, search_counter_key(user_id), str(total))
+
+
+def media_paid_key(kind: str, recruiter_id: int, candidate_id: int) -> str:
+    """Ключ «за этот файл уже платил сегодня»: значение — дата МСК.
+
+    kind: 'cv' | 'vid'. Повторная выгрузка того же файла тому же
+    рекрутеру в тот же день бесплатна — данные у него уже есть, а
+    бесконечные повторы не должны выжигать бюджет."""
+    return f"paid:{kind}:{recruiter_id}:{candidate_id}"
+
+
+async def media_paid_today(s, kind: str, recruiter_id: int,
+                           candidate_id: int) -> bool:
+    val = await kv_get(s, media_paid_key(kind, recruiter_id, candidate_id))
+    return val == _msk_date()
+
+
+async def mark_media_paid(s, kind: str, recruiter_id: int,
+                          candidate_id: int) -> None:
+    await kv_set(s, media_paid_key(kind, recruiter_id, candidate_id),
+                 _msk_date())
 
 
 async def candidates_for_instant(s) -> list[CandidateProfile]:
@@ -341,6 +380,18 @@ async def set_recruiter(s, user_id: int, **fields) -> RecruiterProfile:
 
 async def get_recruiter(s, user_id: int) -> RecruiterProfile | None:
     return await s.get(RecruiterProfile, user_id)
+
+
+async def set_recruiter_active(s, user_id: int,
+                               active: bool) -> RecruiterProfile | None:
+    """Модерация рекрутеров (v1.2): активация/отключение решения админа.
+    None — профиля нет."""
+    r = await s.get(RecruiterProfile, user_id)
+    if r is None:
+        return None
+    r.active = active
+    await s.flush()
+    return r
 
 
 async def toggle_recruiter_active(s, user_id: int) -> bool | None:
@@ -821,11 +872,17 @@ async def close_resume_reports(s, candidate_id: int) -> int:
 
 
 async def my_favorites(s, recruiter_id: int) -> list[CandidateProfile]:
-    """Избранные кандидаты рекрутера (свежие первыми)."""
+    """Избранные кандидаты рекрутера (свежие первыми).
+
+    v1.2: анкеты, скрытые от рекрутеров (searchable=0) или выключенные
+    (active=0), в избранном больше не показываются и не открываются —
+    кандидат вправе уйти из поля зрения в любой момент."""
     q = (
         select(CandidateProfile)
         .join(ResumeLike, ResumeLike.candidate_id == CandidateProfile.user_id)
-        .where(ResumeLike.recruiter_id == recruiter_id)
+        .where(ResumeLike.recruiter_id == recruiter_id,
+               CandidateProfile.active.is_(True),
+               CandidateProfile.searchable.is_(True))
         .order_by(ResumeLike.created_at.desc())
     )
     return list(await s.scalars(q))
@@ -1157,6 +1214,10 @@ async def admin_stats(s) -> dict:
         "banned": await _count(User, User.banned.is_(True)),
         "candidates": await _count(CandidateProfile, CandidateProfile.active.is_(True)),
         "candidates_off": await _count(CandidateProfile, CandidateProfile.active.is_(False)),
+        # v1.2: активные, но скрытые от рекрутеров (searchable=0)
+        "candidates_hidden": await _count(
+            CandidateProfile, CandidateProfile.active.is_(True),
+            CandidateProfile.searchable.is_(False)),
         "recruiters": await _count(RecruiterProfile, RecruiterProfile.active.is_(True)),
         "recruiters_off": await _count(RecruiterProfile, RecruiterProfile.active.is_(False)),
         "vac_pending": await _count(Vacancy, Vacancy.status == "pending"),

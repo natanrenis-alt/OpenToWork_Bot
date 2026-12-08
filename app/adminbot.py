@@ -270,6 +270,41 @@ async def moderation_roles_done(cb: CallbackQuery, ctx: Ctx, state: FSMContext):
             reply_markup=moderation_kb(vid))
 
 
+@router.callback_query(F.data.startswith("recmod:"))
+async def recruiter_moderation(cb: CallbackQuery, ctx: Ctx):
+    """v1.2: recmod:<uid>:ok|no — решение по новому рекрутеру.
+
+    Активация открывает доступ к поиску анкет и уведомляет рекрутера;
+    отклонение оставляет профиль выключенным. Повторная отправка карточки
+    невозможна (визард переспрашивает только при создании профиля) —
+    рекрутер может удалить профиль и пройти визард заново."""
+    if not _admin_only(ctx, cb.from_user.id):
+        await cb.answer("Только для админа", show_alert=True)
+        return
+    _, uid_s, verdict = cb.data.split(":", 2)
+    uid = int(uid_s)
+    approved = verdict == "ok"
+    async with ctx.sessions() as s:
+        rec = await repo.set_recruiter_active(s, uid, approved)
+        if rec is None:
+            await cb.answer("Профиль рекрутера не найден", show_alert=True)
+            return
+        await s.commit()
+    with contextlib.suppress(Exception):
+        await cb.message.edit_reply_markup(reply_markup=None)
+    await cb.answer("Активирован" if approved else "Отклонён")
+    with contextlib.suppress(Exception):
+        await cb.message.reply(
+            texts.REC_ACTIVATED if approved else "❌ Рекрутер отклонён — "
+            "доступ к анкетам остался закрыт.")
+    try:
+        await ctx.bot.send_message(
+            uid, texts.REC_ACTIVATED if approved else texts.REC_DENIED,
+            parse_mode="HTML")
+    except Exception as e:  # noqa: BLE001 — уведомление не критично
+        log.debug("Уведомление рекрутеру %s не дошло: %s", uid, e)
+
+
 # ---------------------------------------------------------------- репорты
 
 
@@ -374,7 +409,10 @@ async def resume_report_action(cb: CallbackQuery, ctx: Ctx):
         if action == "hide":
             cand = await s.get(CandidateProfile, rep.candidate_id)
             if cand is not None:
+                # v1.2: скрываем и от рекрутеров (searchable), и из подбора —
+                # жалоба заслужила оба флага, лента рекрутеру-жертве не нужна
                 cand.active = False
+                cand.searchable = False
             closed = await repo.close_resume_reports(s, rep.candidate_id)
             await s.commit()
             await cb.answer(f"Анкета скрыта, репортов закрыто: {closed}")

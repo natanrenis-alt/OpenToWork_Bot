@@ -82,6 +82,10 @@ class CandidateProfile(Base):
     frequency: Mapped[str] = mapped_column(String(16), default="instant")  # instant/daily/weekly
     want_all: Mapped[bool] = mapped_column(Boolean, default=False)
     active: Mapped[bool] = mapped_column(Boolean, default=True)  # деактивация профиля
+    # видимость рекрутерам — ОТДЕЛЬНО от active (v1.2): candidate может
+    # скрыть анкету от поиска/лайков/CV, но продолжать получать вакансии.
+    # instant/digest/week фильтруют по active, поиск/избранное/CV — по searchable.
+    searchable: Mapped[bool] = mapped_column(Boolean, default=True)
     last_digest_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)

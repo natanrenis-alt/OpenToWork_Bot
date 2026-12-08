@@ -113,6 +113,10 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("channels", "fail_count", "INTEGER NOT NULL DEFAULT 0"),
     ("channels", "last_ok_at", "TIMESTAMP"),
     ("channels", "last_error", "VARCHAR(256) NOT NULL DEFAULT ''"),
+    # v1.2: видимость рекрутерам отдельно от участия в подборе. Для свежих
+    # строк DEFAULT TRUE; старым строкам с active=0 ниже ставится
+    # searchable=0 (одноразовый бэкфилл), чтобы скрытые анкеты не всплыли
+    ("candidate_profiles", "searchable", "BOOLEAN NOT NULL DEFAULT TRUE"),
 )
 # Индексы: CREATE INDEX IF NOT EXISTS поддерживается обоими диалектами
 _MIGRATION_INDEXES: tuple[str, ...] = (
@@ -180,6 +184,7 @@ async def init_db(engine: AsyncEngine) -> None:
                 await conn.execute(
                     text(f"SELECT pg_advisory_unlock({_ADVISORY_LOCK_KEY})"))
     await backfill_dedup_keys(engine)
+    await backfill_searchable(engine)
     # сиды каналов — только если таблица пуста (админ мог всё удалить намеренно)
     from sqlalchemy import func, select
     async with AsyncSession(engine) as s:
@@ -231,6 +236,36 @@ async def backfill_dedup_keys(engine: AsyncEngine,
     if updated:
         log.info("Бэкфилл ключей дедупа: обновлено %d вакансий", updated)
     return updated
+
+
+async def backfill_searchable(engine: AsyncEngine) -> None:
+    """Одноразовый бэкфилл v1.2: searchable = active для старых строк.
+
+    До разделения флагов деактивация кандидата (active=0) одновременно
+    прятала анкету от рекрутеров и выключала ленту. После миграции два
+    флага независимы, но чей-то прошлый выбор «спрятаться» терять нельзя:
+    всем, кто был выключен, ставится searchable=0 (иначе при ADD COLUMN
+    они получили бы DEFAULT TRUE и внезапно всплыли бы в поиске).
+    Идемпотентность — KV-маркер bf_searchable_done: без него каждый старт
+    затирал бы новые независимые решения пользователей.
+    """
+    from sqlalchemy import select, update
+
+    from .models import CandidateProfile, KV
+    async with AsyncSession(engine) as s:
+        done = await s.scalar(select(KV.value).where(KV.key == "bf_searchable_done"))
+        if done:
+            return
+        res = await s.execute(
+            update(CandidateProfile)
+            .where(CandidateProfile.active.is_(False),
+                   CandidateProfile.searchable.is_(True))
+            .values(searchable=False))
+        s.add(KV(key="bf_searchable_done", value="1"))
+        await s.commit()
+        if res.rowcount:
+            log.info("Бэкфилл searchable: скрыто %d ранее выключенных анкет",
+                     res.rowcount)
 
 
 def make_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:

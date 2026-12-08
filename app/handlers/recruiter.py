@@ -17,8 +17,9 @@ from app.cards import vacancy_card_html
 from app.distribution import Ctx, send_candidate_card, send_cv
 from app.handlers.filters import TEXT, TEXT_OR_SKIP
 from app.keyboards import (
-    REPORT_REASONS, format_kb, pager_kb, report_action_kb, report_reasons_kb,
-    search_filters_kb, skip_kb, vac_level_kb, vac_mode_kb, vac_preview_kb,
+    REPORT_REASONS, format_kb, pager_kb, recmod_kb, report_action_kb,
+    report_reasons_kb, search_filters_kb, skip_kb, vac_level_kb, vac_mode_kb,
+    vac_preview_kb,
 )
 from app.keyboards import _kb, cb as cbb, url as urlb
 from app.models import utcnow
@@ -119,9 +120,15 @@ async def rec_about_invalid(m: Message):
 
 
 @router.message(RecW.contact, TEXT_OR_SKIP)
-async def rec_contact(m: Message, state: FSMContext, session):
+async def rec_contact(m: Message, state: FSMContext, ctx: Ctx, session):
     """Контакт рекрутера: @username или ссылка t.me/... (валидация B3 —
-    раньше из ссылки собирался кривой t.me/https://t.me/...)."""
+    раньше из ссылки собирался кривой t.me/https://t.me/...).
+
+    v1.2: у нового рекрутера профиль создаётся неактивным и уходит админу
+    в предложку — доступ к анкетам кандидатов (поиск, контакты, CV/видео)
+    открывается только после одобрения. Повторное сохранение существующего
+    профиля через визард (или правка полей из настроек) активацию не
+    переспрашивает."""
     contact = (m.text or "").strip()
     if contact.startswith("/skip"):
         contact = f"@{m.from_user.username}" if m.from_user.username else ""
@@ -130,14 +137,46 @@ async def rec_contact(m: Message, state: FSMContext, session):
         await m.answer(texts.CONTACT_INVALID)
         return
     data = await state.get_data()
-    await repo.set_recruiter(
+    existed = await repo.get_recruiter(session, m.from_user.id)
+    is_admin = ctx.cfg.is_admin(m.from_user.id)
+    rec = await repo.set_recruiter(
         session, m.from_user.id,
         display_name=data.get("rec_name", ""),
         company=data.get("rec_company", ""),
         about=data.get("rec_about", ""),
-        contact=("@" + normalized[0])[:120])
+        contact=("@" + normalized[0])[:120],
+        # v1.2: только что созданный профиль ждёт модерации; админ активен сразу
+        active=(existed.active if existed else bool(is_admin)))
     await state.clear()
-    await m.answer(texts.REC_DONE)
+    await session.commit()
+    if existed is not None or is_admin:
+        await m.answer(texts.REC_DONE)
+        return
+    await m.answer(texts.REC_QUEUED)
+    await _send_recruiter_mod_card(ctx, session, rec, m.from_user)
+
+
+async def _send_recruiter_mod_card(ctx: Ctx, session, rec, tg_user) -> None:
+    """Карточка нового рекрутера админу в предложку (v1.2): данные профиля
+    + кнопки «Активировать/Отклонить» (recmod:<uid>:ok|no)."""
+    who = html.quote((rec.display_name or "").strip() or "—")
+    company = html.quote((rec.company or "").strip() or "—")
+    about = html.quote((rec.about or "").strip()[:300] or "—")
+    uname = f"@{tg_user.username}" if tg_user.username else "нет"
+    text = (
+        "🧑‍💼 <b>Новый рекрутер ждёт активации</b>\n\n"
+        f"👤 {who} ({html.quote(uname)}) · <code>{rec.user_id}</code>\n"
+        f"🏢 {company}\n"
+        f"✉️ {html.quote(rec.contact or '—')}\n"
+        f"📝 {about}"
+    )
+    try:
+        await ctx.admin_bot.send_message(
+            ctx.cfg.admin_chat_id, text, parse_mode="HTML",
+            reply_markup=recmod_kb(rec.user_id))
+    except Exception as e:  # noqa: BLE001 — карточка не ломает онбординг
+        log.warning("Карточка модерации рекрутера %s не ушла: %s",
+                    rec.user_id, e)
 
 
 @router.message(RecW.contact)
@@ -202,6 +241,11 @@ async def start_post_flow(m: Message, state: FSMContext, session, ctx: Ctx):
     if not rec:
         await state.set_state(RecW.name)
         await m.answer("Сначала короткий профиль рекрутера.\n\n" + texts.REC_NAME)
+        return
+    # v1.2: пока профиль не активирован, вакансии не принимаем — так проще,
+    # чем модерировать вакансии несуществующего рекрутера
+    if not rec.active and not ctx.cfg.is_admin(m.from_user.id):
+        await m.answer(texts.REC_PENDING)
         return
     if await _refuse_if_over_limit(m, session, ctx, m.from_user.id):
         return
@@ -731,8 +775,10 @@ def _search_screen(data: dict) -> str:
     return _filters_line(data) + "\n\n" + texts.SEARCH_ASK
 
 
-async def start_search_flow(m: Message, state: FSMContext, session):
-    """Общий вход в поиск кандидатов: /search и кнопка «🔎 Кандидаты»."""
+async def start_search_flow(m: Message, state: FSMContext, session, ctx: Ctx):
+    """Общий вход в поиск кандидатов: /search и кнопка «🔎 Кандидаты».
+
+    v1.2: профиль на модерации — в поиск не пускаем."""
     if await _wizard_busy(m, state):
         return
     rec = await repo.get_recruiter(session, m.from_user.id)
@@ -741,24 +787,31 @@ async def start_search_flow(m: Message, state: FSMContext, session):
         await m.answer("Поиск кандидатов доступен рекрутерам. Сначала короткий "
                        "профиль.\n\n" + texts.REC_NAME)
         return
+    if not rec.active and not ctx.cfg.is_admin(m.from_user.id):
+        await m.answer(texts.REC_PENDING)
+        return
     await state.set_state(Search.query)
     await state.update_data(f_role="", f_level="", f_country="", f_photo=False)
     await m.answer(_search_screen({}), reply_markup=search_filters_kb())
 
 
 @router.message(Command("search"))
-async def cmd_search(m: Message, state: FSMContext, session):
-    await start_search_flow(m, state, session)
+async def cmd_search(m: Message, state: FSMContext, session, ctx: Ctx):
+    await start_search_flow(m, state, session, ctx)
 
 
 @router.callback_query(F.data == "search:start")
-async def search_start(cb: CallbackQuery, state: FSMContext, session):
+async def search_start(cb: CallbackQuery, state: FSMContext, session, ctx: Ctx):
     await cb.answer()
     rec = await repo.get_recruiter(session, cb.from_user.id)
-    if not rec:
+    if rec is None:
         await state.set_state(RecW.name)
         await cb.message.answer("Поиск кандидатов доступен рекрутерам. Сначала "
                                 "короткий профиль.\n\n" + texts.REC_NAME)
+        return
+    # v1.2: новый рекрутер ждёт модерации — анкеты кандидатов пока недоступны
+    if not rec.active and not ctx.cfg.is_admin(cb.from_user.id):
+        await cb.message.answer(texts.REC_PENDING)
         return
     await state.set_state(Search.query)
     await state.update_data(f_role="", f_level="", f_country="", f_photo=False)
@@ -1013,18 +1066,26 @@ async def _recruiter_guard(cb: CallbackQuery, ctx: Ctx, session) -> bool:
 
     Подделать callback_data легко — без этой проверки любой верифицированный
     пользователь получал чужое CV.
+    v1.2: у неактивного профиля свой текст — он не «не рекрутер», а «ещё
+    не одобрен».
     """
     rec = await repo.get_recruiter(session, cb.from_user.id)
-    if (rec and rec.active) or ctx.cfg.is_admin(cb.from_user.id):
+    if ctx.cfg.is_admin(cb.from_user.id):
         return True
-    await cb.answer(texts.RECRUITERS_ONLY, show_alert=True)
+    if rec and rec.active:
+        return True
+    if rec:  # профиль есть, но модерация ещё не прошла (v1.2)
+        await cb.answer(texts.REC_PENDING, show_alert=True)
+    else:
+        await cb.answer(texts.RECRUITERS_ONLY, show_alert=True)
     return False
 
 
 async def _target_guard(cb: CallbackQuery, session, cid: int) -> bool:
-    """Анкета цели существует и активна."""
+    """Анкета цели существует и открыта рекрутерам (v1.2: searchable —
+    кандидат вправе скрыться от поиска/лайков/CV, не выключая ленту)."""
     cand = await repo.get_candidate(session, cid)
-    if cand is None or not cand.active:
+    if cand is None or not cand.active or not cand.searchable:
         await cb.answer(texts.CARD_UNAVAILABLE, show_alert=True)
         return False
     return True
@@ -1105,6 +1166,11 @@ async def get_cv(cb: CallbackQuery, ctx: Ctx, session):
         return
     if not await _target_guard(cb, session, cid):
         return
+    # v1.2: CV тратит очки дневного бюджета (SEARCH_CV_COST); повторная
+    # выгрузка тому же рекрутеру в тот же день бесплатна
+    if not await _charge_media(cb, ctx, session, "cv", cid,
+                               ctx.cfg.search_cv_cost):
+        return
     await cb.answer(texts.CV_SENT)
     cand = await repo.get_candidate(session, cid)
     await send_cv(ctx.bot, session, cb.from_user.id, cand)
@@ -1112,16 +1178,48 @@ async def get_cv(cb: CallbackQuery, ctx: Ctx, session):
 
 @router.callback_query(F.data.startswith("vid:"))
 async def get_video(cb: CallbackQuery, ctx: Ctx, session):
-    """Видео из карточки кандидата (фото + видео не влезают в одно сообщение)."""
+    """Видео из карточки кандидата (фото + видео не влезают в одно сообщение).
+
+    v1.2: видео тоже тратит дневной бюджет (SEARCH_VIDEO_COST, дешевле CV).
+    """
     cid = int(cb.data.split(":")[1])
     if not await _recruiter_guard(cb, ctx, session):
         return
     cand = await repo.get_candidate(session, cid)
-    if cand is None or not cand.active or not cand.video_file_id:
+    if cand is None or not cand.active or not cand.searchable \
+            or not cand.video_file_id:
         await cb.answer(texts.CARD_UNAVAILABLE, show_alert=True)
+        return
+    if not await _charge_media(cb, ctx, session, "vid", cid,
+                               ctx.cfg.search_video_cost):
         return
     await cb.answer()
     await ctx.bot.send_video(cb.from_user.id, video=cand.video_file_id)
+
+
+async def _charge_media(cb: CallbackQuery, ctx: Ctx, session, kind: str,
+                        cid: int, cost: int) -> bool:
+    """v1.2: списать очки за выгрузку CV/видео из дневного бюджета рекрутера.
+
+    Правила: админ без списаний; за один и тот же файл тому же рекрутеру
+    в тот же день очки не списываются (данные у него уже есть, а повторные
+    клики не должны выжигать бюджет). Если очков не хватает — вежливый
+    отказ с балансом, отправка не выполняется.
+    """
+    if ctx.cfg.is_admin(cb.from_user.id):
+        return True
+    if await repo.media_paid_today(session, kind, cb.from_user.id, cid):
+        return True
+    used = await repo.search_shown_today(session, cb.from_user.id)
+    left = ctx.cfg.search_daily_limit - used
+    if left < cost:
+        await cb.answer(texts.MEDIA_LIMIT.format(need=cost, left=left),
+                        show_alert=True)
+        return False
+    await repo.bump_search_counter(session, cb.from_user.id, cost)
+    await repo.mark_media_paid(session, kind, cb.from_user.id, cid)
+    await session.commit()
+    return True
 
 
 @router.callback_query(F.data.startswith("report:r:"))

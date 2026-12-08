@@ -285,17 +285,22 @@ def menu_reply_kb(has_rec: bool) -> ReplyKeyboardMarkup:
 
 def settings_kb(has_cand: bool, has_rec: bool, cand_active: bool = True,
                 want_all: bool = False, rec_active: bool = True,
-                is_admin: bool = False) -> InlineKeyboardMarkup:
+                is_admin: bool = False,
+                cand_searchable: bool = True) -> InlineKeyboardMarkup:
     """Настройки по реальным профилям (A5): деактивация кандидата и
     рекрутера — отдельными кнопками; «Роли/Периодичность/Все вакансии» —
-    только при профиле кандидата. Смена роли и админ-панель — тоже здесь
-    (F1: постоянная reply-клавиатура заменила inline-меню)."""
+    только при профиле кандидата. v1.2: видимость рекрутерам (searchable)
+    — отдельный тоггл, не зависящий от активации. Смена роли и
+    админ-панель — тоже здесь (F1: постоянная reply-клавиатура заменила
+    inline-меню)."""
     rows = []
     if has_cand:
         rows.append([cb("🎭 Роли и уровень", "settings:roles")])
         rows.append([cb("📩 Периодичность", "settings:freq")])
         rows.append([cb("🌐 Все вакансии: ВКЛ" if want_all
                         else "🌐 Все вакансии: ВЫКЛ", "wantall:toggle")])
+        rows.append([cb("🙈 Скрыть от рекрутеров" if cand_searchable
+                        else "👁 Показать рекрутерам", "vis:toggle")])
         rows.append([cb("😴 Деактивировать профиль кандидата" if cand_active
                         else "🟢 Активировать профиль кандидата", "deact:cand")])
     if has_rec:
@@ -423,6 +428,15 @@ def moderation_kb(vacancy_id: int) -> InlineKeyboardMarkup:
         [cb("✅ Одобрить", f"mod:{vacancy_id}:ok"),
          cb("❌ Отклонить", f"mod:{vacancy_id}:no")],
         [cb("🎭 Роли", f"mro:{vacancy_id}")],
+    ])
+
+
+def recmod_kb(user_id: int) -> InlineKeyboardMarkup:
+    """v1.2: карточка нового рекрутера в предложке — активировать или
+    отклонить доступ к анкетам кандидатов."""
+    return _kb([
+        [cb("✅ Активировать", f"recmod:{user_id}:ok"),
+         cb("❌ Отклонить", f"recmod:{user_id}:no")],
     ])
 
 

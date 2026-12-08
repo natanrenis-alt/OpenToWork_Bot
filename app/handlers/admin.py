@@ -55,7 +55,8 @@ def render_stats(stats: dict, short: bool = False) -> str:
         f"(+{stats['users_new_24h']} за 24ч, +{stats['users_new_7d']} за 7д)",
         f"Верифицировано: {stats['verified']} · "
         f"заблокировали бота: {stats['blocked']} · забанено: {stats['banned']}",
-        f"Кандидаты: {stats['candidates']} активных · {stats['candidates_off']} скрыто",
+        f"Кандидаты: {stats['candidates']} активных · {stats['candidates_off']} скрыто"
+        + (f" · {stats.get('candidates_hidden', 0)} от рекрутеров" if not short else ""),
         f"Рекрутеры: {stats['recruiters']} активных · {stats['recruiters_off']} скрыто",
         f"Вакансии: {stats['vac_approved']} опубликовано · "
         f"{stats['vac_pending']} в модерации · {stats['vac_rejected']} отклонено",
