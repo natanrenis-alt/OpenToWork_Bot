@@ -779,6 +779,17 @@ async def digest_vacancies(s, cand: CandidateProfile, since: datetime,
     return matched[offset:offset + limit], len(matched)
 
 
+# T4: у asyncpg предел 32767 параметров на запрос — длинный IN(...) после
+# долгого простоя воркера падает. Четыре DELETE режем на куски по 1000 id
+_IN_CHUNK = 1000
+
+
+def _chunks(seq: list, n: int) -> list[list]:
+    """Разбить последовательность на куски по n (последний — остаток)."""
+    step = max(1, n)
+    return [seq[i:i + step] for i in range(0, len(seq), step)]
+
+
 async def delete_expired_vacancies(s, ttl_days: int,
                                    tombstone_days: int = 90) -> int:
     """Вакансии старше ttl_days (любого статуса) + их лайки/репорты/доставка.
@@ -787,6 +798,10 @@ async def delete_expired_vacancies(s, ttl_days: int,
     вакансия, всё ещё висящая в каталоге источника, не должна вернуться.
     Заодно чистим надгробия старше tombstone_days. Возвращает число
     удалённых вакансий.
+
+    T4: DELETE идут кусками по _IN_CHUNK id — у asyncpg предел 32767
+    параметров на запрос, а список id может быть больше (списки лайков,
+    доставок и репортов растут вместе с вакансиями).
     """
     border = utcnow() - timedelta(days=ttl_days)
     rows = (await s.execute(
@@ -796,11 +811,11 @@ async def delete_expired_vacancies(s, ttl_days: int,
             if await s.get(SeenExternalId, external_id) is None:
                 s.add(SeenExternalId(external_id=external_id))
         await s.flush()
-        ids = [vid for vid, _ in rows]
-        await s.execute(delete(SentVacancy).where(SentVacancy.vacancy_id.in_(ids)))
-        await s.execute(delete(VacancyLike).where(VacancyLike.vacancy_id.in_(ids)))
-        await s.execute(delete(VacancyReport).where(VacancyReport.vacancy_id.in_(ids)))
-        await s.execute(delete(Vacancy).where(Vacancy.id.in_(ids)))
+        for chunk in _chunks([vid for vid, _ in rows], _IN_CHUNK):
+            await s.execute(delete(SentVacancy).where(SentVacancy.vacancy_id.in_(chunk)))
+            await s.execute(delete(VacancyLike).where(VacancyLike.vacancy_id.in_(chunk)))
+            await s.execute(delete(VacancyReport).where(VacancyReport.vacancy_id.in_(chunk)))
+            await s.execute(delete(Vacancy).where(Vacancy.id.in_(chunk)))
     # надгробия старше tombstone_days: источник давно обновился, можно забыть
     ts_border = utcnow() - timedelta(days=tombstone_days)
     await s.execute(delete(SeenExternalId).where(SeenExternalId.seen_at < ts_border))

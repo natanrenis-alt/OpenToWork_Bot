@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.methods import AnswerCallbackQuery, EditMessageReplyMarkup, SendMessage
+from sqlalchemy import func, select
 
 from app import repo, texts
 from app.distribution import ensure_blobs
@@ -422,6 +423,41 @@ class TestTombstones:
         async with sessions() as s:
             assert await repo.vacancy_exists(s, "x:stale") is False
             assert await repo.vacancy_exists(s, "x:fresh") is True
+
+    async def test_big_list_deleted_in_chunks(self, sessions, monkeypatch):
+        """T4: DELETE идут кусками по _IN_CHUNK id (у asyncpg предел 32767
+        параметров на запрос). 5 просроченных вакансий с лайками, репортами
+        и доставками при _IN_CHUNK=2 удаляются целиком, надгробия — для
+        всех 5."""
+        from app.models import SentVacancy, Vacancy, VacancyLike, VacancyReport
+
+        monkeypatch.setattr(repo, "_IN_CHUNK", 2)
+        async with sessions() as s:
+            for i in range(5):
+                v = await repo.insert_parsed_vacancy(s, parse_vacancy_text(
+                    f"Senior Dev #{i}\nУдалённо, 1000$\nОпыт 2 года. "
+                    f"Писать: @hr_old_{i}",
+                    source="channel:x", external_id=f"tg:old/{i}",
+                    posted_at_iso="2020-01-01T00:00:00"))
+                s.add(VacancyLike(user_id=42, vacancy_id=v.id))
+                s.add(VacancyReport(user_id=42, vacancy_id=v.id, reason="spam"))
+                s.add(SentVacancy(user_id=42, vacancy_id=v.id))
+            await s.commit()
+        async with sessions() as s:
+            removed = await repo.delete_expired_vacancies(s, ttl_days=21)
+            await s.commit()
+            assert removed == 5
+        async with sessions() as s:
+            assert await s.scalar(
+                select(func.count()).select_from(Vacancy)) == 0
+            assert await s.scalar(
+                select(func.count()).select_from(VacancyLike)) == 0
+            assert await s.scalar(
+                select(func.count()).select_from(VacancyReport)) == 0
+            assert await s.scalar(
+                select(func.count()).select_from(SentVacancy)) == 0
+            for i in range(5):
+                assert await repo.vacancy_exists(s, f"tg:old/{i}") is True
 
     async def test_hirify_pass_skips_stale_cards(self, cfg, sessions, monkeypatch):
         from worker.hirify import Card, ContactsResult, TGContact
