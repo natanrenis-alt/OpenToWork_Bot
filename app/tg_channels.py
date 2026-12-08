@@ -7,6 +7,7 @@ Chrome — основной транспорт (TLS-отпечаток брау�
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from html.parser import HTMLParser
@@ -25,6 +26,16 @@ log = logging.getLogger("otw.channels")
 
 _CHANNEL_PAGE_URL = "https://t.me/s/{name}"
 _NOT_PUBLIC_MARKERS = ("tgme_page_action", "If you have Telegram")
+
+
+class ChannelTransientError(Exception):
+    """Временный отказ t.me/s (HTTP 429 / 5xx) — троттлинг Telegram.
+
+    v1.2: раньше fetch_posts игнорировал HTTP-статус, страница-заглушка
+    парсилась как «пустая», канал набирал fail_count и через 96 таких
+    ответов (≈ сутки) отключался сам — здоровый канал под троттлингом
+    был неотличим от удалённого. Теперь 429/5xx — «тихий час»: канал
+    пропускается в этом проходе, счётчик смерти не растёт."""
 
 # Слова-признаки якоря, по которым href считаем контактом вакансии
 _CONTACT_ANCHOR_RE = re.compile(
@@ -200,6 +211,9 @@ def parse_channel_html(html: str) -> list[dict]:
 class ChannelClient:
     """Анонимный читатель t.me/s: curl_cffi (Chrome) с откатом на httpx."""
 
+    # постов на одной странице веб-превью; меньше — дальше истории нет
+    PAGE_FULL = 20
+
     def __init__(self, timeout: float = 25.0) -> None:
         self.timeout = timeout
         self._curl = None
@@ -232,26 +246,78 @@ class ChannelClient:
             await self._httpx.aclose()
             self._httpx = None
 
-    async def fetch_page(self, name: str) -> tuple[str, int, str]:
-        """(html, статус, финальный URL) страницы веб-превью канала."""
+    async def fetch_page(self, name: str,
+                         before: int | None = None) -> tuple[str, int, str]:
+        """(html, статус, финальный URL) страницы веб-превью канала.
+
+        before — пагинация «?before=<id>»: посты старше указанного.
+        v1.2: HTTP 429/5xx — ChannelTransientError (троттлинг Telegram
+        больше не считается «пустой страницей» и не убивает канал)."""
         await self.open()
         url = _CHANNEL_PAGE_URL.format(name=name)
+        if before is not None:
+            url += f"?before={before}"
         if self._curl is not None:
             r = await self._curl.get(url, headers={"Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8"})
-            return r.text, r.status_code, str(r.url)
-        assert self._httpx is not None
-        r = await self._httpx.get(url)
-        return r.text, r.status_code, str(r.url)
+            status, text, final = r.status_code, r.text, str(r.url)
+        else:
+            assert self._httpx is not None
+            r = await self._httpx.get(url)
+            status, text, final = r.status_code, r.text, str(r.url)
+        if status == 429 or 500 <= status < 600:
+            raise ChannelTransientError(f"HTTP {status} от t.me/s/{name}")
+        return text, status, final
 
-    async def fetch_posts(self, name: str) -> list[dict]:
-        """Последние посты публичного канала (одна страница веб-превью)."""
-        html, _status, _url = await self.fetch_page(name)
-        posts = parse_channel_html(html)
-        if not posts:
-            hint = ""
-            if any(m in html for m in _NOT_PUBLIC_MARKERS):
-                hint = " (канал не публичный/не существует?)"
-            elif not html.strip():
-                hint = " (пустой ответ)"
-            log.warning("Канал %s: постов не прочитано%s", name, hint)
-        return posts
+    async def fetch_posts(self, name: str, *, before: int | None = None,
+                          max_pages: int = 1,
+                          page_pause: float = 1.5) -> list[dict]:
+        """Посты публичного канала, догоняя историю пагинацией ?before=.
+
+        v1.2: раньше читалась одна страница (~20 постов) — на живых каналах
+        и после простоя воркера всё, что не влезло, терялось навсегда.
+        Теперь: идём страницами назад, пока не дойдём до курсора `before`,
+        не кончится история (неполная страница) или не исчерпаем max_pages
+        (потолок за проход — не молотим t.me). Дубли по id отбрасываются,
+        результат — в порядке возрастания id.
+
+        Транзиентный отказ (429/5xx): на первой странице — наверх (канал
+        пропускается целиком без штрафа), на следующих — прекращаем догон
+        и возвращаем уже собранное.
+        """
+        collected: dict[int, dict] = {}
+        oldest: int | None = None
+        for page in range(max(1, max_pages)):
+            try:
+                html, _status, _url = await self.fetch_page(
+                    name, before=oldest if page else None)
+            except ChannelTransientError:
+                if page == 0:
+                    raise  # первая страница: канал пропускается целиком
+                log.warning("Канал %s: троттлинг на странице %d — "
+                            "возвращаю собранное", name, page + 1)
+                break
+            posts = parse_channel_html(html)
+            if not posts:
+                if page:
+                    hint = ""
+                    if any(m in html for m in _NOT_PUBLIC_MARKERS):
+                        hint = " (канал не публичный/не существует?)"
+                    elif not html.strip():
+                        hint = " (пустой ответ)"
+                    log.warning("Канал %s: страница %d без постов%s",
+                                name, page + 1, hint)
+                break
+            for p in posts:
+                collected.setdefault(p["id"], p)
+            oldest = min(p["id"] for p in posts)
+            if before is not None and oldest <= before:
+                break  # дошли до курсора — новее в истории не ищем
+            if len(posts) < self.PAGE_FULL:
+                break  # неполная страница — история кончилась
+            if page + 1 < max_pages and page_pause:
+                await asyncio.sleep(page_pause)  # пауза между страницами
+        out = [collected[k] for k in sorted(collected)]
+        if before is not None:
+            # всё, что не новее курсора, уже обработано в прошлые проходы
+            out = [p for p in out if p["id"] > before]
+        return out

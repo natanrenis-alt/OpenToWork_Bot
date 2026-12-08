@@ -213,7 +213,7 @@ class TestWorkerHeartbeat:
         from worker.main import Worker
 
         async with sessions() as s:
-            ch = await repo.add_channel(s, "hb_test")
+            await repo.add_channel(s, "hb_test")
             await s.commit()
 
         fresh = utcnow().isoformat()[:19]
@@ -222,7 +222,7 @@ class TestWorkerHeartbeat:
                           "Опыт от 3 лет, Django. Отклик: @hr_hb"}]
 
         class FakeClient:
-            async def fetch_posts(self, name):
+            async def fetch_posts(self, name, **kwargs):
                 return posts if name == "hb_test" else []
 
             async def close(self):
@@ -231,10 +231,20 @@ class TestWorkerHeartbeat:
         w = Worker(cfg, channel_pause=0)
 
         async def fake_list(s, *, enabled=None):
-            return [ch]
+            # перечитываем из БД: после первого прохода курсор уже не 0
+            fresh_ch = await repo.get_channel(s, "hb_test")
+            return [fresh_ch]
 
         monkeypatch.setattr(repo, "list_channels", fake_list)
         w.channels = FakeClient()
+        # первый проход: первое чтение (только курсор)
+        stats0 = await w.run_once()
+        assert stats0["channels"] == 0
+        # второй проход: пост новее курсора — вакансия вставлена
+        posts.append({"id": 2, "created_at": fresh,
+                      "text": "Middle QA Engineer\nГибрид, 200к руб.\n"
+                              "Опыт от 2 лет, Selenium, pytest. Обязанности: "
+                              "тестирование сервиса. Писать: @qa_hb"})
         stats = await w.run_once()
         assert stats["channels"] == 1
         async with sessions() as s:

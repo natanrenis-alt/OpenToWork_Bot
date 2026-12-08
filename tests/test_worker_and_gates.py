@@ -98,7 +98,11 @@ class TestHirifyFilters:
 
 class TestWorkerChannels:
     async def test_channels_pass(self, cfg, sessions):
-        """Конвейер: посты канала → pending только свежие вакансии с контактом."""
+        """Конвейер: посты канала → pending только свежие вакансии с контактом.
+
+        v1.2: первый проход нового канала ставит только курсор (без залпа
+        в модерацию), поэтому канал стартует с курсором 0 → сначала
+        «первое чтение», затем настоящий проход по новым постам."""
         from worker.main import Worker
 
         fresh = utcnow().isoformat()[:19]
@@ -113,7 +117,7 @@ class TestWorkerChannels:
         ]
 
         class FakeClient:
-            async def fetch_posts(self, name):
+            async def fetch_posts(self, name, **kwargs):
                 return posts if name == "test_jobs" else []
 
         async with sessions() as s:
@@ -125,15 +129,29 @@ class TestWorkerChannels:
         async with sessions() as s:
             await w.channels_pass(s)
             await s.commit()
+        # первое чтение: только курсор, модерацию не заваливаем (v1.2)
+        async with sessions() as s:
+            ch = [c for c in await repo.list_channels(s)
+                  if c.name == "test_jobs"][0]
+            assert ch.last_post_id == 3
+            assert await repo.pending_unpushed(s) == []
+        # следующий проход берёт посты новее курсора
+        posts.append({"id": 5, "created_at": fresh,
+                      "text": "Senior Python Developer\nУдалённо, 3000-5000$\n"
+                              "Опыт от 3 лет, Django, PostgreSQL. Обязанности: "
+                              "разработка сервиса. Писать: @hr_test"})
+        async with sessions() as s:
+            await w.channels_pass(s)
+            await s.commit()
         async with sessions() as s:
             vacs = await repo.pending_unpushed(s)
             assert len(vacs) == 1
-            assert vacs[0].external_id == "tg:test_jobs/3"
+            assert vacs[0].external_id == "tg:test_jobs/5"
             assert vacs[0].contact_value == "hr_test"
             # курсор ушёл к последнему посту — старые не перечитаются
             ch = [c for c in await repo.list_channels(s)
                   if c.name == "test_jobs"][0]
-            assert ch.last_post_id == 3
+            assert ch.last_post_id == 5
 
     async def test_cleanup_pass(self, cfg, sessions):
         from worker.main import Worker

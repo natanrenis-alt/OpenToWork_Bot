@@ -35,7 +35,7 @@ class FakeChannelClient:
         self.behavior = behavior
         self.fetched: list[str] = []
 
-    async def fetch_posts(self, name):
+    async def fetch_posts(self, name, **kwargs):
         self.fetched.append(name)
         act = self.behavior.get(name, [])
         if isinstance(act, Exception):
@@ -80,10 +80,16 @@ class TestCommitPerChannel:
     async def test_crash_midway_keeps_earlier_channels(self, cfg, sessions,
                                                        monkeypatch):
         """Жёсткий сценарий: исключение ВНУТРИ обработки канала — данные
-        ранее обработанных каналов уже закоммичены (E1)."""
+        ранее обработанных каналов уже закоммичены (E1).
+
+        v1.2: каналы не на первом чтении (курсоры выставлены заранее),
+        иначе первый проход поставил бы только курсоры и parse не вызвался
+        бы вовсе."""
         async with sessions() as s:
             await repo.add_channel(s, "first_jobs")
             await repo.add_channel(s, "second_jobs")
+            await repo.set_channel_cursor(s, "first_jobs", 4)
+            await repo.set_channel_cursor(s, "second_jobs", 6)
             await s.commit()
         worker = make_worker(cfg, {
             "first_jobs": [VACANCY_POST],
@@ -294,7 +300,7 @@ class TestAddChannelNormalization:
         """E4: /add_channel понимает @name, t.me/s/name и полные ссылки."""
 
         class FakeClient:
-            async def fetch_posts(self, name):
+            async def fetch_posts(self, name, **kwargs):
                 return [dict(VACANCY_POST)]
 
             async def close(self):

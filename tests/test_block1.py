@@ -490,7 +490,7 @@ class TestRunOnceIsolation:
                           "Опыт от 3 лет, Django. Отклик: @hr_test"}]
 
         class FakeChannels:
-            async def fetch_posts(self, name):
+            async def fetch_posts(self, name, **kwargs):
                 return posts if name == "test_jobs" else []
 
         async def boom(s):
@@ -501,6 +501,9 @@ class TestRunOnceIsolation:
         w.hirify_pass = boom
         async with sessions() as s:
             await repo.add_channel(s, "test_jobs")
+            # v1.2: канал не на первом чтении — иначе первый проход
+            # поставил бы только курсор и hirify-изоляция не проверялась бы
+            await repo.set_channel_cursor(s, "test_jobs", 2)
             await s.commit()
         await w.run_once()
         async with sessions() as s:
@@ -550,13 +553,18 @@ class TestChannelSignature:
     async def channels_worker(self, cfg, sessions, posts, names):
         from worker.main import Worker
 
+        # v1.2: канал не «на первом чтении» — курсор ниже минимального id
+        # постов (иначе первый проход поставил бы только курсор и ничего
+        # не вставил); посты в тестах стартуют с id >= 2
+        seed = min(p["id"] for p in posts) - 1
         for name in names:
             async with sessions() as s:
                 await repo.add_channel(s, name)
+                await repo.set_channel_cursor(s, name, seed)
                 await s.commit()
 
         class FakeChannels:
-            async def fetch_posts(self, name):
+            async def fetch_posts(self, name, **kwargs):
                 return posts if name == names[0] else []
 
         w = Worker(cfg, channel_pause=0)
@@ -570,28 +578,28 @@ class TestChannelSignature:
     async def test_own_channel_signature_not_a_contact(self, cfg, sessions):
         fresh = utcnow().isoformat()
         posts = [
-            {"id": 1, "created_at": fresh,
+            {"id": 11, "created_at": fresh,
              "text": "Senior Python Developer\nУдалённо, 3000-5000$\nОпыт от 3 "
                      "лет, Django.\nПодписывайтесь @test_jobs"},
-            {"id": 2, "created_at": fresh,
+            {"id": 12, "created_at": fresh,
              "text": "Senior Python Developer\nУдалённо, 3000-5000$\nОпыт от 3 "
                      "лет, Django. Отклик: @hr_real @test_jobs"},
         ]
         vacs = await self.channels_worker(cfg, sessions, posts, ["test_jobs"])
-        assert "tg:test_jobs/1" not in vacs  # только подпись канала — не контакт
-        assert "tg:test_jobs/2" in vacs
-        assert vacs["tg:test_jobs/2"].contact_value == "hr_real"
+        assert "tg:test_jobs/11" not in vacs  # только подпись канала — не контакт
+        assert "tg:test_jobs/12" in vacs
+        assert vacs["tg:test_jobs/12"].contact_value == "hr_real"
 
     async def test_other_channel_name_excluded(self, cfg, sessions):
         fresh = utcnow().isoformat()
         posts = [
-            {"id": 1, "created_at": fresh,
+            {"id": 21, "created_at": fresh,
              "text": "Middle QA\nУдалённо, 2000$\nОпыт от 2 лет, Selenium. "
                      "Вопросы: @other_jobs"},
         ]
         vacs = await self.channels_worker(cfg, sessions, posts,
                                           ["test_jobs", "other_jobs"])
-        assert "tg:test_jobs/1" not in vacs  # упоминание чужого канала-источника
+        assert "tg:test_jobs/21" not in vacs  # упоминание чужого канала-источника
 
 
 # ---------------------------------------------------------------- 1.9 даты и гонка на дубле

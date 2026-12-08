@@ -25,7 +25,7 @@ from app.db import init_db, make_engine, make_session_factory
 from app.models import SeenExternalId
 from app.parsing import is_allowed_language
 from app.textparse import looks_like_vacancy, parse_vacancy_text
-from app.tg_channels import ChannelClient
+from app.tg_channels import ChannelClient, ChannelTransientError
 from worker.hirify import (
     Card, HirifyClient, HirifyError, HirifyNoFreeContacts,
     HirifySessionExpired, card_to_parsed, worth_taking,
@@ -141,6 +141,12 @@ class Worker:
         неудач (fail_count=0, last_ok_at), исключение или пустая страница
         увеличивает его и пишет last_error; при 96 неудачах подряд канал
         выключается (алерт админу — в тике планировщика бота).
+        v1.2: HTTP 429/5xx от t.me/s — ChannelTransientError: «тихий час»,
+        счётчик смерти НЕ растёт (раньше троттлинг Telegram за сутки
+        отключал здоровый канал); догон истории — пагинацией ?before=
+        до CHANNEL_MAX_PAGES страниц за проход.
+        Первый проход нового канала (last_post_id == 0) — только курсор:
+        без залпа старых постов в модерацию.
         """
         fresh_border = datetime.now(timezone.utc) - timedelta(days=self.cfg.channel_fresh_days)
         channels = await repo.list_channels(s, enabled=True)
@@ -149,8 +155,19 @@ class Worker:
         channel_names = frozenset(ch.name.lower() for ch in channels)
         inserted_total = skipped_total = 0
         for ch in channels:
+            is_first_read = not ch.last_post_id
             try:
-                posts = await self.channels.fetch_posts(ch.name)
+                posts = await self.channels.fetch_posts(
+                    ch.name, before=ch.last_post_id or None,
+                    max_pages=(1 if is_first_read else self.cfg.channel_max_pages),
+                    page_pause=max(self.channel_pause, 1.0))
+            except ChannelTransientError as e:
+                # троттлинг Telegram — НЕ нездоровье канала: пропускаем
+                # этот проход, счётчик смерти не растёт (v1.2)
+                log.warning("Канал %s: тг душит t.me/s (%s) — тихий час", ch.name, e)
+                if self.channel_pause:
+                    await asyncio.sleep(self.channel_pause * 3)
+                continue
             except Exception as e:  # noqa: BLE001
                 log.warning("Канал %s не прочитан: %s", ch.name, e)
                 await repo.channel_fail(s, ch.name, str(e),
@@ -166,6 +183,19 @@ class Worker:
                     await asyncio.sleep(self.channel_pause)
                 continue
             await repo.channel_ok(s, ch.name)
+            if is_first_read:
+                # v1.2: первое чтение — подписываемся «на будущее»: курсор в
+                # максимум страницы, старые посты в модерацию не тащим
+                # (раньше до 20 постов с каждого нового канала разом летели
+                # в предложку и заваливали её)
+                await repo.set_channel_cursor(s, ch.name,
+                                              max(p["id"] for p in posts))
+                await s.commit()
+                log.info("Канал %s: первый проход — курсор %d, "
+                         "без вставок", ch.name, max(p["id"] for p in posts))
+                if self.channel_pause:
+                    await asyncio.sleep(self.channel_pause)
+                continue
             new_posts = [p for p in posts if p["id"] > (ch.last_post_id or 0)]
             inserted = 0
             skipped = 0

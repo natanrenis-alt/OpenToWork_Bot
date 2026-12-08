@@ -105,6 +105,11 @@ class Config:
     # --- воркер ---
     worker_interval_min: int = field(default_factory=lambda: _env_int("WORKER_INTERVAL_MIN", 15))
     channel_fresh_days: int = field(default_factory=lambda: _env_int("CHANNEL_FRESH_DAYS", 7))
+    # v1.2: сколько страниц ?before= догоняем за проход по каналу —
+    # одна страница теряла посты живых каналов, без потолка можно
+    # наспамить запросами к t.me/s
+    channel_max_pages: int = field(default_factory=lambda: _env_int(
+        "CHANNEL_MAX_PAGES", 5))
     vacancy_ttl_days: int = field(default_factory=lambda: _env_int("VACANCY_TTL_DAYS", 21))
     hirify_enabled: bool = field(default_factory=lambda: _env_bool("HIRIFY_ENABLED", True))
     # языки вакансий, которые воркер берёт в модерацию (A7): ru, en или ru,en
