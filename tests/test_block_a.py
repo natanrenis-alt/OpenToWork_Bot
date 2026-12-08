@@ -53,12 +53,17 @@ def markup_datas(bot) -> set[str]:
 
 
 async def run_candidate_wizard(env, uid=42, username="u42"):
-    """Полный визард кандидата до шага «страна» включительно."""
+    """Полный визард кандидата до шага «страна» включительно.
+
+    T5: визард начинается с согласия на обработку данных — кликаем
+    «Согласен» сразу после выбора роли.
+    """
     await feed(env, upd(1, callback_query=cbq("role:cand", uid)))
-    steps = [msg("Анна Ковалёва", uid, 2, username),
-             msg("Python Developer", uid, 3, username),
-             msg(ABOUT, uid, 4, username)]
-    for i, step in enumerate(steps, start=2):
+    await feed(env, upd(2, callback_query=cbq("cand_consent:yes", uid)))  # T5
+    steps = [msg("Анна Ковалёва", uid, 3, username),
+             msg("Python Developer", uid, 4, username),
+             msg(ABOUT, uid, 5, username)]
+    for i, step in enumerate(steps, start=3):
         await feed(env, upd(i, message=step))
     await feed(env, upd(10, message=doc_msg(uid)))                      # CV
     await feed(env, upd(11, callback_query=cbq("skip:cand_links", uid)))

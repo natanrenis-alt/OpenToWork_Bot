@@ -52,6 +52,7 @@ class TestReplyKeyboard:
         """StateFilter(None): посреди визарда текст кнопки уходит в анкету,
         а не в навигацию."""
         await feed(env, upd(1, callback_query=cbq("role:cand", 42)))
+        await feed(env, upd(19, callback_query=cbq("cand_consent:yes", 42)))  # T5
         await feed(env, upd(2, message=msg("Анна", 42)))
         assert await get_state(env, 42) == CandW.title.state
         # «🔎 Вакансии» в состоянии CandW.title — это просто текст шага

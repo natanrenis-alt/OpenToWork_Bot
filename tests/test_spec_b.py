@@ -280,6 +280,7 @@ class TestOnboarding:
                         if "Шаг" in t)
 
         await feed(env, upd(1, callback_query=cbq("role:cand", 42)))
+        await feed(env, upd(19, callback_query=cbq("cand_consent:yes", 42)))  # T5
         grab(1)
         await feed(env, upd(2, message=msg("Анна", 42)))
         await feed(env, upd(3, message=msg("Python Dev", 42)))
@@ -301,6 +302,7 @@ class TestOnboarding:
     async def test_cv_step_has_skip_button(self, env):
         """B2.2: на шаге CV есть inline-кнопка «Пропустить»."""
         await feed(env, upd(1, callback_query=cbq("role:cand", 42)))
+        await feed(env, upd(19, callback_query=cbq("cand_consent:yes", 42)))  # T5
         await feed(env, upd(2, message=msg("Анна", 42)))
         await feed(env, upd(3, message=msg("Python Dev", 42)))
         await feed(env, upd(4, message=msg(ABOUT, 42)))
@@ -310,6 +312,7 @@ class TestOnboarding:
 
     async def test_cv_optional_skip_button(self, env):
         await feed(env, upd(1, callback_query=cbq("role:cand", 42)))
+        await feed(env, upd(19, callback_query=cbq("cand_consent:yes", 42)))  # T5
         await feed(env, upd(2, message=msg("Анна", 42)))
         await feed(env, upd(3, message=msg("Python Dev", 42)))
         await feed(env, upd(4, message=msg(ABOUT, 42)))
@@ -332,6 +335,7 @@ class TestOnboarding:
 
     async def test_cv_bad_extension_rejected(self, env):
         await feed(env, upd(1, callback_query=cbq("role:cand", 42)))
+        await feed(env, upd(19, callback_query=cbq("cand_consent:yes", 42)))  # T5
         await feed(env, upd(2, message=msg("Анна", 42)))
         await feed(env, upd(3, message=msg("Python Dev", 42)))
         await feed(env, upd(4, message=msg(ABOUT, 42)))

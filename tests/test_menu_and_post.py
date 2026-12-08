@@ -65,8 +65,10 @@ class TestPostStart:
 
 class TestRoleBoth:
     async def test_both_creates_two_profiles_sequentially(self, env):
-        # выбор «оба профиля» → кандидат → рекрутер
+        # выбор «оба профиля» → согласие (T5) → кандидат → рекрутер
         await feed(env, upd(1, callback_query=cbq("role:both", 42)))
+        assert await get_state(env, 42) == CandW.consent.state
+        await feed(env, upd(2, callback_query=cbq("cand_consent:yes", 42)))
         assert await get_state(env, 42) == CandW.name.state
         for step in (msg("Анна Ковалёва", 42), msg("Python Developer", 42),
                      msg(ABOUT, 42)):
@@ -110,4 +112,4 @@ class TestBotCommands:
         assert len(calls) == 1
         assert [c.command for c in calls[0].commands] == [
             c for c, _ in BOT_COMMANDS]
-        assert len(BOT_COMMANDS) == 9  # /profile добавлен (B1)
+        assert len(BOT_COMMANDS) == 10  # /privacy добавлен (T5), до этого /profile (B1)

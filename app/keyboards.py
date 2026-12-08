@@ -56,6 +56,15 @@ def cand_name_tg_kb(first_name: str) -> InlineKeyboardMarkup:
     return _kb([[cb(f"✅ Я — {name}", "cand_name:tg")]])
 
 
+def consent_kb() -> InlineKeyboardMarkup:
+    """Согласие на обработку данных (T5): первый шаг визарда кандидата,
+    до ввода любых персональных данных."""
+    return _kb([
+        [cb("✅ Согласен, продолжить", "cand_consent:yes")],
+        [cb("❌ Отмена", "cand_consent:no")],
+    ])
+
+
 # ---------------------------------------------------------------- роли
 
 

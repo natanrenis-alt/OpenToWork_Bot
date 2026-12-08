@@ -86,6 +86,10 @@ class CandidateProfile(Base):
     # скрыть анкету от поиска/лайков/CV, но продолжать получать вакансии.
     # instant/digest/week фильтруют по active, поиск/избранное/CV — по searchable.
     searchable: Mapped[bool] = mapped_column(Boolean, default=True)
+    # T5: момент согласия на обработку данных (PII) — ставится на первом
+    # шаге визарда, до ввода любых персональных данных. NULL — анкета
+    # создана до появления согласия либо согласие не дано
+    consent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     last_digest_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)

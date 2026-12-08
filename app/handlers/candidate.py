@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime
 
 from aiogram import Bot, F, Router, html
 from aiogram.exceptions import TelegramForbiddenError
@@ -17,9 +18,12 @@ from app.distribution import (
 )
 from app.handlers.filters import TEXT, TEXT_OR_SKIP
 from app.keyboards import (
-    REPORT_REASONS, digest_more_kb, freq_kb, pager_kb, report_action_kb,
-    report_reasons_kb, role_choice_kb, roles_kb, skip_kb, vacancy_full_kb,
+    REPORT_REASONS, cand_name_tg_kb, digest_more_kb, freq_kb, pager_kb,
+    report_action_kb, report_reasons_kb, role_choice_kb, roles_kb, skip_kb,
+    vacancy_full_kb,
 )
+
+from app.models import utcnow
 
 log = logging.getLogger("otw.candidate")
 
@@ -33,6 +37,7 @@ CV_EXTENSIONS = (".pdf", ".doc", ".docx", ".rtf", ".txt", ".odt")
 
 
 class CandW(StatesGroup):
+    consent = State()  # T5: согласие на обработку данных — первый шаг
     name = State()
     title = State()
     about = State()
@@ -48,6 +53,35 @@ class CandW(StatesGroup):
 
 
 # ---------------------------------------------------------------- визард
+
+
+# ---------------------------------------------------------------- согласие (T5)
+
+
+@router.callback_query(CandW.consent, F.data == "cand_consent:yes")
+async def w_consent_yes(cb: CallbackQuery, state: FSMContext):
+    """Согласие дано: фиксируем момент в FSM — он попадёт в профиль при
+    сохранении (consent_at). Дальше — обычный шаг имени."""
+    await cb.answer()
+    await state.update_data(consent_at=utcnow().isoformat())
+    await state.set_state(CandW.name)
+    await cb.message.answer(
+        texts.CAND_NAME,
+        reply_markup=cand_name_tg_kb(cb.from_user.first_name))
+
+
+@router.callback_query(CandW.consent, F.data == "cand_consent:no")
+async def w_consent_no(cb: CallbackQuery, state: FSMContext):
+    """Без согласия анкеты не будет: FSM очищается, профиль не создаётся."""
+    await cb.answer()
+    await state.clear()
+    await cb.message.answer(texts.CONSENT_DECLINED)
+
+
+@router.callback_query(CandW.consent)
+async def w_consent_other(cb: CallbackQuery):
+    """Лишние колбэки на экране согласия (перезалипшая клавиатура)."""
+    await cb.answer()
 
 
 @router.message(CandW.name, TEXT)
@@ -261,6 +295,12 @@ async def save_candidate_from_state(ctx: Ctx, session, user, data: dict,
     cv_file_id = data.get("cv_file_id", "")
     photo_blob = await _download(ctx.bot, photo_file_id) if photo_file_id else None
     cv_blob = await _download(ctx.bot, cv_file_id) if cv_file_id else None
+    # T5: согласие фиксировалось в FSM на первом шаге визарда; распарсь ISO
+    raw_consent = data.get("consent_at") or ""
+    try:
+        consent_at = datetime.fromisoformat(raw_consent) if raw_consent else None
+    except ValueError:
+        consent_at = None
     cand = await repo.set_candidate(
         session, user.id,
         display_name=data.get("name", ""),
@@ -278,6 +318,7 @@ async def save_candidate_from_state(ctx: Ctx, session, user, data: dict,
         roles=data.get("sel_roles", []),
         levels=data.get("sel_levels", []),
         frequency=frequency,
+        consent_at=consent_at,
     )
     return cand
 

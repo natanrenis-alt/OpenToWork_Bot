@@ -117,6 +117,9 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
     # строк DEFAULT TRUE; старым строкам с active=0 ниже ставится
     # searchable=0 (одноразовый бэкфилл), чтобы скрытые анкеты не всплыли
     ("candidate_profiles", "searchable", "BOOLEAN NOT NULL DEFAULT TRUE"),
+    # v1.3 (T5): момент согласия на обработку данных. Бэкфилл НЕ делаем:
+    # согласие не фиктивное — старым анкетам его не приписываем
+    ("candidate_profiles", "consent_at", "TIMESTAMP"),
 )
 # Индексы: CREATE INDEX IF NOT EXISTS поддерживается обоими диалектами
 _MIGRATION_INDEXES: tuple[str, ...] = (

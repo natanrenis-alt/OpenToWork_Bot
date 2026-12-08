@@ -25,7 +25,7 @@ from app.verification import COOLDOWN_SEC
 from tests import tgmock
 from tests.conftest import feed, get_state, set_state
 from tests.tgmock import cbq, doc_msg, msg, upd
-from tests.test_block_a import run_candidate_wizard
+from tests.test_block_a import markup_datas, run_candidate_wizard
 from tests.test_repo import make_pv
 
 ADMIN = 8111750343
@@ -178,8 +178,17 @@ class TestRolePickKeepsProfiles:
         assert texts.REC_NAME in sent(env.main_bot)
 
     async def test_role_cand_without_profile_still_starts_wizard(self, env):
+        """T5: вход в визард кандидата — через экран согласия: сначала
+        CandW.consent с текстом и кнопками согласия, после «Согласен» —
+        обычный шаг имени."""
         await feed(env, upd(1, callback_query=cbq("role:cand", 42)))
+        assert await get_state(env, 42) == CandW.consent.state
+        assert texts.CONSENT_ASK in sent(env.main_bot)
+        assert "cand_consent:yes" in markup_datas(env.main_bot)
+        assert "cand_consent:no" in markup_datas(env.main_bot)
+        await feed(env, upd(2, callback_query=cbq("cand_consent:yes", 42)))
         assert await get_state(env, 42) == CandW.name.state
+        assert texts.CAND_NAME in sent(env.main_bot)
 
 
 # ---------------------------------------------------------------- 1.4 гейт
