@@ -7,7 +7,7 @@ last_ok_at, last_error, автоотключение на 96 неудачах, �
 """
 import pytest
 
-from aiogram.methods import SendMessage
+from aiogram.methods import EditMessageText, SendMessage
 
 from app import repo
 from app.models import utcnow
@@ -250,12 +250,19 @@ class TestChannelsPanel:
         await self._seed(sessions)
         await feed(env, upd(1, callback_query=cbq("adm:channels", ADMIN)))
         joined = "\n".join(tgmock.sent_texts(env.main_bot))
+        joined += "\n" + "\n".join(
+            e.text for e in tgmock.calls_of(env.main_bot, EditMessageText)
+            if e.text)
         assert "🟢 @healthy_jobs · +3 за 7д · ✅1 ❌1" in joined
         assert "🟡 @flaky_jobs" in joined
         assert "🔴 @dead_jobs" in joined
         assert "авто: да" in joined and "авто: нет" in joined
         datas = [d for kb in tgmock.sent_markups(env.main_bot)
                  for d in [b.callback_data for row in kb.inline_keyboard for b in row]]
+        datas += [d for e in tgmock.calls_of(env.main_bot, EditMessageText)
+                  if e.reply_markup
+                  for d in [b.callback_data
+                            for row in e.reply_markup.inline_keyboard for b in row]]
         assert "adm:ch:toggle:healthy_jobs" in datas
         assert "adm:ch:auto:healthy_jobs" in datas
 
@@ -285,7 +292,6 @@ class TestAddChannelNormalization:
     async def test_add_channel_accepts_all_forms(self, env, sessions,
                                                  monkeypatch):
         """E4: /add_channel понимает @name, t.me/s/name и полные ссылки."""
-        from app.tg_channels import ChannelClient
 
         class FakeClient:
             async def fetch_posts(self, name):

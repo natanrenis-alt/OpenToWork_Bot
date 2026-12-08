@@ -1,7 +1,10 @@
 """Инлайн-клавиатуры OpenToWork. Callback-данные короткие (лимит 64 байта)."""
 from __future__ import annotations
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import (
+    InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
+    ReplyKeyboardMarkup,
+)
 
 from . import texts
 from .roles import ROLES
@@ -241,11 +244,34 @@ def main_menu_kb(has_cand: bool, has_rec: bool, is_admin: bool = False) -> Inlin
     return _kb(rows)
 
 
+def menu_reply_kb(has_rec: bool) -> ReplyKeyboardMarkup:
+    """Постоянная reply-клавиатура (F1.1): быстрые действия всегда под рукой.
+
+    Рекрутерам добавляется второй ряд «Разместить/Кандидаты». Хендлеры этих
+    текстов регистрируются только с StateFilter(None) — визарды не
+    перехватываются.
+    """
+    rows = [[
+        KeyboardButton(text="🔎 Вакансии"),
+        KeyboardButton(text="👤 Профиль"),
+        KeyboardButton(text="⚙️ Настройки"),
+        KeyboardButton(text="☰ Меню"),
+    ]]
+    if has_rec:
+        rows.append([
+            KeyboardButton(text="📋 Разместить"),
+            KeyboardButton(text="🔎 Кандидаты"),
+        ])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+
+
 def settings_kb(has_cand: bool, has_rec: bool, cand_active: bool = True,
-                want_all: bool = False, rec_active: bool = True) -> InlineKeyboardMarkup:
+                want_all: bool = False, rec_active: bool = True,
+                is_admin: bool = False) -> InlineKeyboardMarkup:
     """Настройки по реальным профилям (A5): деактивация кандидата и
     рекрутера — отдельными кнопками; «Роли/Периодичность/Все вакансии» —
-    только при профиле кандидата."""
+    только при профиле кандидата. Смена роли и админ-панель — тоже здесь
+    (F1: постоянная reply-клавиатура заменила inline-меню)."""
     rows = []
     if has_cand:
         rows.append([cb("🎭 Роли и уровень", "settings:roles")])
@@ -257,6 +283,9 @@ def settings_kb(has_cand: bool, has_rec: bool, cand_active: bool = True,
     if has_rec:
         rows.append([cb("😴 Деактивировать профиль рекрутера" if rec_active
                         else "🟢 Активировать профиль рекрутера", "deact:rec")])
+    rows.append([cb("🔄 Сменить роль", "role:switch")])
+    if is_admin:
+        rows.append([cb("🛡 Админ-панель", "adm:panel")])
     rows.append([cb("⬅️ В меню", "menu:main")])
     return _kb(rows)
 

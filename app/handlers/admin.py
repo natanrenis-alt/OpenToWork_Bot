@@ -43,45 +43,66 @@ def is_admin(cfg: Config, user_id: int) -> bool:
 # ---------------------------------------------------------------- панель
 
 
+def render_stats(stats: dict, short: bool = False) -> str:
+    """F2: единый рендер статистики для панели (коротко) и /stats (полно).
+
+    Панель — первые 6 строк плюс кнопки; полный вариант добавляет доставки,
+    лайки за 24ч и репорты."""
+    lines = [
+        "🛡 <b>OpenToWork — статистика</b>",
+        "",
+        f"Пользователей: {stats['users']} "
+        f"(+{stats['users_new_24h']} за 24ч, +{stats['users_new_7d']} за 7д)",
+        f"Верифицировано: {stats['verified']} · "
+        f"заблокировали бота: {stats['blocked']} · забанено: {stats['banned']}",
+        f"Кандидаты: {stats['candidates']} активных · {stats['candidates_off']} скрыто",
+        f"Рекрутеры: {stats['recruiters']} активных · {stats['recruiters_off']} скрыто",
+        f"Вакансии: {stats['vac_approved']} опубликовано · "
+        f"{stats['vac_pending']} в модерации · {stats['vac_rejected']} отклонено",
+    ]
+    if short:
+        return "\n".join(lines)
+    via = stats.get("sent_by_via", {})
+    lines += [
+        "",
+        f"Доставок за 24ч: {stats['sent_24h']} "
+        f"(инстант {via.get('instant', 0)} · день {via.get('daily', 0)} · "
+        f"неделя {via.get('weekly', 0)} · лента {via.get('browse', 0)})",
+        f"Лайков вакансий: {stats['vac_likes']} всего · "
+        f"{stats['likes_24h']} за 24ч",
+        f"Лайков анкет: {stats['resume_likes']}",
+        f"Открытых репортов: {stats['reports']}",
+        f"Каналов парсинга: {stats['channels']}",
+    ]
+    return "\n".join(lines)
+
+
 @router.callback_query(F.data == "adm:panel")
-async def adm_panel(cb: CallbackQuery, ctx: Ctx):
+async def adm_panel(cb: CallbackQuery, ctx: Ctx, session):
+    """F1.2+F2: панель — короткая статистика (первые 6 строк) + кнопки;
+    редактируется на месте."""
     if not is_admin(ctx.cfg, cb.from_user.id):
         await cb.answer("Только для админа", show_alert=True)
         return
     await cb.answer()
-    stats = None
     async with ctx.sessions() as s:
         stats = await repo.admin_stats(s)
-    await cb.message.answer(
-        f"🛡 <b>Админ-панель</b>\n\n"
-        f"Кандидатов: {stats['candidates']} активных · {stats['candidates_off']} скрыто\n"
-        f"Рекрутеров: {stats['recruiters']} активных · {stats['recruiters_off']} скрыто\n"
-        f"Вакансий: {stats['vac_approved']} опубликовано · {stats['vac_pending']} в модерации · "
-        f"{stats['vac_rejected']} отклонено\n"
-        f"Лайков: {stats['vac_likes']} вакансий · {stats['resume_likes']} анкет\n"
-        f"Открытых репортов: {stats['reports']}\n"
-        f"Каналов парсинга: {stats['channels']}",
-        reply_markup=admin_panel_kb())
+    from app.handlers.common import safe_edit
+    await safe_edit(cb, render_stats(stats, short=True),
+                    reply_markup=admin_panel_kb())
 
 
 @router.callback_query(F.data == "adm:stats")
-async def adm_stats(cb: CallbackQuery, ctx: Ctx):
+async def adm_stats(cb: CallbackQuery, ctx: Ctx, session):
+    """F1.2+F2: полная статистика, редактируется на месте."""
     if not is_admin(ctx.cfg, cb.from_user.id):
         await cb.answer("Только для админа", show_alert=True)
         return
     await cb.answer()
     async with ctx.sessions() as s:
         stats = await repo.admin_stats(s)
-    await cb.message.answer(
-        "📊 <b>Статистика</b>\n\n"
-        f"Пользователей всего: {stats['users']}\n"
-        f"Кандидаты: {stats['candidates']} активных · {stats['candidates_off']} скрыто\n"
-        f"Рекрутеры: {stats['recruiters']} активных · {stats['recruiters_off']} скрыто\n"
-        f"Вакансии: {stats['vac_approved']} опубликовано · {stats['vac_pending']} в модерации · "
-        f"{stats['vac_rejected']} отклонено\n"
-        f"Лайки: {stats['vac_likes']} (вакансии) · {stats['resume_likes']} (анкеты)\n"
-        f"Репорты: {stats['reports']} открытых\n"
-        f"Каналы парсинга: {stats['channels']}")
+    from app.handlers.common import safe_edit
+    await safe_edit(cb, render_stats(stats), reply_markup=admin_panel_kb())
 
 
 # ---------------------------------------------------------------- рассылка
@@ -168,7 +189,8 @@ async def bc_go(cb: CallbackQuery, ctx: Ctx, state: FSMContext, session):
 @router.callback_query(F.data == "adm:channels")
 async def adm_channels(cb: CallbackQuery, ctx: Ctx, session):
     """E3: панель каналов — здоровье (🟢/🟡/🔴), +N за 7 дней, решения
-    модерации, автоодобрение; кнопки вкл/выкл и авто на каждый канал."""
+    модерации, автоодобрение; кнопки вкл/выкл и авто на каждый канал.
+    F1.2: редактируется на месте."""
     if not is_admin(ctx.cfg, cb.from_user.id):
         await cb.answer("Только для админа", show_alert=True)
         return
@@ -198,8 +220,9 @@ async def adm_channels(cb: CallbackQuery, ctx: Ctx, session):
     lines.append("\n🟢 — здоров · 🟡 — есть неудачи · 🔴 — отключён\n"
                  "Управление:\n/add_channel &lt;имя&gt; — добавить\n"
                  "/del_channel &lt;имя&gt; — убрать")
+    from app.handlers.common import safe_edit
     from app.keyboards import _kb
-    await cb.message.answer("\n".join(lines), reply_markup=_kb(rows))
+    await safe_edit(cb, "\n".join(lines), reply_markup=_kb(rows))
 
 
 @router.callback_query(F.data.startswith("adm:ch:"))

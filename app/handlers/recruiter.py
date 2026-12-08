@@ -193,8 +193,8 @@ async def _refuse_if_over_limit(m: Message, session, ctx: Ctx, uid: int) -> bool
     return False
 
 
-@router.message(Command("post"))
-async def cmd_post(m: Message, state: FSMContext, session, ctx: Ctx):
+async def start_post_flow(m: Message, state: FSMContext, session, ctx: Ctx):
+    """Общий вход в публикацию вакансии: /post и кнопка «📋 Разместить»."""
     if await _wizard_busy(m, state):
         return
     rec = await repo.get_recruiter(session, m.from_user.id)
@@ -206,6 +206,11 @@ async def cmd_post(m: Message, state: FSMContext, session, ctx: Ctx):
         return
     await state.set_state(VacW.mode)
     await m.answer(texts.VAC_MODE, reply_markup=vac_mode_kb())
+
+
+@router.message(Command("post"))
+async def cmd_post(m: Message, state: FSMContext, session, ctx: Ctx):
+    await start_post_flow(m, state, session, ctx)
 
 
 @router.callback_query(F.data == "post:start")
@@ -675,8 +680,8 @@ def _search_screen(data: dict) -> str:
     return _filters_line(data) + "\n\n" + texts.SEARCH_ASK
 
 
-@router.message(Command("search"))
-async def cmd_search(m: Message, state: FSMContext, session):
+async def start_search_flow(m: Message, state: FSMContext, session):
+    """Общий вход в поиск кандидатов: /search и кнопка «🔎 Кандидаты»."""
     if await _wizard_busy(m, state):
         return
     rec = await repo.get_recruiter(session, m.from_user.id)
@@ -688,6 +693,11 @@ async def cmd_search(m: Message, state: FSMContext, session):
     await state.set_state(Search.query)
     await state.update_data(f_role="", f_level="", f_country="", f_photo=False)
     await m.answer(_search_screen({}), reply_markup=search_filters_kb())
+
+
+@router.message(Command("search"))
+async def cmd_search(m: Message, state: FSMContext, session):
+    await start_search_flow(m, state, session)
 
 
 @router.callback_query(F.data == "search:start")

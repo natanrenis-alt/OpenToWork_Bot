@@ -241,12 +241,15 @@ class TestDeactivationSplit:
             assert (await repo.get_recruiter(s, 42)).active is False
 
     async def test_settings_kb_per_profile(self, env):
-        from aiogram.methods import SendMessage
+        """F1.2: экран настроек редактируется на месте (EditMessageText)."""
+        from aiogram.methods import EditMessageText
 
         await self._seed(env.sessions, cand=False, rec=True)
         await feed(env, upd(1, callback_query=cbq("settings:open", 42)))
         kb_calls = [c.reply_markup for c in
-                    tgmock.calls_of(env.main_bot, SendMessage) if c.reply_markup]
+                    tgmock.calls_of(env.main_bot, EditMessageText)
+                    if c.reply_markup]
+        assert kb_calls  # редактирование на месте, а не новое сообщение
         flat = [b.text for row in kb_calls[-1].inline_keyboard for b in row]
         assert any("профиль рекрутера" in t for t in flat)
         assert not any("Роли и уровень" in t for t in flat)  # кандидата нет

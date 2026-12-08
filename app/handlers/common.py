@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 
 from aiogram import F, Router
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, ChatMemberUpdated, Message
@@ -20,7 +20,7 @@ from app.fsm_storage import bind_session, unbind_session
 from app.gate import Gate
 from app.handlers import filters
 from app.keyboards import (
-    confirm_delete_kb, freq_kb, gate_kb, levels_kb, main_menu_kb,
+    confirm_delete_kb, freq_kb, gate_kb, levels_kb, menu_reply_kb,
     profile_edit_kb, roles_kb, role_choice_kb, settings_kb, verify_retry_kb,
 )
 from app.parsing import normalize_tg_contact
@@ -267,16 +267,13 @@ async def gate_check(cb: CallbackQuery, ctx: Ctx, gate: Gate, dbuser, state: FSM
     await show_main_menu(cb.message, state, ctx, dbuser, session)
 
 
-async def show_main_menu(m: Message, state: FSMContext, ctx: Ctx, dbuser,
-                         session, greeting: bool = True):
-    """Главное меню по реальным профилям (session обязателен: без него
-    профильные пользователи видели выбор роли «Кто вы?»)."""
-    await state.clear()
+async def menu_body(ctx: Ctx, session, dbuser) -> tuple[str, bool, bool]:
+    """Текст главного меню по реальным профилям. ("", False, False) —
+    профилей ещё нет, нужен выбор роли."""
     cand = await repo.get_candidate(session, dbuser.id)
     rec = await repo.get_recruiter(session, dbuser.id)
     if not cand and not rec:
-        await m.answer(texts.ROLE_CHOICE, reply_markup=role_choice_kb())
-        return
+        return "", False, False
     parts = []
     if cand:
         parts.append(texts.MENU_CANDIDATE)
@@ -285,8 +282,23 @@ async def show_main_menu(m: Message, state: FSMContext, ctx: Ctx, dbuser,
     if dbuser.is_admin:
         parts.append(texts.MENU_ADMIN.format(
             suggestion_bot="@" + (await ctx.admin_bot.me()).username))
-    await m.answer("\n\n".join(parts), reply_markup=main_menu_kb(
-        has_cand=bool(cand), has_rec=bool(rec), is_admin=dbuser.is_admin))
+    return "\n\n".join(parts), bool(cand), bool(rec)
+
+
+async def show_main_menu(m: Message, state: FSMContext, ctx: Ctx, dbuser,
+                         session, greeting: bool = True):
+    """Главное меню по реальным профилям (session обязателен: без него
+    профильные пользователи видели выбор роли «Кто вы?»).
+
+    F1.1: меню несёт постоянную reply-клавиатуру (🔎 Вакансии, 👤 Профиль,
+    ⚙️ Настройки, ☰ Меню; рекрутерам — второй ряд). Тексты меню перечисляют
+    команды для остального (избранное, мои вакансии)."""
+    await state.clear()
+    text, has_cand, has_rec = await menu_body(ctx, session, dbuser)
+    if not has_cand and not has_rec:
+        await m.answer(texts.ROLE_CHOICE, reply_markup=role_choice_kb())
+        return
+    await m.answer(text, reply_markup=menu_reply_kb(has_rec))
 
 
 @router.message(Command("help"))
@@ -294,10 +306,56 @@ async def cmd_help(m: Message):
     await m.answer(texts.HELP)
 
 
+# ---------------------------------------------------------------- кнопки постоянной клавиатуры (F1.1)
+# Только StateFilter(None): посреди визарда кнопки не перехватывают ответы.
+
+
+@router.message(StateFilter(None), F.text == "🔎 Вакансии")
+async def kb_vacancies(m: Message, ctx: Ctx, session):
+    from app.handlers.candidate import show_vacancies
+    await show_vacancies(m, ctx, session, m.from_user.id)
+
+
+@router.message(StateFilter(None), F.text == "👤 Профиль")
+async def kb_profile(m: Message, ctx: Ctx, session, state: FSMContext):
+    await show_profile(m, ctx, session, state, m.from_user)
+
+
+@router.message(StateFilter(None), F.text == "⚙️ Настройки")
+async def kb_settings(m: Message, ctx: Ctx, session):
+    text, kb = await _settings_screen(ctx, session, m.from_user)
+    await m.answer(text, reply_markup=kb)
+
+
+@router.message(StateFilter(None), F.text == "☰ Меню")
+async def kb_menu(m: Message, state: FSMContext, ctx: Ctx, dbuser, session):
+    await show_main_menu(m, state, ctx, dbuser, session)
+
+
+@router.message(StateFilter(None), F.text == "📋 Разместить")
+async def kb_post(m: Message, state: FSMContext, ctx: Ctx, session):
+    """То же, что /post (рекрутер)."""
+    from app.handlers.recruiter import start_post_flow
+    await start_post_flow(m, state, session, ctx)
+
+
+@router.message(StateFilter(None), F.text == "🔎 Кандидаты")
+async def kb_candidates(m: Message, state: FSMContext, session):
+    """То же, что /search (рекрутер)."""
+    from app.handlers.recruiter import start_search_flow
+    await start_search_flow(m, state, session)
+
+
 @router.callback_query(F.data == "menu:main")
-async def menu_main(cb: CallbackQuery, state: FSMContext, ctx: Ctx, dbuser, session):
+async def menu_main(cb: CallbackQuery, state: FSMContext, ctx: Ctx, dbuser,
+                    session):
+    """F1.2: меню редактируется на месте, а не новым сообщением."""
     await cb.answer()
-    await show_main_menu(cb.message, state, ctx, dbuser, session)
+    text, has_cand, has_rec = await menu_body(ctx, session, dbuser)
+    if not has_cand and not has_rec:
+        await cb.message.answer(texts.ROLE_CHOICE, reply_markup=role_choice_kb())
+        return
+    await safe_edit(cb, text)  # reply-клавиатура в чате уже активна
 
 
 # ---------------------------------------------------------------- верификация
@@ -729,17 +787,24 @@ async def rec_edit_invalid(m: Message):
     await m.answer(texts.NEED_TEXT)
 
 
+async def _settings_screen(ctx: Ctx, session, user) -> tuple[str, object]:
+    cand = await repo.get_candidate(session, user.id)
+    rec = await repo.get_recruiter(session, user.id)
+    kb = settings_kb(
+        has_cand=bool(cand), has_rec=bool(rec),
+        cand_active=bool(cand and cand.active),
+        want_all=bool(cand and cand.want_all),
+        rec_active=bool(rec and rec.active),
+        is_admin=ctx.cfg.is_admin(user.id))
+    return "⚙️ <b>Настройки</b>", kb
+
+
 @router.callback_query(F.data == "settings:open")
-async def settings_open(cb: CallbackQuery, session):
+async def settings_open(cb: CallbackQuery, ctx: Ctx, session):
+    """F1.2: настройки редактируются на месте."""
     await cb.answer()
-    cand = await repo.get_candidate(session, cb.from_user.id)
-    rec = await repo.get_recruiter(session, cb.from_user.id)
-    await cb.message.answer(
-        "⚙️ <b>Настройки</b>", reply_markup=settings_kb(
-            has_cand=bool(cand), has_rec=bool(rec),
-            cand_active=bool(cand and cand.active),
-            want_all=bool(cand and cand.want_all),
-            rec_active=bool(rec and rec.active)))
+    text, kb = await _settings_screen(ctx, session, cb.from_user)
+    await safe_edit(cb, text, reply_markup=kb)
 
 
 @router.callback_query(F.data == "settings:roles")
@@ -966,9 +1031,7 @@ async def finish_candidate_wizard(cb: CallbackQuery, state: FSMContext, ctx: Ctx
         await cb.message.answer(
             "💡 Если вы также ищете кандидатов — можно завести профиль "
             "рекрутера: /start → «Сменить роль».",
-            reply_markup=main_menu_kb(
-                has_cand=bool(cand), has_rec=False,
-                is_admin=bool(dbuser and dbuser.is_admin)))
+            reply_markup=menu_reply_kb(False))  # F1.1: постоянная клавиатура
     else:
         await show_main_menu(cb.message, state, ctx, dbuser, session)
     # первая подборка: что уже одобрено под профиль кандидата

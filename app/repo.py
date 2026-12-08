@@ -931,14 +931,37 @@ async def interrupt_broadcasts(s) -> list[Broadcast]:
 
 
 async def admin_stats(s) -> dict:
+    """Статистика для админ-панели. F2: добавлены новые пользователи за
+    24ч/7д, верифицированные/заблокированные/забаненные, доставки и лайки
+    за 24ч (по каналам доставки)."""
+    from datetime import timedelta
+
     async def _count(model, *conds):
         q = select(func.count()).select_from(model)
         for c in conds:
             q = q.where(c)
         return int(await s.scalar(q) or 0)
 
+    now = utcnow()
+    sent_24h = int(await s.scalar(
+        select(func.count()).select_from(SentVacancy).where(
+            SentVacancy.sent_at >= now - timedelta(hours=24))) or 0)
+    # разбивка доставок за 24ч по каналам (instant/daily/weekly/browse)
+    via_rows = (await s.execute(
+        select(SentVacancy.via, func.count())
+        .where(SentVacancy.sent_at >= now - timedelta(hours=24))
+        .group_by(SentVacancy.via))).all()
+    sent_by_via = {via: int(cnt or 0) for via, cnt in via_rows}
+
     return {
         "users": await _count(User, User.blocked.is_(False)),
+        "users_new_24h": await _count(
+            User, User.created_at >= now - timedelta(hours=24)),
+        "users_new_7d": await _count(
+            User, User.created_at >= now - timedelta(days=7)),
+        "verified": await _count(User, User.verified_at.is_not(None)),
+        "blocked": await _count(User, User.blocked.is_(True)),
+        "banned": await _count(User, User.banned.is_(True)),
         "candidates": await _count(CandidateProfile, CandidateProfile.active.is_(True)),
         "candidates_off": await _count(CandidateProfile, CandidateProfile.active.is_(False)),
         "recruiters": await _count(RecruiterProfile, RecruiterProfile.active.is_(True)),
@@ -947,8 +970,12 @@ async def admin_stats(s) -> dict:
         "vac_approved": await _count(Vacancy, Vacancy.status == "approved"),
         "vac_rejected": await _count(Vacancy, Vacancy.status == "rejected"),
         "vac_likes": await _count(VacancyLike),
+        "likes_24h": await _count(
+            VacancyLike, VacancyLike.created_at >= now - timedelta(hours=24)),
         "resume_likes": await _count(ResumeLike),
         "reports": await _count(VacancyReport, VacancyReport.resolved.is_(False))
         + await _count(ResumeReport, ResumeReport.resolved.is_(False)),
         "channels": await _count(Channel, Channel.enabled.is_(True)),
+        "sent_24h": sent_24h,
+        "sent_by_via": sent_by_via,
     }
