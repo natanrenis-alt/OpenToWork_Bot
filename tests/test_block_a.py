@@ -367,15 +367,34 @@ class TestModerationCard:
         async with env.sessions() as s:
             assert (await repo.get_vacancy(s, vid)).pushed_at is not None
 
-    async def test_reject_sends_status_message(self, env):
+    async def test_reject_shows_reasons_then_rejects(self, env):
+        """C3.1: «Отклонить» сначала показывает причины; выбор причины
+        отклоняет вакансию с rejection_note."""
+        from app import repo as repo_mod
+
         vid = await seed_pending(env.sessions)
         _detach_routers()
         adp = build_admin_dispatcher(env.ctx)
         await adp.feed_update(env.admin_bot, upd(
             1, callback_query=cbq(f"mod:{vid}:no", ADMIN, message=msg("card", ADMIN))))
-        assert tgmock.calls_of(env.admin_bot, EditMessageReplyMarkup)
+        # карточка ещё НЕ отклонена — вместо этого клавиатура причин
+        async with env.sessions() as s:
+            assert (await repo_mod.get_vacancy(s, vid)).status == "pending"
+        edits = tgmock.calls_of(env.admin_bot, EditMessageReplyMarkup)
+        assert edits and edits[-1].reply_markup is not None
+        datas = [b.callback_data for row in
+                 edits[-1].reply_markup.inline_keyboard for b in row]
+        assert f"modr:{vid}:spam" in datas
+        # выбор причины — отклонение с note
+        await adp.feed_update(env.admin_bot, upd(
+            2, callback_query=cbq(f"modr:{vid}:spam", ADMIN,
+                                  message=msg("card", ADMIN))))
+        async with env.sessions() as s:
+            v = await repo_mod.get_vacancy(s, vid)
+            assert v.status == "rejected"
+            assert v.rejection_note == "Спам / реклама"
         statuses = [c.text for c in tgmock.calls_of(env.admin_bot, SendMessage)]
-        assert texts.MOD_REJECTED in statuses
+        assert any("Отклонено" in t for t in statuses)
 
 
 # ---------------------------------------------------------------- A7

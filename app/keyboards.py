@@ -350,9 +350,70 @@ def broadcast_confirm_kb() -> InlineKeyboardMarkup:
 
 # ---------------------------------------------------------------- предложка
 
+MOD_REJECT_REASONS = {
+    "nocontact": "Нет контакта",
+    "spam": "Спам / реклама",
+    "dup": "Дубликат",
+    "notvac": "Не вакансия",
+    "none": "Без причины",
+}
+
 
 def moderation_kb(vacancy_id: int) -> InlineKeyboardMarkup:
+    """Три кнопки карточки модерации (C3.3): одобрить, отклонить (с выбором
+    причины), роли."""
     return _kb([
-        [cb("✅ Одобрить", f"mod:{vacancy_id}:ok", ),
+        [cb("✅ Одобрить", f"mod:{vacancy_id}:ok"),
          cb("❌ Отклонить", f"mod:{vacancy_id}:no")],
+        [cb("🎭 Роли", f"mro:{vacancy_id}")],
+    ])
+
+
+def mod_reject_reasons_kb(vacancy_id: int) -> InlineKeyboardMarkup:
+    """Причины отклонения (C3.1): выбор вместо мгновенного reject."""
+    rows = [[cb(text, f"modr:{vacancy_id}:{code}")]
+            for code, text in MOD_REJECT_REASONS.items()]
+    return _kb(rows)
+
+
+def moderation_roles_kb(vacancy_id: int, page: int,
+                        selected: set[str]) -> InlineKeyboardMarkup:
+    """Мультивыбор ролей вакансии в предложке (C3.2): как roles_kb,
+    но колбэки mr:<vid>:<slug>:<page>, навигация mrp:<vid>:<page>,
+    «Готово» → mrd:<vid>."""
+    total_pages = (len(ROLES) + ROLES_PER_PAGE - 1) // ROLES_PER_PAGE
+    page = max(0, min(page, total_pages - 1))
+    chunk = ROLES[page * ROLES_PER_PAGE:(page + 1) * ROLES_PER_PAGE]
+    rows = [
+        [cb(("✓ " if r.slug in selected else "") + r.title,
+            f"mr:{vacancy_id}:{r.slug}:{page}")]
+        for r in chunk
+    ]
+    nav = []
+    if page > 0:
+        nav.append(cb("‹", f"mrp:{vacancy_id}:{page - 1}"))
+    nav.append(cb(f"· {page + 1}/{total_pages} ·", f"mrp:{vacancy_id}:{page}"))
+    if page < total_pages - 1:
+        nav.append(cb("›", f"mrp:{vacancy_id}:{page + 1}"))
+    rows.append(nav)
+    rows.append([cb("✔️ Готово", f"mrd:{vacancy_id}")])
+    return _kb(rows)
+
+
+# ---------------------------------------------------------------- публикация вакансии: режим и превью (C1)
+
+
+def vac_mode_kb() -> InlineKeyboardMarkup:
+    """C1: способ публикации вакансии — текст целиком или по шагам."""
+    return _kb([
+        [cb("📝 Вставить текст целиком", "vmode:text")],
+        [cb("🧩 По шагам", "vmode:steps")],
+    ])
+
+
+def vac_preview_kb() -> InlineKeyboardMarkup:
+    """C1: превью вакансии из целого текста."""
+    return _kb([
+        [cb("✅ Отправить на модерацию", "vp:go")],
+        [cb("✏️ Поправить заголовок", "vp:title"), cb("❌ Отмена", "vp:cancel")],
     ])

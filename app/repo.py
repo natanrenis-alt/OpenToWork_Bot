@@ -355,8 +355,9 @@ async def insert_parsed_vacancy(s, pv: ParsedVacancy, *, ttl_days: int = 21,
         status="pending",
         posted_at=posted_dt,
     )
-    if auto_approve and v.roles:
-        # доверенный источник: дедуп пройден, роли есть — сразу в общий пул
+    if auto_approve and v.roles and pv.source != "recruiter":
+        # доверенный источник: дедуп пройден, роли есть — сразу в общий пул.
+        # Вакансии рекрутеров — всегда только в модерацию (C4.3)
         v.status = "approved"
         v.approved_at = utcnow()
         v.decided_by = 0
@@ -389,6 +390,50 @@ async def pending_unpushed(s, limit: int = 10) -> list[Vacancy]:
         .limit(limit)
     )
     return list(await s.scalars(q))
+
+
+async def count_recruiter_pending(s, user_id: int) -> int:
+    """C2.1: сколько вакансий рекрутера ждут модерации (closed не в счёт)."""
+    return int(await s.scalar(
+        select(func.count()).select_from(Vacancy).where(
+            Vacancy.author_user_id == user_id,
+            Vacancy.status == "pending")) or 0)
+
+
+async def count_recruiter_submitted(s, user_id: int, hours: int = 24) -> int:
+    """C2.1: отправки рекрутера за последние hours часов (без closed)."""
+    border = utcnow() - timedelta(hours=hours)
+    return int(await s.scalar(
+        select(func.count()).select_from(Vacancy).where(
+            Vacancy.author_user_id == user_id,
+            Vacancy.created_at >= border,
+            Vacancy.status != "closed")) or 0)
+
+
+async def recruiter_vacancies(s, user_id: int, *, limit: int = 10,
+                              offset: int = 0) -> tuple[list[Vacancy], int]:
+    """C2.2: «Мои вакансии» — страница + сколько всего (свежие первыми)."""
+    total = int(await s.scalar(
+        select(func.count()).select_from(Vacancy).where(
+            Vacancy.author_user_id == user_id)) or 0)
+    q = (select(Vacancy).where(Vacancy.author_user_id == user_id)
+         .order_by(Vacancy.created_at.desc())
+         .offset(offset).limit(limit))
+    return list(await s.scalars(q)), total
+
+
+async def close_recruiter_vacancy(s, user_id: int,
+                                  vacancy_id: int) -> Vacancy | None:
+    """C2.2: снять вакансию с публикации (только владелец; только из
+    pending/approved). None — не найдена/чужая/уже закрыта."""
+    v = await s.get(Vacancy, vacancy_id)
+    if v is None or v.author_user_id != user_id:
+        return None
+    if v.status not in ("pending", "approved"):
+        return None
+    v.status = "closed"
+    await s.flush()
+    return v
 
 
 async def count_pending(s) -> int:

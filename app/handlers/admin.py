@@ -180,6 +180,39 @@ async def adm_channels(cb: CallbackQuery, ctx: Ctx, session):
     await cb.message.answer("\n".join(lines))
 
 
+@router.callback_query(F.data.startswith("adm:ch:"))
+async def adm_channel_toggle(cb: CallbackQuery, ctx: Ctx, session):
+    """adm:ch:auto:<name> — автоодобрение (C4); adm:ch:toggle:<name> — вкл/выкл."""
+    if not is_admin(ctx.cfg, cb.from_user.id):
+        await cb.answer("Только для админа", show_alert=True)
+        return
+    parts = cb.data.split(":", 3)
+    if len(parts) < 4:
+        await cb.answer()
+        return
+    action, name = parts[2], parts[3]
+    if action == "auto":
+        ch = await repo.toggle_channel_auto_approve(session, name)
+        if ch is None:
+            await cb.answer(f"Канал @{name} не найден", show_alert=True)
+            return
+        await cb.answer()
+        await cb.message.answer(
+            f"🤖 Канал @{html.quote(ch.name)}: автоодобрение "
+            f"{'включено' if ch.auto_approve else 'выключено'} — вакансии с "
+            f"ролями публикуются без модерации.")
+        return
+    # toggle: вкл/выкл канала (включение сбрасывает здоровье, E2)
+    ch = await repo.toggle_channel_enabled(session, name)
+    if ch is None:
+        await cb.answer(f"Канал @{name} не найден", show_alert=True)
+        return
+    await cb.answer()
+    await cb.message.answer(
+        f"{'🟢 Канал' if ch.enabled else '⚪️ Канал'} @{html.quote(ch.name)} "
+        f"{'включён' if ch.enabled else 'выключен'}.")
+
+
 @router.message(Command("add_channel"))
 async def cmd_add_channel(m: Message, ctx: Ctx, session):
     if not is_admin(ctx.cfg, m.from_user.id):

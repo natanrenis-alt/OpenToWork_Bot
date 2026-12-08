@@ -5,6 +5,10 @@
 Одобренная вакансия попадает в общий пул — доставка кандидатам идёт
 фоновым циклом instant_delivery_tick в runner.py (A3): колбэк только
 ставит статус, никакой рассылки из него не запускается.
+
+C3: отклонение — с выбором причины (модератор видит, рекрутер получает
+её в rejection_note и уведомлением); кнопка «🎭 Роли» правит теги
+вакансии прямо в карточке модерации.
 """
 from __future__ import annotations
 
@@ -13,12 +17,18 @@ import logging
 
 from aiogram import F, Router, html
 from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from app import repo, texts
 from app.cards import vacancy_card_html
 from app.distribution import Ctx
+from app.keyboards import (
+    MOD_REJECT_REASONS, mod_reject_reasons_kb, moderation_kb,
+    moderation_roles_kb,
+)
 from app.models import CandidateProfile, ResumeReport, Vacancy, VacancyReport
+from app.roles import ROLES_BY_SLUG
 
 log = logging.getLogger("otw.adminbot")
 
@@ -65,6 +75,26 @@ async def requeue_cmd(m: Message, ctx: Ctx):
     await m.answer(f"Возвращено в очередь: {n}")
 
 
+async def _notify_recruiter(ctx: Ctx, v: Vacancy, approved: bool,
+                            note: str = "") -> None:
+    """Уведомление рекрутеру о решении модератора (C2.3): в основной бот.
+
+    Forbidden (заблокировал бота) и прочие ошибки доставки проглатываются."""
+    if not v.author_user_id:
+        return
+    title = html.quote((v.title or "")[:80])
+    if approved:
+        text = texts.NOTIFY_VAC_APPROVED.format(title=title)
+    else:
+        text = texts.NOTIFY_VAC_REJECTED.format(title=title)
+        if note:
+            text += f"\nПричина: {html.quote(note)}"
+    try:
+        await ctx.bot.send_message(v.author_user_id, text, parse_mode="HTML")
+    except Exception as e:  # noqa: BLE001 — уведомление не критично
+        log.debug("Уведомление рекрутера %s не дошло: %s", v.author_user_id, e)
+
+
 @router.callback_query(F.data.startswith("mod:"))
 async def moderate(cb: CallbackQuery, ctx: Ctx):
     if not _admin_only(ctx, cb.from_user.id):
@@ -72,6 +102,13 @@ async def moderate(cb: CallbackQuery, ctx: Ctx):
         return
     _, vid_s, verdict = cb.data.split(":", 2)
     vid = int(vid_s)
+    if verdict == "no":
+        # C3.1: вместо мгновенного отклонения — выбор причины
+        await cb.answer()
+        with contextlib.suppress(Exception):
+            await cb.message.edit_reply_markup(
+                reply_markup=mod_reject_reasons_kb(vid))
+        return
     async with ctx.sessions() as s:
         v = await repo.decide_vacancy(s, vid, verdict == "ok", cb.from_user.id)
         if v is None:
@@ -88,10 +125,126 @@ async def moderate(cb: CallbackQuery, ctx: Ctx):
         await cb.answer("Одобрено")
         with contextlib.suppress(Exception):
             await cb.message.reply(texts.MOD_APPROVED_QUEUED)
+        await _notify_recruiter(ctx, v, approved=True)
     else:
         await cb.answer("Отклонено")
         with contextlib.suppress(Exception):
             await cb.message.reply(texts.MOD_REJECTED)
+
+
+@router.callback_query(F.data.startswith("modr:"))
+async def moderate_reject_reason(cb: CallbackQuery, ctx: Ctx):
+    """C3.1: modr:<id>:<code> — отклонить с причиной (текст идёт в
+    rejection_note и уведомление рекрутеру)."""
+    if not _admin_only(ctx, cb.from_user.id):
+        await cb.answer("Только для админа", show_alert=True)
+        return
+    _, vid_s, code = cb.data.split(":", 2)
+    vid = int(vid_s)
+    reason = MOD_REJECT_REASONS.get(code, "")
+    if code == "none":
+        reason = ""
+    async with ctx.sessions() as s:
+        v = await repo.decide_vacancy(s, vid, False, cb.from_user.id,
+                                      note=reason)
+        if v is None:
+            await cb.answer("Уже решена ранее", show_alert=False)
+            return
+        await s.commit()
+    await cb.answer("Отклонено")
+    with contextlib.suppress(Exception):
+        await cb.message.edit_reply_markup(reply_markup=None)
+    with contextlib.suppress(Exception):
+        note_line = f": {reason}" if reason else ""
+        await cb.message.reply(f"❌ Отклонено{note_line}")
+    await _notify_recruiter(ctx, v, approved=False, note=reason)
+
+
+# ---------------------------------------------------------------- правка ролей (C3.2)
+
+
+@router.callback_query(F.data.startswith("mro:"))
+async def moderation_roles_open(cb: CallbackQuery, ctx: Ctx, state: FSMContext):
+    """«🎭 Роли» на карточке модерации: открыть мультивыбор (текущие роли
+    вакансии — предвыбраны)."""
+    if not _admin_only(ctx, cb.from_user.id):
+        await cb.answer("Только для админа", show_alert=True)
+        return
+    vid = int(cb.data.split(":")[1])
+    async with ctx.sessions() as s:
+        v = await repo.get_vacancy(s, vid)
+        if v is None or v.status != "pending":
+            await cb.answer("Вакансия уже не в модерации", show_alert=True)
+            return
+        current = set(v.roles or [])
+    await cb.answer()
+    await state.update_data({f"mr_sel:{vid}": sorted(current)})
+    await cb.message.answer(
+        f"🎭 <b>Роли вакансии #{vid}</b>\n\n"
+        "Вакансия без ролей видна только кандидатам с «Все вакансии» — "
+        "проставьте хотя бы одну.",
+        reply_markup=moderation_roles_kb(vid, 0, current))
+
+
+@router.callback_query(F.data.startswith("mr:"))
+async def moderation_role_toggle(cb: CallbackQuery, ctx: Ctx, state: FSMContext):
+    if not _admin_only(ctx, cb.from_user.id):
+        await cb.answer("Только для админа", show_alert=True)
+        return
+    _, vid_s, slug, page_s = cb.data.split(":", 3)
+    vid, page = int(vid_s), int(page_s)
+    if slug not in ROLES_BY_SLUG:
+        await cb.answer("Неизвестная роль", show_alert=True)
+        return
+    data = await state.get_data()
+    sel = set(data.get(f"mr_sel:{vid}") or [])
+    sel.symmetric_difference_update({slug})
+    await state.update_data({f"mr_sel:{vid}": sorted(sel)})
+    await cb.answer(f"Выбрано ролей: {len(sel)}")
+    with contextlib.suppress(Exception):
+        await cb.message.edit_reply_markup(
+            reply_markup=moderation_roles_kb(vid, page, sel))
+
+
+@router.callback_query(F.data.startswith("mrp:"))
+async def moderation_role_page(cb: CallbackQuery, ctx: Ctx, state: FSMContext):
+    if not _admin_only(ctx, cb.from_user.id):
+        await cb.answer("Только для админа", show_alert=True)
+        return
+    _, vid_s, page_s = cb.data.split(":", 2)
+    vid, page = int(vid_s), int(page_s)
+    data = await state.get_data()
+    sel = set(data.get(f"mr_sel:{vid}") or [])
+    await cb.answer()
+    with contextlib.suppress(Exception):
+        await cb.message.edit_reply_markup(
+            reply_markup=moderation_roles_kb(vid, page, sel))
+
+
+@router.callback_query(F.data.startswith("mrd:"))
+async def moderation_roles_done(cb: CallbackQuery, ctx: Ctx, state: FSMContext):
+    """«Готово»: вакансия получает выбранные роли, клавиатура карточки
+    возвращается (C3.2)."""
+    if not _admin_only(ctx, cb.from_user.id):
+        await cb.answer("Только для админа", show_alert=True)
+        return
+    vid = int(cb.data.split(":")[1])
+    data = await state.get_data()
+    sel = sorted(set(data.get(f"mr_sel:{vid}") or []))
+    async with ctx.sessions() as s:
+        v = await repo.get_vacancy(s, vid)
+        if v is None:
+            await cb.answer("Вакансия не найдена", show_alert=True)
+            return
+        v.roles = [r for r in sel if r in ROLES_BY_SLUG]
+        await s.commit()
+    await state.update_data({f"mr_sel:{vid}": None})
+    await cb.answer("Роли обновлены")
+    with contextlib.suppress(Exception):
+        await cb.message.edit_text(
+            f"✅ Роли вакансии #{vid} обновлены: "
+            f"{html.quote(', '.join(ROLES_BY_SLUG[r].title for r in v.roles) or '—')}",
+            reply_markup=moderation_kb(vid))
 
 
 # ---------------------------------------------------------------- репорты
@@ -180,7 +333,6 @@ def _moderation_extra(v) -> str:
     """Строка источника под карточкой: считается заранее, чтобы вместе
     с карточкой гарантированно влезть в лимит сообщения."""
     from html import escape as url_escape
-    from app.roles import ROLES_BY_SLUG
 
     bits = [f"📦 Источник: <b>{html.quote(v.source)}</b>"]
     if v.author_user_id:
@@ -188,6 +340,9 @@ def _moderation_extra(v) -> str:
     role_titles = [ROLES_BY_SLUG[r].title for r in (v.roles or []) if r in ROLES_BY_SLUG]
     if role_titles:
         bits.append("роли: " + html.quote(", ".join(role_titles[:4])))
+    else:
+        # C3.2: вакансия без ролей видна только кандидатам с «Все вакансии»
+        bits.append("⚠️ роли не определены")
     if v.grade:
         bits.append("уровень: " + html.quote(v.grade))
     if v.url:

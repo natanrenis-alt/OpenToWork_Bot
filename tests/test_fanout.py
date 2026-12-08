@@ -181,6 +181,7 @@ class TestModerationCallback:
         assert tgmock.calls_of(env.main_bot, SendMessage) == []
 
     async def test_reject_flow(self, env):
+        """C3.1: отклонение — сначала причины, затем reject с note."""
         vid = await seed(env)
         adp = self._admin_dp(env)
         admin = 8111750343
@@ -188,6 +189,12 @@ class TestModerationCallback:
         await adp.feed_update(env.admin_bot, upd(
             1, callback_query=cbq(f"mod:{vid}:no", admin, message=card)))
         async with env.sessions() as s:
+            # ещё pending: ждём выбор причины
+            assert (await repo.get_vacancy(s, vid)).status == "pending"
+        await adp.feed_update(env.admin_bot, upd(
+            2, callback_query=cbq(f"modr:{vid}:dup", admin, message=card)))
+        async with env.sessions() as s:
             v = await repo.get_vacancy(s, vid)
             assert v.status == "rejected"
+            assert v.rejection_note == "Дубликат"
         assert tgmock.calls_of(env.main_bot, SendMessage) == []

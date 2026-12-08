@@ -67,8 +67,9 @@ class TestWizardCommandProtection:
             await s.commit()
         await set_state(env, 42, Search.results, {"result_ids": [7], "offset": 0})
         await feed(env, upd(1, message=msg("/post", 42)))
-        assert await get_state(env, 42) == VacW.title.state
-        assert texts.VAC_TITLE in await answer_texts(env)
+        # C1: сначала выбор способа публикации
+        assert await get_state(env, 42) == VacW.mode.state
+        assert texts.VAC_MODE in await answer_texts(env)
 
     async def test_search_restart_from_results(self, env, sessions):
         """При активном поиске /search просто начинает новый."""

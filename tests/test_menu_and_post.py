@@ -52,8 +52,9 @@ class TestPostStart:
                                      company="ACME", contact="@natan_hr")
             await s.commit()
         await feed(env, upd(1, callback_query=cbq("post:start", 42)))
-        assert await get_state(env, 42) == VacW.title.state
-        assert texts.VAC_TITLE in "\n".join(tgmock.sent_texts(env.main_bot))
+        # C1: сначала выбор способа публикации
+        assert await get_state(env, 42) == VacW.mode.state
+        assert texts.VAC_MODE in "\n".join(tgmock.sent_texts(env.main_bot))
 
     async def test_post_start_busy_guard(self, env):
         await set_state(env, 42, CandW.name)

@@ -124,6 +124,16 @@ class Config:
     instant_max_per_tick: int = field(default_factory=lambda: _env_int("INSTANT_MAX_PER_TICK", 3))
     instant_max_per_day: int = field(default_factory=lambda: _env_int("INSTANT_MAX_PER_DAY", 15))
 
+    # --- лимиты рекрутера (C2.1); админ без лимитов ---
+    recruiter_max_pending: int = field(default_factory=lambda: _env_int(
+        "RECRUITER_MAX_PENDING", 5))
+    recruiter_max_per_day: int = field(default_factory=lambda: _env_int(
+        "RECRUITER_MAX_PER_DAY", 10))
+
+    # --- антискрейп поиска кандидатов (D5) ---
+    search_daily_limit: int = field(default_factory=lambda: _env_int(
+        "SEARCH_DAILY_LIMIT", 150))
+
     # --- прочее ---
     gate_cache_sec: int = field(default_factory=lambda: _env_int("GATE_CACHE_SEC", 300))
     gate_neg_cache_sec: int = field(default_factory=lambda: _env_int("GATE_NEG_CACHE_SEC", 10))

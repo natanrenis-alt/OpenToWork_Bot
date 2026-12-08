@@ -12,12 +12,15 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
 from app import repo, texts
+from app.cards import vacancy_card_html
 from app.distribution import Ctx, send_candidate_card, send_cv
 from app.handlers.filters import TEXT, TEXT_OR_SKIP
 from app.keyboards import (
     REPORT_REASONS, format_kb, pager_kb, report_action_kb, report_reasons_kb,
-    search_filters_kb, skip_kb, vac_level_kb,
+    search_filters_kb, skip_kb, vac_level_kb, vac_mode_kb, vac_preview_kb,
 )
+from app.keyboards import _kb, cb as cbb
+from app.models import utcnow
 from app.parsing import TGContact, normalize_tg_contact
 from app.roles import ROLES_BY_SLUG
 from app.textparse import parse_vacancy_text
@@ -35,6 +38,7 @@ class RecW(StatesGroup):
 
 
 class VacW(StatesGroup):
+    mode = State()      # C1: текст целиком или по шагам
     title = State()
     company = State()
     salary = State()
@@ -44,6 +48,10 @@ class VacW(StatesGroup):
     desc = State()
     contact = State()
     confirm = State()
+    paste = State()     # C1: ожидаем текст вакансии целиком
+    qtitle = State()    # C1: поправить заголовок превью
+    qcontact = State()  # C1: в тексте не нашёлся контакт
+    preview = State()   # C1: превью с кнопками отправки/правки/отмены
 
 
 class Search(StatesGroup):
@@ -161,8 +169,31 @@ async def _wizard_busy(m: Message, state: FSMContext) -> bool:
     return True
 
 
+
+async def _refuse_if_over_limit(m: Message, session, ctx: Ctx, uid: int) -> bool:
+    """C2.1: лимиты публикаций. True = отказали (ответ уже отправлен).
+
+    Не больше RECRUITER_MAX_PENDING в модерации и не больше
+    RECRUITER_MAX_PER_DAY отправок за 24 часа. Админ без лимитов.
+    Закрытые (closed) вакансии не в счёт.
+    """
+    if ctx.cfg.is_admin(uid):
+        return False
+    pending = await repo.count_recruiter_pending(session, uid)
+    if pending >= ctx.cfg.recruiter_max_pending:
+        await m.answer(texts.VAC_LIMIT_PENDING.format(
+            pending=pending, max=ctx.cfg.recruiter_max_pending))
+        return True
+    submitted = await repo.count_recruiter_submitted(session, uid, hours=24)
+    if submitted >= ctx.cfg.recruiter_max_per_day:
+        await m.answer(texts.VAC_LIMIT_DAY.format(
+            sent=submitted, max=ctx.cfg.recruiter_max_per_day))
+        return True
+    return False
+
+
 @router.message(Command("post"))
-async def cmd_post(m: Message, state: FSMContext, session):
+async def cmd_post(m: Message, state: FSMContext, session, ctx: Ctx):
     if await _wizard_busy(m, state):
         return
     rec = await repo.get_recruiter(session, m.from_user.id)
@@ -170,12 +201,14 @@ async def cmd_post(m: Message, state: FSMContext, session):
         await state.set_state(RecW.name)
         await m.answer("Сначала короткий профиль рекрутера.\n\n" + texts.REC_NAME)
         return
-    await state.set_state(VacW.title)
-    await m.answer(texts.VAC_TITLE)
+    if await _refuse_if_over_limit(m, session, ctx, m.from_user.id):
+        return
+    await state.set_state(VacW.mode)
+    await m.answer(texts.VAC_MODE, reply_markup=vac_mode_kb())
 
 
 @router.callback_query(F.data == "post:start")
-async def post_start(cb: CallbackQuery, state: FSMContext, session):
+async def post_start(cb: CallbackQuery, state: FSMContext, session, ctx: Ctx):
     """Кнопка меню «Разместить вакансию» (P0-3: раньше не обрабатывалась)."""
     await cb.answer()
     if await _wizard_busy(cb.message, state):
@@ -185,8 +218,153 @@ async def post_start(cb: CallbackQuery, state: FSMContext, session):
         await state.set_state(RecW.name)
         await cb.message.answer("Сначала короткий профиль рекрутера.\n\n" + texts.REC_NAME)
         return
+    if await _refuse_if_over_limit(cb.message, session, ctx, cb.from_user.id):
+        return
+    await state.set_state(VacW.mode)
+    await cb.message.answer(texts.VAC_MODE, reply_markup=vac_mode_kb())
+
+
+@router.callback_query(VacW.mode, F.data.in_(("vmode:text", "vmode:steps")))
+async def vac_mode(cb: CallbackQuery, state: FSMContext):
+    """C1: выбор способа публикации — текст целиком или по шагам."""
+    await cb.answer()
+    if cb.data == "vmode:text":
+        await state.set_state(VacW.paste)
+        await cb.message.answer(texts.VAC_PASTE)
+        return
     await state.set_state(VacW.title)
     await cb.message.answer(texts.VAC_TITLE)
+
+
+# --- C1: быстрая публикация текстом целиком ---
+
+QUICK_TEXT_MIN = 100
+
+
+def _quick_pv(data: dict, user_id: int):
+    """Собрать ParsedVacancy из вставленного текста (+оверрайды заголовка
+    и контакта из FSM)."""
+    text = data.get("v_fulltext", "")
+    digest = zlib.crc32(text.encode("utf-8")) & 0xFFFFFFF
+    pv = parse_vacancy_text(text, source="recruiter",
+                            external_id=f"recruiter:{user_id}:{digest:08x}")
+    if data.get("v_title"):
+        pv.title = data["v_title"][:200]
+    if data.get("v_contact"):
+        username = data["v_contact"].lstrip("@")
+        pv.contacts = [TGContact("username", username, f"@{username}",
+                                 f"https://t.me/{username}")]
+    return pv
+
+
+def _preview_card(pv) -> str:
+    """Превью-карточка без записи в БД (объект Vacancy вне сессии)."""
+    from app.models import Vacancy
+
+    primary = pv.primary_contact
+    v = Vacancy(
+        title=(pv.title or "")[:250], company=(pv.company or "")[:120],
+        salary=(pv.salary or "")[:120], work_format=pv.work_format[:60],
+        employment=pv.employment[:60], grade=pv.grade or "",
+        location=(pv.location or "")[:120], description=pv.description or "",
+        skills=list(pv.skills or [])[:10],
+        contact_kind=primary.kind if primary else "",
+        contact_value=primary.value if primary else "",
+        contact_display=(primary.display if primary else "")[:120],
+        contact_url=(primary.url if primary else "")[:250],
+        posted_at=utcnow())
+    return vacancy_card_html(v, 0)
+
+
+@router.message(VacW.paste, TEXT)
+async def vac_paste(m: Message, state: FSMContext):
+    """Текст вакансии целиком (не менее 100 символов) -> разбор -> превью."""
+    text = m.text.strip()
+    if len(text) < QUICK_TEXT_MIN:
+        await m.answer(texts.VAC_PASTE_TOO_SHORT.format(min=QUICK_TEXT_MIN))
+        return
+    await state.update_data(v_fulltext=text[:6000], v_title="", v_contact="")
+    data = await state.get_data()
+    pv = _quick_pv(data, m.from_user.id)
+    if not (pv.primary_contact and pv.primary_contact.is_personal):
+        # контакта в тексте нет — спросим отдельным шагом (валидация B3)
+        await state.set_state(VacW.qcontact)
+        await m.answer(texts.VAC_QUICK_CONTACT)
+        return
+    await state.set_state(VacW.preview)
+    await m.answer(texts.VAC_PREVIEW)
+    await m.answer(_preview_card(pv), reply_markup=vac_preview_kb())
+
+
+@router.message(VacW.paste)
+async def vac_paste_invalid(m: Message):
+    await m.answer(texts.NEED_TEXT)
+
+
+@router.message(VacW.qcontact, TEXT)
+async def vac_quick_contact(m: Message, state: FSMContext):
+    normalized = normalize_tg_contact((m.text or "").strip())
+    if normalized is None:
+        await m.answer(texts.CONTACT_INVALID)
+        return
+    await state.update_data(v_contact="@" + normalized[0])
+    data = await state.get_data()
+    pv = _quick_pv(data, m.from_user.id)
+    await state.set_state(VacW.preview)
+    await m.answer(texts.VAC_PREVIEW)
+    await m.answer(_preview_card(pv), reply_markup=vac_preview_kb())
+
+
+@router.message(VacW.qcontact)
+async def vac_quick_contact_invalid(m: Message):
+    await m.answer(texts.NEED_TEXT)
+
+
+@router.callback_query(VacW.preview, F.data.in_(("vp:go", "vp:title",
+                                                 "vp:cancel")))
+async def vac_preview_action(cb: CallbackQuery, state: FSMContext, session,
+                             ctx: Ctx):
+    """C1: действия на превью — отправить / поправить заголовок / отмена."""
+    await cb.answer()
+    if cb.data == "vp:cancel":
+        await state.clear()
+        await cb.message.answer(texts.CANCELLED)
+        return
+    if cb.data == "vp:title":
+        await state.set_state(VacW.qtitle)
+        await cb.message.answer(texts.VAC_QUICK_TITLE)
+        return
+    # vp:go — отправка в модерацию (лимиты C2 + общий путь вставки)
+    if await _refuse_if_over_limit(cb.message, session, ctx, cb.from_user.id):
+        return
+    data = await state.get_data()
+    pv = _quick_pv(data, cb.from_user.id)
+    v = await repo.insert_parsed_vacancy(
+        session, pv, ttl_days=ctx.cfg.vacancy_ttl_days)
+    if v:
+        v.author_user_id = cb.from_user.id
+        await session.flush()
+        await cb.message.answer(texts.VAC_SUBMITTED)
+    else:
+        await cb.message.answer("Такая вакансия уже отправлена ранее.")
+    await state.clear()
+
+
+@router.message(VacW.qtitle, TEXT)
+async def vac_quick_title(m: Message, state: FSMContext):
+    """Новый заголовок для превью (C1: «Поправить заголовок»)."""
+    await state.update_data(v_title=(m.text or "").strip()[:200])
+    data = await state.get_data()
+    pv = _quick_pv(data, m.from_user.id)
+    await state.set_state(VacW.preview)
+    await m.answer(texts.VAC_PREVIEW)
+    await m.answer(_preview_card(pv), reply_markup=vac_preview_kb())
+
+
+@router.message(VacW.qtitle)
+async def vac_quick_title_invalid(m: Message):
+    await m.answer(texts.NEED_TEXT)
+
 
 
 @router.message(VacW.title, TEXT)
@@ -410,28 +588,67 @@ async def _submit_vacancy(m: Message, session, ctx: Ctx, user_id: int, data: dic
 
 # ---------------------------------------------------------------- мои вакансии
 
+MYVAC_PAGE_SIZE = 10
 
-@router.message(Command("myvacancies"))
-@router.callback_query(F.data == "myvac:open")
-async def my_vacancies(event, session):
-    from sqlalchemy import select
-    from app.models import Vacancy
+_VAC_STATUS = {
+    "pending": "⏳ на модерации",
+    "approved": "✅ опубликована",
+    "rejected": "❌ отклонена",
+    "closed": "🛑 снята с публикации",
+}
 
-    m = event.message if isinstance(event, CallbackQuery) else event
-    if isinstance(event, CallbackQuery):
-        await event.answer()
-    q = (select(Vacancy).where(Vacancy.author_user_id == event.from_user.id)
-         .order_by(Vacancy.created_at.desc()).limit(10))
-    rows = list(await session.scalars(q))
-    if not rows:
+
+async def _show_my_vacancies(m: Message, session, user_id: int,
+                             offset: int = 0) -> None:
+    """C2.2: список вакансий рекрутера — до 10 на страницу, у pending и
+    approved кнопка «Снять с публикации», у отклонённых — причина."""
+    vacs, total = await repo.recruiter_vacancies(
+        session, user_id, limit=MYVAC_PAGE_SIZE, offset=offset)
+    if not vacs:
         await m.answer(texts.MYVAC_EMPTY)
         return
-    status_map = {"pending": "⏳ на модерации", "approved": "✅ опубликована",
-                  "rejected": "❌ отклонена"}
-    lines = ["📂 <b>Мои вакансии</b>\n"]
-    for v in rows:
-        lines.append(f"• {html.quote(v.title[:60])} — {status_map.get(v.status, v.status)}")
-    await m.answer("\n".join(lines))
+    lines = [f"📂 <b>Мои вакансии</b> (всего {total})\n"]
+    for v in vacs:
+        when = v.created_at.strftime("%d.%m.%Y") if v.created_at else ""
+        ln = (f"• {html.quote(v.title[:60])} — "
+              f"{_VAC_STATUS.get(v.status, v.status)} · {when}")
+        if v.status == "rejected" and v.rejection_note:
+            ln += f"\n  Причина: {html.quote(v.rejection_note)}"
+        lines.append(ln)
+    rows = [[cbb(f"🛑 {v.title[:28]}", f"myvac:close:{v.id}")]
+            for v in vacs if v.status in ("pending", "approved")]
+    nav = []
+    if offset > 0:
+        nav.append(cbb("‹ Назад", f"myvac:page:{max(0, offset - MYVAC_PAGE_SIZE)}"))
+    if offset + MYVAC_PAGE_SIZE < total:
+        nav.append(cbb("Ещё ›", f"myvac:page:{offset + MYVAC_PAGE_SIZE}"))
+    if nav:
+        rows.append(nav)
+    await m.answer("\n".join(lines), reply_markup=_kb(rows) if rows else None)
+
+
+@router.message(Command("myvacancies"))
+async def my_vacancies_cmd(m: Message, session):
+    await _show_my_vacancies(m, session, m.from_user.id)
+
+
+@router.callback_query(F.data.startswith("myvac:"))
+async def my_vacancies_cb(cb: CallbackQuery, session):
+    """myvac:open | myvac:page:<offset> | myvac:close:<id> (C2.2)."""
+    parts = cb.data.split(":")
+    action = parts[1] if len(parts) > 1 else "open"
+    if action == "close":
+        vid = int(parts[2])
+        v = await repo.close_recruiter_vacancy(session, cb.from_user.id, vid)
+        if v is None:
+            await cb.answer("Не найдена или уже закрыта", show_alert=True)
+            return
+        await cb.answer("Вакансия снята с публикации")
+        await cb.message.answer(texts.MYVAC_CLOSED.format(title=html.quote(v.title[:60])))
+        return
+    await cb.answer()
+    offset = int(parts[2]) if action == "page" and len(parts) > 2 else 0
+    await _show_my_vacancies(cb.message, session, cb.from_user.id, offset)
 
 
 # ---------------------------------------------------------------- поиск кандидатов
