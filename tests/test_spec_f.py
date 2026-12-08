@@ -57,10 +57,9 @@ class TestReplyKeyboard:
         # «🔎 Вакансии» в состоянии CandW.title — это просто текст шага
         await feed(env, upd(3, message=msg("🔎 Вакансии", 42)))
         assert await get_state(env, 42) == CandW.about.state  # записано как должность
-        async with env.sessions() as s:
-            # навигация по вакансиям не запускалась
-            assert not any("Вакансий по вашему профилю" in t
-                           for t in tgmock.sent_texts(env.main_bot))
+        # навигация по вакансиям не запускалась
+        assert not any("Вакансий по вашему профилю" in t
+                       for t in tgmock.sent_texts(env.main_bot))
 
     async def test_vacancies_button_shows_feed(self, env, sessions):
         await run_candidate_wizard(env)
