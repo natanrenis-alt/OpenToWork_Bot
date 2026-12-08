@@ -5,10 +5,13 @@ strong — названия должностей и однозначные те�
 общие слова. Ключ: `*` = любые букв/цифры (словоформы), пробел = пробел или
 дефис, регистр не важен, ключ не матчится внутри более длинного слова.
 
-Теггинг (баллы, порог ≥3): strong — заголовок +6, навыки +3, первые 600
-символов описания +3; weak — заголовок +2, навыки +1, первые 1500 символов
-описания +1 (суммарно weak не больше 4). Каждый ключ в каждом поле
-считывается один раз; результат — топ-4 ролей по убыванию баллов.
+Теггинг (баллы, порог ≥3): решают заголовок и навыки — strong:
+заголовок +6, навыки +3; weak: заголовок +3, навыки +1. Описание —
+только контекст: суммарно не больше +2 на роль (strong-ключ +2, weak
++1, первые 600 символов) и само по себе тег поставить не может —
+упоминание compliance/HR/java в тексте Python-вакансии роль больше
+не создаёт. Каждый ключ в каждом поле считается один раз; результат —
+топ-4 ролей по убыванию баллов.
 
 Матчинг: кандидат и вакансия совместимы, если пересекаются роли И грейды
 (грейд вакансии неизвестен — не отсекаем), либо у кандидата want_all.
@@ -56,6 +59,10 @@ ROLES: tuple[Role, ...] = (
          strong=("data scientist", "machine learning", "ml engineer",
                  "data science"),
          weak=("машинное обучение", "нейросет*", "llm")),
+    Role("data_engineer", "Data Engineer",
+         strong=("data engineer", "дата инженер", "data engineering"),
+         weak=("etl", "elt", "airflow", "spark", "hadoop", "dbt",
+               "snowflake", "databricks")),
     Role("support", "Техподдержка / Support",
          strong=("support", "техподдер*", "тех.поддержк*", "helpdesk",
                  "линия поддержки"),
@@ -67,6 +74,9 @@ ROLES: tuple[Role, ...] = (
          strong=("project manager", "проектный менеджер", "руководитель проекта",
                  "delivery manager"),
          weak=("pm",)),
+    Role("teamlead", "Team Lead / Тимлид",
+         strong=("team lead", "teamlead", "tech lead", "тимлид", "техлид"),
+         weak=("лид команд*",)),
     Role("business_analyst", "Business Analyst",
          strong=("business analyst", "bi аналитик", "би аналитик",
                  "бизнес аналитик", "системный аналитик", "system analyst")),
@@ -74,17 +84,23 @@ ROLES: tuple[Role, ...] = (
          strong=("account manager", "аккаунт менеджер", "client manager",
                  "менеджер по работе с клиент*"),
          weak=("ам",)),
+    Role("vip", "VIP Manager",
+         strong=("vip manager", "vip менеджер", "вип менеджер"),
+         weak=("vip", "вип")),
     Role("sales_manager", "Sales Manager",
-         strong=("sales manager", "sales", "продаж*", "менеджер по продажам"),
+         strong=("sales manager", "sales", "продаж*", "продавец*",
+                 "менеджер по продажам"),
          weak=("б2б", "b2b", "коммерческ*")),
     Role("affiliate", "Affiliate / Media Buyer",
          strong=("affiliate", "media buyer", "медиабайер*"),
          weak=("media buy", "арбитраж*", "webmaster", "вебмастер", "traff*",
                "траф*", "cpa")),
     Role("marketing", "Маркетинг",
-         strong=("marketing", "маркетинг", "cmo"),
-         weak=("growth", "перформанс", "performance", "seo", "smm",
-               "креативщик")),
+         strong=("marketing", "маркетинг", "cmo", "seo", "smm"),
+         weak=("growth", "перформанс", "performance", "креативщик")),
+    Role("community", "Community Manager",
+         strong=("community manager", "комьюнити", "community"),
+         weak=("сообществ*",)),
     Role("designer", "Дизайнер",
          strong=("designer", "дизайнер*", "иллюстратор"),
          weak=("ui/ux", "ux/ui", "графическ*", "motion design")),
@@ -94,6 +110,10 @@ ROLES: tuple[Role, ...] = (
     Role("finance", "Финансы / Бухгалтерия",
          strong=("finance", "финанс*", "бухгалтер*", "accountant", "cfo",
                  "аудитор*", "казнач*")),
+    Role("trader", "Трейдер",
+         strong=("trader", "трейдер*"),
+         weak=("trading", "трейдинг", "market maker", "маркет мейкер",
+               "liquidity", "ликвидность", "бирж*")),
     Role("lawyer", "Юрист / Compliance",
          strong=("lawyer", "юрист*", "legal", "compliance", "комплаенс"),
          weak=("лиценз*", "aml", "kyc")),
@@ -151,13 +171,14 @@ ROLES: tuple[Role, ...] = (
 
 ROLES_BY_SLUG: dict[str, Role] = {r.slug: r for r in ROLES}
 
-# баллы теггинга
-_STRONG_TITLE, _STRONG_SKILLS, _STRONG_DESC = 6, 3, 3
-_WEAK_TITLE, _WEAK_SKILLS, _WEAK_DESC = 2, 1, 1
-_WEAK_CAP = 4          # суммарный вклад слабых ключей не больше 4
+# баллы теггинга: решают заголовок и навыки; описание — только контекст
+# (суммарно не больше _DESC_CAP, само по себе тег поставить не может)
+_STRONG_TITLE, _STRONG_SKILLS = 6, 3
+_WEAK_TITLE, _WEAK_SKILLS = 3, 1
+_DESC_STRONG, _DESC_WEAK = 2, 1
+_DESC_CAP = 2
 _THRESHOLD = 3         # порог тега
-_STRONG_DESC_LEN = 600  # описание учитывается только в начале
-_WEAK_DESC_LEN = 1500
+_DESC_LEN = 600         # описание учитывается только в начале
 _MAX_ROLES = 4
 
 
@@ -184,16 +205,16 @@ _COMPILED: dict[str, tuple[tuple[re.Pattern, ...], tuple[re.Pattern, ...]]] = {
 def tag_vacancy_roles(title: str, skills: list[str], description: str) -> list[str]:
     """Какие роли узнаются в вакансии: топ-4 по убыванию баллов.
 
-    Strong-ключ: заголовок +6, навыки +3, первые 600 символов описания +3.
-    Weak-ключ: заголовок +2, навыки +1, первые 1500 символов описания +1;
-    вклад слабых ключей суммарно не больше 4. Каждый ключ в каждом поле
+    Решают заголовок и навыки: strong — заголовок +6, навыки +3;
+    weak — заголовок +3, навыки +1. Описание (первые 600 символов) —
+    только контекст: strong-ключ +2, weak +1, суммарно не больше +2 на
+    роль — само по себе тег поставить не может (упоминание java/compliance
+    в теле вакансии роль больше не создаёт). Каждый ключ в каждом поле
     считается один раз; тег ставится при балле ≥3.
     """
     title_l = (title or "").lower()
     skills_l = " ".join(skills or []).lower()
-    desc = (description or "")
-    desc_s = desc[:_STRONG_DESC_LEN].lower()
-    desc_w = desc[:_WEAK_DESC_LEN].lower()
+    desc_l = (description or "")[:_DESC_LEN].lower()
     scored: list[tuple[int, int, str]] = []
     for n, role in enumerate(ROLES):
         strong_res, weak_res = _COMPILED[role.slug]
@@ -203,17 +224,19 @@ def tag_vacancy_roles(title: str, skills: list[str], description: str) -> list[s
                 score += _STRONG_TITLE
             if rx.search(skills_l):
                 score += _STRONG_SKILLS
-            if rx.search(desc_s):
-                score += _STRONG_DESC
-        weak_pts = 0
         for rx in weak_res:
             if rx.search(title_l):
-                weak_pts += _WEAK_TITLE
+                score += _WEAK_TITLE
             if rx.search(skills_l):
-                weak_pts += _WEAK_SKILLS
-            if rx.search(desc_w):
-                weak_pts += _WEAK_DESC
-        score += min(weak_pts, _WEAK_CAP)
+                score += _WEAK_SKILLS
+        desc_pts = 0
+        for rx in strong_res:
+            if rx.search(desc_l):
+                desc_pts += _DESC_STRONG
+        for rx in weak_res:
+            if rx.search(desc_l):
+                desc_pts += _DESC_WEAK
+        score += min(desc_pts, _DESC_CAP)
         if score >= _THRESHOLD:
             # сортировка по баллам по убыванию; при равенстве — порядок словаря
             scored.append((-score, n, role.slug))

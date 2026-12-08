@@ -246,32 +246,39 @@ class TestRoleTaggingV2:
             "Вакансия для Java Developer", ["spring"], "")
 
     def test_weak_needs_combo(self):
-        assert "marketing" not in tag_vacancy_roles("Специалист", ["seo"], "")
-        assert "marketing" in tag_vacancy_roles(
-            "Специалист", ["seo", "smm", "growth"], "")
+        # seo/smm теперь strong у маркетинга (покрытие SEO-вакансий);
+        # слабый ключ в навыках сам тега не ставит — только с описанием
+        assert "mobile" not in tag_vacancy_roles("Специалист", ["kotlin"], "")
+        assert "mobile" in tag_vacancy_roles(
+            "Специалист", ["kotlin"], "swift и android")
 
-    def test_weak_desc_window_1500(self):
-        far = "x" * 1500 + " seo smm growth performance"
-        assert "marketing" not in tag_vacancy_roles("Вакансия", [], far)
-        near = "seo smm growth performance " + "x" * 1500
-        assert "marketing" in tag_vacancy_roles("Вакансия", [], near)
+    def test_desc_window_600(self):
+        # описание учитывается только в первых 600 символах и само тег не
+        # ставит: доводит до порога лишь частичное совпадение в навыках
+        inside = "android " + "x" * 580
+        assert "mobile" in tag_vacancy_roles("Разработчик", ["kotlin"], inside)
+        beyond = "x" * 600 + " android"
+        assert "mobile" not in tag_vacancy_roles(
+            "Разработчик", ["kotlin"], beyond)
 
-    def test_strong_desc_window_600(self):
-        far = "x" * 600 + " django"
-        assert "python" not in tag_vacancy_roles("Вакансия", [], far)
-        near = "django " + "x" * 600
-        assert "python" in tag_vacancy_roles("Вакансия", [], near)
+    def test_strong_desc_capped_never_tags(self):
+        # сильный ключ в описании больше не ставит тег (раньше давал ровно
+        # порог — отсюда лишние роли из текста про compliance/java); тот же
+        # ключ в навыках тег ставит
+        assert tag_vacancy_roles("Вакансия", [], "django") == []
+        assert tag_vacancy_roles("Вакансия", ["django"], "") == ["python"]
 
-    def test_weak_capped_at_four(self):
-        # маркетинг: 6 слабых очков → кап 4; фронтенд: 2 (вёрстка) + 3 (react) = 5
-        desc = "react seo smm growth performance креативщик"
-        skills = ["seo", "smm", "growth", "performance", "креативщик"]
-        roles = tag_vacancy_roles("Менеджер (вёрстка)", skills, desc)
-        assert roles[0] == "frontend"
-        assert "marketing" in roles
+    def test_desc_capped_at_two(self):
+        # описание даёт максимум 2 очка на роль, сколько бы ключей ни упомянуть:
+        # пайл ключей в теле не вытесняет заголовок из топа
+        roles = tag_vacancy_roles(
+            "Frontend Developer", [],
+            "react seo smm growth performance креативщик django")
+        assert roles == ["frontend"]
 
     def test_sorted_by_score_desc(self):
-        # python: strong в заголовке (6); gamedev: слабые игров*+casino+unity (3)
+        # python: strong в заголовке (6); gamedev: игров* в заголовке (3)
+        # + unity в навыках (1) + casino game в описании (1, кап 2) = 5
         roles = tag_vacancy_roles(
             "Разработчик игровых автоматов (python)", ["unity"],
             "casino game студия")
