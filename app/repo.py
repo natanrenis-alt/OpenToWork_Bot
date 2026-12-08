@@ -566,6 +566,20 @@ async def vacancy_exists(s, external_id: str) -> bool:
     return await s.get(SeenExternalId, external_id) is not None
 
 
+async def add_tombstone(s, external_id: str) -> None:
+    """Надгробие: external_id уже обработан — источник не дёргаем повторно.
+
+    Идемпотентно (сначала смотрим, нет ли записи уже). Зачем: hirify_pass
+    зеркалит посты каналов — карточка-дубликат по fingerprint/dedup_key не
+    создаёт строку в БД, `vacancy_exists` на следующем проходе снова ложна,
+    и каждые 15 минут повторяются fetch_detail + fetch_contacts (T2). Тот же
+    хелпер — для карточек без бесплатных контактов (B6). flush сразу, чтобы
+    `vacancy_exists` внутри того же прохода видела надгробие."""
+    if await s.get(SeenExternalId, external_id) is None:
+        s.add(SeenExternalId(external_id=external_id))
+        await s.flush()
+
+
 async def pending_unpushed(s, limit: int = 10) -> list[Vacancy]:
     q = (
         select(Vacancy)

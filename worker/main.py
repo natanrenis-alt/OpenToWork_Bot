@@ -22,7 +22,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import repo
 from app.config import Config, load_config
 from app.db import init_db, make_engine, make_session_factory
-from app.models import SeenExternalId
 from app.parsing import is_allowed_language
 from app.textparse import looks_like_vacancy, parse_vacancy_text
 from app.tg_channels import ChannelClient, ChannelTransientError
@@ -241,7 +240,13 @@ class Worker:
     async def hirify_pass(self, s: AsyncSession) -> tuple[int, int]:
         """Каталог hirify → только telegram-источники с бесплатными контактами.
 
-        Возвращает (вставлено, пропущено) — идёт в пульс воркера (C3)."""
+        Возвращает (вставлено, пропущено) — идёт в пульс воркера (C3).
+
+        T2: дубликат (fingerprint/dedup_key уже в БД, своей строки нет) и
+        карточка без бесплатных контактов получают надгробие — детали и
+        контакты не дёргаются заново каждые 15 минут. Временные сбои
+        (HirifyError, HirifySessionExpired, HirifyNoFreeContacts) надгробия
+        не ставят: карточка будет попробована в следующем проходе."""
         client = await self._ensure_hirify_logged_in()
         cards: dict[int, Card] = {}
         for feed in (self.cfg.hirify_feeds.split(",") or ["remote"]):
@@ -280,9 +285,8 @@ class Worker:
                     if not res.contacts:
                         # B6: карточка без бесплатных контактов — надгробие,
                         # чтобы не перезапрашивать её каждые 15 минут
-                        s.add(SeenExternalId(
-                            external_id=f"hirify:{card.vacancy_id}"))
-                        await s.flush()
+                        await repo.add_tombstone(
+                            s, f"hirify:{card.vacancy_id}")
                         skipped += 1
                     else:
                         pv = card_to_parsed(card, text, res.contacts)
@@ -291,6 +295,11 @@ class Worker:
                                 auto_approve=self.cfg.hirify_auto_approve):
                             inserted += 1
                         else:
+                            # T2: дубликат по fingerprint/dedup_key — строки
+                            # в БД нет, и без надгробия каждый проход снова
+                            # дёргает fetch_detail + fetch_contacts
+                            await repo.add_tombstone(
+                                s, f"hirify:{card.vacancy_id}")
                             skipped += 1
                     break
                 except HirifyNoFreeContacts:

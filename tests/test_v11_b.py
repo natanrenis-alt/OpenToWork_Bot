@@ -460,6 +460,72 @@ class TestHirifyPass:
             await s.commit()
         assert fake.detail_calls == 1  # второй проход не дёргает детали
 
+    async def test_duplicate_card_tombstoned_not_refetched(self, cfg, sessions,
+                                                           monkeypatch):
+        """Карточка-дубликат по fingerprint (строки hirify:<id> в БД нет)
+        получает надгробие: fetch_detail/fetch_contacts ровно по одному
+        разу за оба прохода (T2)."""
+        from worker.hirify import Card, ContactsResult, TGContact
+        from worker.main import Worker
+
+        async def _no_sleep(sec):
+            return None
+
+        monkeypatch.setattr("worker.main.asyncio.sleep", _no_sleep)
+
+        card = Card(vacancy_id=99, slug="dup-card", source="telegram",
+                    title="Менеджер поддержки", tldr="Опыт от года",
+                    created_at=utcnow().isoformat())
+        detail_text = "Полный текст вакансии на русском " * 5
+
+        class Fake:
+            def __init__(self):
+                self.detail_calls = 0
+                self.contacts_calls = 0
+
+            async def fetch_catalog(self, params):
+                return [card]
+
+            async def fetch_detail(self, slug):
+                self.detail_calls += 1
+                return {"clear_text": detail_text}
+
+            async def fetch_contacts(self, slug):
+                self.contacts_calls += 1
+                return ContactsResult(contacts=(
+                    TGContact("username", "hr_99", "@hr_99",
+                              "https://t.me/hr_99", "reveal"),))
+
+        # та же вакансия уже есть в БД из канала: тот же title/company +
+        # текст деталей → тот же fingerprint, что даст card_to_parsed
+        async with sessions() as s:
+            from worker.hirify import card_to_parsed
+
+            pv_dup = card_to_parsed(card, detail_text, ())
+            pv_dup.source = "channel"
+            pv_dup.external_id = "tg:channel/1"  # тот же контент, другой id
+            await repo.insert_parsed_vacancy(s, pv_dup)
+            await s.commit()
+
+        w = Worker(cfg, channel_pause=0)
+        fake = Fake()
+
+        async def _client():
+            return fake
+
+        w._ensure_hirify_logged_in = _client  # type: ignore[method-assign]
+        for _ in range(2):  # два прохода подряд
+            async with sessions() as s:
+                await w.hirify_pass(s)
+                await s.commit()
+        assert fake.detail_calls == 1    # T2: второй проход не дёргает детали
+        assert fake.contacts_calls == 1
+        async with sessions() as s:
+            assert await s.get(SeenExternalId, "hirify:99") is not None
+            # своей строки hirify:99 нет — дубликат вставлен не был
+            assert await s.scalar(select(Vacancy.id).where(
+                Vacancy.external_id == "hirify:99")) is None
+
     async def test_session_expired_retries_same_card(self, cfg, sessions):
         """Протухшая сессия + успешный перелогин → карточка обрабатывается в
         ТОМ ЖЕ проходе (B6)."""
