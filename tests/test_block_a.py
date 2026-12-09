@@ -133,6 +133,11 @@ async def _verify_answer(env, uid: int) -> str:
 
 
 class TestGateFlow:
+    def _api_error(self, bot):
+        """Мок: getChatMember падает TelegramAPIError (сбой Telegram API)."""
+        bot.session.results[GetChatMember] = lambda b, m: (
+            _ for _ in ()).throw(TelegramAPIError(method=m, message="boom"))
+
     async def test_new_user_start_shows_gate_not_math(self, gate_env):
         gate_env.main_bot.session.results[GetChatMember] = member_left
         await feed(gate_env, upd(1, message=msg("/start", 77)))
@@ -150,6 +155,37 @@ class TestGateFlow:
         joined = "\n".join(tgmock.sent_texts(gate_env.main_bot))
         assert texts.GATE_OK in joined
         assert "Решите пример" in joined
+
+    async def test_api_error_message_shows_unavailable_not_fail(self, gate_env):
+        """v1.4: сбой Telegram API на обычном сообщении — «проверка
+        недоступна», а не «вы не подписаны» (подписанный не отсеян)."""
+        self._api_error(gate_env.main_bot)
+        await feed(gate_env, upd(1, message=msg("🔎 Вакансии", 77)))
+        joined = "\n".join(tgmock.sent_texts(gate_env.main_bot))
+        assert texts.GATE_UNAVAILABLE in joined
+        assert texts.GATE_FAIL not in joined
+        assert texts.WELCOME not in joined
+
+    async def test_api_error_start_shows_unavailable(self, gate_env):
+        """/start при сбое API — тоже «проверка недоступна», без кнопок
+        подписки (пользователь мог быть подписан давно)."""
+        self._api_error(gate_env.main_bot)
+        await feed(gate_env, upd(1, message=msg("/start", 77)))
+        joined = "\n".join(tgmock.sent_texts(gate_env.main_bot))
+        assert texts.GATE_UNAVAILABLE in joined
+        assert texts.WELCOME not in joined
+
+    async def test_api_error_gate_check_button_no_false_accusation(self, gate_env):
+        """Кнопка «Проверить подписку» при сбое API — алерт «не получилось
+        проверить», а не «Ещё не подписаны»."""
+        from aiogram.methods import AnswerCallbackQuery
+
+        self._api_error(gate_env.main_bot)
+        await feed(gate_env, upd(1, callback_query=cbq("gate:check", 77)))
+        alerts = [c.text or "" for c in tgmock.calls_of(
+            gate_env.main_bot, AnswerCallbackQuery)]
+        assert any("Не получилось проверить подписку" in t for t in alerts)
+        assert not any("Ещё не подписаны" in t for t in alerts)
 
     async def test_correct_answer_leads_to_role_choice(self, gate_env):
         gate_env.main_bot.session.results[GetChatMember] = member_ok
@@ -259,10 +295,23 @@ class TestGateCache:
             GetChatMember: lambda b, m: (_ for _ in ()).throw(
                 TelegramAPIError(method=m, message="boom")),
         })
-        assert await gate.check(bot, 1) is False
+        # v1.4: «неизвестно», а не False — сбой API не объявляет
+        # подписанного пользователя не-подписанным
+        assert await gate.check(bot, 1) is None
         assert gate._cache == {}  # ошибка не закэширована
         bot.session.results[GetChatMember] = member_ok
         assert await gate.check(bot, 1) is True  # подписка видна сразу
+
+    async def test_api_error_returns_last_negative(self):
+        """Последняя ИЗВЕСТНАЯ запись — даже просроченная и даже негативная:
+        это данные, а не приговор сбойного API."""
+        gate = self.make_gate()
+        gate._cache[1] = (time.monotonic() - 3600, False)  # старый негатив
+        bot = tgmock.make_bot(results={
+            GetChatMember: lambda b, m: (_ for _ in ()).throw(
+                TelegramAPIError(method=m, message="boom")),
+        })
+        assert await gate.check(bot, 1) is False
 
     async def test_api_error_returns_last_positive(self):
         gate = self.make_gate()

@@ -147,8 +147,15 @@ async def access_middleware(handler, event, data):
                 is_gate_cb = (isinstance(event, CallbackQuery)
                               and event.data == "gate:check")
                 if not (is_start or is_gate_cb):
-                    # гейт подписки
-                    if not await gate.check(ctx.bot, tg_user.id):
+                    # гейт подписки; None = Telegram API недоступен и нет
+                    # кэша — честно просим повторить, а не «вы не подписаны»
+                    subscribed = await gate.check(ctx.bot, tg_user.id)
+                    if subscribed is None:
+                        if isinstance(event, CallbackQuery):
+                            await event.answer()
+                        await text_event.answer(texts.GATE_UNAVAILABLE)
+                        return
+                    if not subscribed:
                         if isinstance(event, CallbackQuery):
                             await event.answer()
                         await text_event.answer(texts.GATE_FAIL, reply_markup=gate_kb(
@@ -228,6 +235,11 @@ async def cmd_start(m: Message, state: FSMContext, ctx: Ctx, gate: Gate,
     await state.clear()
     if not dbuser.is_admin:
         subscribed = await gate.check(ctx.bot, m.from_user.id)
+        if subscribed is None:
+            # v1.4: сбой Telegram API — не «вы не подписаны», а «проверка
+            # недоступна»; подписанный пользователь попробует ещё раз
+            await m.answer(texts.GATE_UNAVAILABLE)
+            return
         if not subscribed:
             await m.answer(texts.WELCOME, reply_markup=gate_kb(
                 ctx.cfg.gate_channel, ctx.cfg.gate_chat))
@@ -267,7 +279,13 @@ async def gate_check(cb: CallbackQuery, ctx: Ctx, gate: Gate, dbuser, state: FSM
     # сброс кэша перед проверкой: иначе только что подписавшийся
     # получал старый негативный ответ до 5 минут
     gate.invalidate(cb.from_user.id)
-    if not await gate.check(ctx.bot, cb.from_user.id):
+    subscribed = await gate.check(ctx.bot, cb.from_user.id)
+    if subscribed is None:
+        # v1.4: сбой Telegram API — не клевещем «ещё не подписаны»
+        await cb.answer("⏳ Не получилось проверить подписку — "
+                        "попробуйте ещё раз через минуту", show_alert=True)
+        return
+    if not subscribed:
         await cb.answer("🔒 Ещё не подписаны", show_alert=True)
         return
     await cb.answer()

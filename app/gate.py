@@ -5,6 +5,11 @@
 результат кэшируется на GATE_CACHE_SEC (300 с), отрицательный — на
 GATE_NEG_CACHE_SEC (10 с): только что подписавшийся не ждёт 5 минут.
 Ошибка Telegram API в кэш не пишется вовсе.
+
+v1.4: при ошибке API метод возвращает None («неизвестно»), а не False:
+раньше сбой Telegram на незакэшированном пользователе говорил
+подписанному человеку «вы не подписаны». None = «проверка сейчас
+недоступна» — вызывающие показывают своё сообщение вместо приговора.
 """
 from __future__ import annotations
 
@@ -41,12 +46,14 @@ class Gate:
         self.neg_cache_sec = neg_cache_sec
         self._cache: dict[int, tuple[float, bool]] = {}
 
-    async def check(self, bot: Bot, user_id: int) -> bool:
+    async def check(self, bot: Bot, user_id: int) -> bool | None:
         """Подписан ли пользователь на канал И чат.
 
         Положительный ответ живёт cache_sec, отрицательный — neg_cache_sec.
         При ошибке API результат в кэш не пишется: возвращаем последнюю
-        положительную запись (если была), иначе False.
+        известную запись (даже просроченную), а если данных нет вообще —
+        None «неизвестно» (v1.4): это НЕ «не подписан», проверка просто
+        недоступна.
 
         D4: кэш ограничен — при >5000 записей перед поиском выбрасываем
         просроченные (раньше словарь рос без ограничений).
@@ -65,8 +72,9 @@ class Gate:
                     break
                 ok = True
         except TelegramAPIError as e:
-            log.warning("Гейт: get_chat_member упал (%s) — используем прошлый результат", e)
-            return bool(hit and hit[1])
+            log.warning("Гейт: get_chat_member упал (%s) — используем прошлый "
+                        "результат, при отсутствии — «неизвестно»", e)
+            return hit[1] if hit is not None else None
         self._cache[user_id] = (now, ok)
         return ok
 
