@@ -268,6 +268,49 @@ class TestSearchable:
             cands = await repo.candidates_for_instant(s)
         assert [c.user_id for c in cands] == [77]
 
+    async def test_instant_query_is_light(self, sessions, engine):
+        """v1.4: candidates_for_instant тянет только колонки матчинга
+        (user_id/roles/levels/want_all) — SQL не выбирает about и прочие
+        тяжёлые поля профиля, строка приходит лёгким InstantCandidate."""
+        from sqlalchemy import event
+
+        from app.repo import InstantCandidate
+
+        async with sessions() as s:
+            await _mk_candidate(s, 77)
+            await _mk_candidate(s, 78, searchable=True)
+            await s.commit()
+
+        stmts: list[str] = []
+
+        def _catch(conn, cursor, statement, parameters, context, executemany):
+            stmts.append(statement)
+
+        event.listen(engine.sync_engine, "before_cursor_execute", _catch)
+        try:
+            async with sessions() as s:
+                cands = await repo.candidates_for_instant(s)
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", _catch)
+
+        assert {c.user_id for c in cands} == {77, 78}
+        assert all(isinstance(c, InstantCandidate) for c in cands)
+        # у лёгкой строки нет тяжёлых полей профиля
+        assert all(not hasattr(c, "about") for c in cands)
+        # и SQL их тоже не выбирает (about до 4000 символов, title, links…)
+        sel = [q for q in stmts if q.lstrip().upper().startswith("SELECT")]
+        assert sel, "ожидали SELECT от candidates_for_instant"
+        low = " ".join(sel).lower()
+        assert "about" not in low
+        assert "links" not in low
+        # данные матчинга на месте и корректны — все 6 колонок,
+        # включая фильтры v1.4 (формат работы и «только с зарплатой»)
+        c77 = next(c for c in cands if c.user_id == 77)
+        assert c77.roles == ["python"] and c77.levels == ["senior"]
+        assert c77.want_all is False
+        assert c77.work_formats == []
+        assert c77.only_with_salary is False
+
     async def test_vis_toggle_roundtrip(self, env, sessions):
         async with sessions() as s:
             await _mk_candidate(s, 77)

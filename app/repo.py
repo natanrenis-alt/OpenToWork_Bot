@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, func, or_, select, update
@@ -224,8 +225,13 @@ async def delete_candidate(s, user_id: int) -> bool:
     return True
 
 
-def candidate_matches(c: CandidateProfile, v: Vacancy) -> bool:
-    """Матчинг кандидат ↔ вакансия (v1.4: + формат работы и зарплата)."""
+def candidate_matches(c: CandidateProfile | InstantCandidate,
+                      v: Vacancy) -> bool:
+    """Матчинг кандидат ↔ вакансия (v1.4: + формат работы и зарплата).
+
+    Доступ по атрибутам: подходит и целый профиль, и лёгкий
+    InstantCandidate — в нём есть все поля матчинга, включая фильтры
+    work_formats/only_with_salary (выборка из 6 колонок)."""
     return match_candidate(c.roles or [], c.levels or [], bool(c.want_all),
                            v.roles or [], v.grade or "",
                            cand_formats=c.work_formats or [],
@@ -394,16 +400,45 @@ async def mark_media_paid(s, kind: str, recruiter_id: int,
                  _msk_date())
 
 
-async def candidates_for_instant(s) -> list[CandidateProfile]:
-    """Активные кандидаты с мгновенной доставкой (матчинг — на стороне вызывающего)."""
+@dataclass(slots=True)
+class InstantCandidate:
+    """Лёгкая строка кандидата для instant-матчинга (v1.4).
+
+    Только 6 полей, которые нужны candidate_matches и доставке
+    (user_id/roles/levels/want_all + фильтры work_formats/only_with_salary);
+    создан, чтобы candidates_for_instant не тянул целые профили
+    (about/медиа/прочее). Работает с candidate_matches так же, как
+    CandidateProfile — доступ по атрибутам.
+    """
+
+    user_id: int
+    roles: list
+    levels: list
+    want_all: bool
+    work_formats: list
+    only_with_salary: bool
+
+
+async def candidates_for_instant(s) -> list[InstantCandidate]:
+    """Активные кандидаты с мгновенной доставкой — ЛЁГКАЯ выборка.
+
+    v1.4: раньше тянулись целые ORM-строки профилей (about до 4000
+    символов, title, links, контакт, дата рождения анкеты…), хотя матчит
+    только 6 колонок — а запрос ходит каждый INSTANT_TICK_SEC. Теперь
+    выбираются ровно они без ORM-гидрации целиком; фильтры
+    active/blocked/banned/frequency остаются в SQL, а тяжёлые поля
+    подгружаются только там, где нужны (карточка кандидата), как и раньше."""
     q = (
-        select(CandidateProfile)
+        select(CandidateProfile.user_id, CandidateProfile.roles,
+               CandidateProfile.levels, CandidateProfile.want_all,
+               CandidateProfile.work_formats,
+               CandidateProfile.only_with_salary)
         .join(User, User.id == CandidateProfile.user_id)
         .where(CandidateProfile.active.is_(True), User.blocked.is_(False),
                User.banned.is_(False),
                CandidateProfile.frequency == "instant")
     )
-    return list(await s.scalars(q))
+    return [InstantCandidate(*row) for row in (await s.execute(q)).all()]
 
 
 async def digest_due_candidates(s, mode: str) -> list[CandidateProfile]:

@@ -25,6 +25,7 @@ from .keyboards import candidate_actions_kb, digest_more_kb, vacancy_full_kb
 from .models import (
     Broadcast, CandidateProfile, RecruiterProfile, User, Vacancy, utcnow,
 )
+from .repo import InstantCandidate
 from . import texts
 
 log = logging.getLogger("otw.dist")
@@ -242,7 +243,7 @@ async def instant_delivery_tick(ctx: Ctx) -> int:
     return sent_total
 
 
-async def _deliver_instant_to_user(ctx: Ctx, cand: CandidateProfile,
+async def _deliver_instant_to_user(ctx: Ctx, cand: InstantCandidate,
                                    recent: list[Vacancy], already: set[int],
                                    day_sent: int) -> int:
     """Доставка одному кандидату: лимиты, перечитывание статуса, коммит на карточку.
