@@ -902,3 +902,102 @@ class TestModRequireRoles:
         async with sessions() as s:
             v = await repo.get_vacancy(s, vid)
             assert v.status == "approved"
+
+
+class TestHirifyCrashConsistency:
+    """v1.4: коммит на каждую карточку hirify — обрыв прохода не откатывает
+    уже вставленные вакансии и надгробия SeenExternalId."""
+
+    def _worker(self, cfg, fake):
+        from worker.main import Worker
+
+        w = Worker(cfg, channel_pause=0)
+        w._ensure_hirify_logged_in = fake
+        return w
+
+    async def test_crash_midway_keeps_processed_cards(self, cfg, sessions):
+        from worker.hirify import Card, ContactsResult, TGContact
+
+        ok = Card(vacancy_id=101, slug="ok-one", source="telegram",
+                  title="Разработчик поддержки", tldr="Опыт от года")
+        noco = Card(vacancy_id=102, slug="no-co", source="telegram",
+                    title="Менеджер поддержки", tldr="Опыт от года")
+        boom = Card(vacancy_id=103, slug="boom", source="telegram",
+                    title="Аналитик поддержки", tldr="Опыт от года")
+
+        class Fake:
+            async def fetch_catalog(self, params):
+                return [ok, noco, boom]
+
+            async def fetch_detail(self, slug):
+                if slug == "boom":
+                    raise RuntimeError("httpx умер посреди прохода")
+                return {"clear_text": "Полный текст вакансии на русском " * 5}
+
+            async def fetch_contacts(self, slug):
+                if slug == "no-co":
+                    return ContactsResult()
+                return ContactsResult(contacts=(
+                    TGContact("username", "hr_cc", "@hr_cc",
+                              "https://t.me/hr_cc", "reveal"),))
+
+        async def _client():
+            return Fake()
+
+        w = self._worker(cfg, _client)
+        async with sessions() as s:
+            with pytest.raises(RuntimeError):
+                await w.hirify_pass(s)
+            await s.rollback()  # как сделал бы run_once, поймав исключение
+        async with sessions() as s:
+            # карточка 101: вакансия вставлена и зафиксирована
+            v = await s.scalar(select(Vacancy).where(
+                Vacancy.external_id == "hirify:101"))
+            assert v is not None
+            # карточка 102: надгробие «контактов нет» зафиксировано
+            assert await s.get(SeenExternalId, "hirify:102") is not None
+            # карточка 103: до неё не дошли — ни вакансии, ни надгробия
+            assert await s.scalar(select(Vacancy).where(
+                Vacancy.external_id == "hirify:103")) is None
+            assert await s.get(SeenExternalId, "hirify:103") is None
+
+    async def test_survivors_not_refetched_after_crash(self, cfg, sessions):
+        """После обрыва следующий проход не дёргает детали зафиксированных
+        карточек (надгробие и вакансия уже видны) — бюджет контактов
+        не сжигается повторно."""
+        from worker.hirify import Card, ContactsResult, TGContact
+
+        card = Card(vacancy_id=201, slug="once", source="telegram",
+                    title="Разработчик поддержки", tldr="Опыт от года")
+        state = {"catalog_calls": 0, "detail_calls": 0, "died": False}
+
+        class Fake:
+            async def fetch_catalog(self, params):
+                state["catalog_calls"] += 1
+                return [card]
+
+            async def fetch_detail(self, slug):
+                state["detail_calls"] += 1
+                if not state["died"]:
+                    state["died"] = True
+                    raise RuntimeError("первый проход умер на деталях")
+                return {"clear_text": "Полный текст вакансии на русском " * 5}
+
+            async def fetch_contacts(self, slug):
+                return ContactsResult(contacts=(
+                    TGContact("username", "hr_cc2", "@hr_cc2",
+                              "https://t.me/hr_cc2", "reveal"),))
+
+        async def _client():
+            return Fake()
+
+        w = self._worker(cfg, _client)
+        async with sessions() as s:
+            with pytest.raises(RuntimeError):
+                await w.hirify_pass(s)  # умер до вставки — карточка не тронута
+            await s.rollback()
+        async with sessions() as s:
+            stats = await w.hirify_pass(s)
+            await s.commit()
+        assert stats[0] == 1  # второй проход довёл карточку до конца
+        assert state["detail_calls"] == 2  # первый упал, второй повторил ЭТУ карточку
