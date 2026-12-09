@@ -167,6 +167,58 @@ class TestVacancyExtension:
         await run_scheduler_tick(env.ctx)
         assert any("скоро удалится" in t for t in tgmock.sent_texts(env.main_bot))
 
+    async def test_cleanup_catches_up_after_noon_window(self, env, sessions,
+                                                        monkeypatch):
+        """v1.4: уборка/уведомления привязаны окном «≥ 12:00 МСК и сегодня
+        ещё не убирали», а не точному часу: бот, лежавший в 12:xx, догоняет
+        их в 18:40 тем же днём (kv-маркер), и второй раз не повторяет."""
+        from app import runner
+
+        msk = datetime.now(ZoneInfo("Europe/Moscow")).replace(hour=18,
+                                                               minute=40)
+        assert msk.hour >= 12
+        monkeypatch.setattr(runner, "_msk_now", lambda: msk)
+        async with sessions() as s:
+            await _mk_recruiter(s, 50)
+            v = await repo.insert_parsed_vacancy(
+                s, make_pv(external_id="tg:exp/3", title="Late Python Dev",
+                           posted_days_ago=20),
+                author_user_id=50)
+            await repo.decide_vacancy(s, v.id, True, 1)
+            await s.commit()
+        await run_scheduler_tick(env.ctx)
+        assert any("скоро удалится" in t for t in tgmock.sent_texts(env.main_bot))
+        today = msk.strftime("%Y-%m-%d")
+        async with sessions() as s:
+            assert await repo.kv_get(s, "cleanup_last_day") == today
+        # второй тик тем же днём — маркер стоит, повтора нет
+        env.main_bot.session.calls.clear()
+        await run_scheduler_tick(env.ctx)
+        assert not any("скоро удалится" in t
+                       for t in tgmock.sent_texts(env.main_bot))
+
+    async def test_cleanup_before_noon_skipped(self, env, sessions,
+                                               monkeypatch):
+        """До полудня уборки нет: маркер не ставится, уведомления не уходят."""
+        from app import runner
+
+        msk = datetime.now(ZoneInfo("Europe/Moscow")).replace(hour=11,
+                                                               minute=30)
+        monkeypatch.setattr(runner, "_msk_now", lambda: msk)
+        async with sessions() as s:
+            await _mk_recruiter(s, 50)
+            v = await repo.insert_parsed_vacancy(
+                s, make_pv(external_id="tg:exp/4", title="Noon Python Dev",
+                           posted_days_ago=20),
+                author_user_id=50)
+            await repo.decide_vacancy(s, v.id, True, 1)
+            await s.commit()
+        await run_scheduler_tick(env.ctx)
+        assert not any("скоро удалится" in t
+                       for t in tgmock.sent_texts(env.main_bot))
+        async with sessions() as s:
+            assert await repo.kv_get(s, "cleanup_last_day") is None
+
 
 # ---------------------------------------------------------------- C2
 

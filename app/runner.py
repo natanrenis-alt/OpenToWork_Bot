@@ -11,7 +11,8 @@
   · digests_tick — раз в минуту смотрит на часы: 10:00 МСК (07:00 UTC) —
     ежедневный дайджест, понедельник — еженедельный;
   · cleanup_tick — подстраховка уборки вакансий старше 3 недель
-    (основная уборка — в воркере).
+    (основная уборка — в воркере); окно «≥ 12:00 МСК и сегодня ещё не
+    убирали» — переживает простой в сам двенадцатый час.
 """
 from __future__ import annotations
 
@@ -303,8 +304,12 @@ async def run_scheduler_tick(ctx: Ctx) -> dict[str, int] | None:
                 await repo.kv_set(s, "weekly_digest_last_day", today)
                 await s.commit()
             log.info("Дайджесты (weekly=%s): %s", weekly, report)
-        # страховочная уборка (основная — воркер) — раз в сутки
-        if now.hour == 12 and (await repo.kv_get(s, "cleanup_last_day")) != today:
+        # страховочная уборка (основная — воркер) — раз в сутки.
+        # v1.4: окно с догоном, как у дайджестов — «сегодня ещё не убирали И
+        # уже ≥ 12:00 МСК»: бот, лежавший весь двенадцатый час (деплой,
+        # рестарт Railway), догоняет уборку и уведомления о продлении
+        # позже тем же днём, а не пропускает их до завтра.
+        if now.hour >= 12 and (await repo.kv_get(s, "cleanup_last_day")) != today:
             await repo.kv_set(s, "cleanup_last_day", today)
             await s.commit()
             removed = await repo.delete_expired_vacancies(
