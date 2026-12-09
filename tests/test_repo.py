@@ -188,3 +188,100 @@ class TestChannels:
     async def test_seed_created(self, session):
         channels = await repo.list_channels(session)
         assert len(channels) >= 20  # стартовый сид из конфига
+
+
+class TestLooseDedup:
+    """v1.4: нечёткий дедуп — репост с добавленной шапкой/хэштегами не
+    проходит как новая вакансия (раньше ловил только точный fingerprint
+    первых 400 символов, и шапка сдвигала весь текст)."""
+
+    BODY = (
+        "Компания FinTech Labs ищет разработчика в команду платёжных решений.\n"
+        "Обязанности: разработка микросервисов на FastAPI, код-ревью, "
+        "участие в проектировании архитектуры.\n"
+        "Требования: Python 3.11, asyncio, PostgreSQL, Docker, "
+        "опыт коммерческой разработки от трёх лет.\n"
+        "Условия: белая зарплата, ДМС, обучение за счёт компании, "
+        "гибкое расписание.\n"
+        "Отклик: @hr_fintech"
+    )
+
+    def _orig_pv(self):
+        return parse_vacancy_text(
+            f"Senior Python Developer\n{self.BODY}",
+            source="channel:jobs", external_id="tg:jobs/100",
+            posted_at_iso=utcnow().isoformat()[:19])
+
+    def _repost_pv(self):
+        """Репост в другом канале: шапка сверху, хэштеги снизу."""
+        return parse_vacancy_text(
+            "🔥 ВАКАНСИЯ ДНЯ ОТ ПАРТНЁРОВ 🔥\n"
+            f"Senior Python Developer\n{self.BODY}\n"
+            "#удаленка #python #вакансии #remote",
+            source="channel:jobs2", external_id="tg:jobs2/555",
+            posted_at_iso=utcnow().isoformat()[:19])
+
+    async def test_repost_with_shapka_is_dup(self, session):
+        v = await repo.insert_parsed_vacancy(session, self._orig_pv())
+        assert v is not None
+        dup = await repo.insert_parsed_vacancy(session, self._repost_pv())
+        assert dup is None  # тот же текст с шапкой — не новость
+
+    async def test_other_vacancy_same_contact_inserts(self, session):
+        """Другая вакансия того же рекрутера — не дубль (низкое пересечение)."""
+        v = await repo.insert_parsed_vacancy(session, self._orig_pv())
+        assert v is not None
+        other = parse_vacancy_text(
+            "Middle QA Engineer\n"
+            "Компания FinTech Labs ищет тестировщика веб-сервисов.\n"
+            "Обязанности: ручное и автотестирование, Selenium, pytest, "
+            "написание тест-планов, регрессии.\n"
+            "Требования: опыт от двух лет, понимание REST API, базовый SQL.\n"
+            "Условия: оформление по ТК, удалённая работа.\n"
+            "Отклик: @hr_fintech",
+            source="channel:jobs", external_id="tg:jobs/101",
+            posted_at_iso=utcnow().isoformat()[:19])
+        v2 = await repo.insert_parsed_vacancy(session, other)
+        assert v2 is not None
+
+    async def test_short_texts_skip_loose_check(self, session):
+        """Короткие тексты (< 20 токенов) сравниваются только точным
+        fingerprint: нечёткое сравнение на мелких множествах прыгает."""
+        v = await repo.insert_parsed_vacancy(session, make_pv(
+            external_id="tg:short/1"))
+        assert v is not None
+        # тот же текст с шапкой, но карточка короткая — нечёткий дедуп
+        # сознательно не срабатывает (защита от ложных срабатываний)
+        short_repost = parse_vacancy_text(
+            "🔥 ВАКАНСИЯ 🔥\nSenior Python Developer short\n"
+            "Удалённо, 3000-5000$.\nОпыт от 3 лет.\nОтклик: @hr_test",
+            source="channel:x", external_id="tg:x/9",
+            posted_at_iso=utcnow().isoformat()[:19])
+        v2 = await repo.insert_parsed_vacancy(session, short_repost)
+        assert v2 is not None
+
+    async def test_b5_author_rejected_allows_repost(self, session):
+        """B5 сохраняется и в нечётком дедупе: свою rejected/closed вакансию
+        рекрутер может отправить заново (пусть и с шапкой)."""
+        from tests.test_v11_b import _mk_recruiter  # noqa: PLC0415 — локальный импорт
+
+        async with session.begin_nested():
+            await _mk_recruiter(session, 50)
+        v = await repo.insert_parsed_vacancy(
+            session, self._orig_pv(), author_user_id=50)
+        await repo.decide_vacancy(session, v.id, False, 8111750343)
+        await session.commit()
+        again = await repo.insert_parsed_vacancy(
+            session, self._repost_pv(), author_user_id=50)
+        assert again is not None  # свой отказ — не дубль
+
+    async def test_expired_old_vacancy_not_blocking(self, session):
+        """Репост vacancy старше TTL — не дубль: старьё уже удалено из пула."""
+        old = parse_vacancy_text(
+            f"Senior Python Developer\n{self.BODY}",
+            source="channel:jobs", external_id="tg:jobs/old",
+            posted_at_iso=(utcnow() - timedelta(days=30)).isoformat()[:19])
+        v = await repo.insert_parsed_vacancy(session, old)
+        assert v is not None
+        repost = await repo.insert_parsed_vacancy(session, self._repost_pv())
+        assert repost is not None  # за окном TTL — сравнивать не с чем

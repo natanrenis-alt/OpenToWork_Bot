@@ -502,6 +502,31 @@ def contact_dedup_key(title: str, company: str, contact_value: str) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
 
 
+def dedup_token_set(title: str, company: str, description: str) -> frozenset[str]:
+    """Множество нормализованных токенов вакансии (v1.4, нечёткий дедуп).
+
+    Порядок слов не важен: репост с добавленной шапкой/хэштегами даёт
+    почти то же множество. Токены короче 3 символов (предлоги, огрызки
+    эмодзи) — шум, отбрасываем. @упоминания и ссылки уже вырезаны
+    normalize_for_dedup: хэштеги-синонимы не влияют на сравнение.
+    """
+    blob = " ".join((title or "", company or "", description or ""))
+    return frozenset(
+        t for t in normalize_for_dedup(blob).split() if len(t) >= 3)
+
+
+def token_overlap(a: frozenset[str], b: frozenset[str]) -> float:
+    """Коэффициент пересечения множеств токенов: |A∩B| / min(|A|, |B|).
+
+    Делим на меньшее множество: репост — это исходный текст плюс шапка и
+    хэштеги, поэтому «исходное целиком лежит внутри репоста» даёт ~1.0,
+    а у двух разных вакансий одного рекрутера пересечение заметно ниже.
+    """
+    if not a or not b:
+        return 0.0
+    return len(a & b) / min(len(a), len(b))
+
+
 def normalize_tg_contact(raw: str) -> tuple[str, str] | None:
     """Ручной ввод контакта: @name | name | t.me/name | https://t.me/name |
     telegram.me/name → (username, url). None — не похоже на TG-контакт.

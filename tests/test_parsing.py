@@ -1,7 +1,7 @@
 """Тесты примитивов парсинга: зарплата, грейд, заголовок, дедуп, язык."""
 from app.parsing import (
-    clean_title, dedup_hash, detect_grade, detect_work_format,
-    looks_russian, parse_salary,
+    clean_title, dedup_hash, dedup_token_set, detect_grade, detect_work_format,
+    looks_russian, parse_salary, token_overlap,
 )
 
 
@@ -68,6 +68,53 @@ class TestDedup:
 
     def test_different(self):
         assert dedup_hash("Python Dev", "A") != dedup_hash("QA Lead", "B")
+
+
+class TestLooseDedupTokens:
+    """v1.4: нечёткий дедуп — множества токенов и коэффициент пересечения."""
+
+    BODY = (
+        "Компания FinTech Labs ищет разработчика в команду платёжных решений. "
+        "Обязанности: разработка микросервисов на FastAPI, код-ревью, "
+        "участие в архитектуре. Требования: Python 3.11, asyncio, "
+        "PostgreSQL, Docker, опыт от трёх лет. Условия: белая зарплата, "
+        "ДМС, обучение за счёт компании."
+    )
+
+    def test_repost_with_shapka_and_tags_almost_same_set(self):
+        """Шапка сверху + хэштеги снизу — множество почти то же (≥ 0.8)."""
+        orig = dedup_token_set("Senior Python Developer", "", self.BODY)
+        repost = dedup_token_set(
+            "ВАКАНСИЯ ДНЯ ОТ ПАРТНЁРОВ",
+            "",
+            "Senior Python Developer\n" + self.BODY
+            + "\n#удаленка #python #вакансии",
+        )
+        assert token_overlap(orig, repost) >= 0.8
+
+    def test_different_vacancy_low_overlap(self):
+        """Другая вакансия того же рекрутера — пересечение далеко ниже порога."""
+        orig = dedup_token_set("Senior Python Developer", "", self.BODY)
+        other = dedup_token_set(
+            "Middle QA Engineer", "",
+            "Компания FinTech Labs ищет тестировщика веб-сервисов. "
+            "Обязанности: ручное и автотестирование, Selenium, pytest, "
+            "написание тест-планов. Требования: опыт от двух лет, понимание "
+            "REST API, базовый SQL. Условия: оформление по ТК, удалёнка.",
+        )
+        assert token_overlap(orig, other) < 0.8
+
+    def test_mentions_urls_emojis_are_noise(self):
+        """@упоминания, ссылки и эмодзи не влияют на множество токенов."""
+        a = dedup_token_set("Dev", "", "текст вакансии про разработку")
+        b = dedup_token_set("Dev", "",
+                            "🔥 текст вакансии про разработку @hr_x "
+                            "https://t.me/jobs")
+        assert a == b or token_overlap(a, b) == 1.0
+
+    def test_empty_sets(self):
+        assert token_overlap(frozenset(), frozenset({"x"})) == 0.0
+        assert token_overlap(frozenset(), frozenset()) == 0.0
 
 
 class TestRussian:

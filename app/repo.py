@@ -19,7 +19,8 @@ from .models import (
     VacancyLike, VacancyReport, utcnow,
 )
 from .parsing import (
-    ParsedVacancy, contact_dedup_key, content_fingerprint,
+    ParsedVacancy, contact_dedup_key, content_fingerprint, dedup_token_set,
+    token_overlap,
 )
 from .roles import match_candidate, tag_vacancy_roles
 
@@ -515,6 +516,53 @@ async def delete_recruiter(s, user_id: int) -> bool:
 # ---------------------------------------------------------------- вакансии
 
 
+# v1.4: нечёткий дедуп репостов — порог пересечения множеств токенов и
+# минимальный размер множества. Короткие тексты сравниваются только
+# точным fingerprint (на мелких множествах нечёткое сравнение прыгает),
+# реальный репост вакансии всегда длиннее.
+_LOOSE_OVERLAP = 0.8
+_LOOSE_MIN_TOKENS = 20
+
+
+async def _loose_duplicate_exists(s, pv: ParsedVacancy, dedup_contact: str,
+                                   ttl_border: datetime,
+                                   author_user_id: int | None) -> bool:
+    """v1.4: нечёткий дедуп — репост с добавленной шапкой/хэштегами.
+
+    Точный fingerprint (первые 400 символов нормализованного текста) такой
+    репост не ловит: шапка сдвигает весь текст, хэштеги меняют хвост.
+    Сравниваем множества нормализованных токенов с недавними вакансиями
+    ТОГО ЖЕ контакта или компании (узкий префильтр, полнотекстовый поиск
+    не нужен): пересечение ≥ 0.8 по меньшему множеству — дубль.
+    Исключение B5 действует и здесь: свои rejected/closed той же
+    вакансии дублем не считаются — исправленную версию можно отправить.
+    """
+    new_tokens = dedup_token_set(pv.title, pv.company, pv.description)
+    if len(new_tokens) < _LOOSE_MIN_TOKENS:
+        return False
+    conds = []
+    if dedup_contact:
+        conds.append(func.lower(Vacancy.contact_value)
+                     == dedup_contact.strip().lstrip("@").lower())
+    company = (pv.company or "").strip()
+    if company:
+        conds.append(func.lower(Vacancy.company) == company.lower())
+    if not conds:
+        return False  # без контакта и компании нечего сужать — только точный дедуп
+    q = select(Vacancy.title, Vacancy.company, Vacancy.description).where(
+        Vacancy.posted_at >= ttl_border, or_(*conds))
+    if author_user_id is not None:
+        q = q.where(~((Vacancy.author_user_id == author_user_id)
+                      & Vacancy.status.in_(("rejected", "closed"))))
+    for title, old_company, descr in (await s.execute(q)).all():
+        old_tokens = dedup_token_set(title, old_company, descr)
+        if len(old_tokens) < _LOOSE_MIN_TOKENS:
+            continue
+        if token_overlap(new_tokens, old_tokens) >= _LOOSE_OVERLAP:
+            return True
+    return False
+
+
 async def insert_parsed_vacancy(s, pv: ParsedVacancy, *, ttl_days: int = 21,
                                auto_approve: bool = False,
                                author_user_id: int | None = None) -> Vacancy | None:
@@ -565,6 +613,9 @@ async def insert_parsed_vacancy(s, pv: ParsedVacancy, *, ttl_days: int = 21,
     if await s.scalar(select(Vacancy.id).where(
             Vacancy.posted_at >= ttl_border, dup_cond).limit(1)):
         return None  # уже видели это содержимое — и отклонённое не возвращаем
+    if await _loose_duplicate_exists(s, pv, dedup_contact, ttl_border,
+                                     author_user_id):
+        return None  # v1.4: репост с шапкой/хэштегами — тот же текст, не новость
     v = Vacancy(
         source=pv.source or "unknown",
         external_id=pv.external_id,
