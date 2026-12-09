@@ -234,27 +234,25 @@ def candidate_matches(c: CandidateProfile, v: Vacancy) -> bool:
                            vac_salary=v.salary or "")
 
 
-async def search_candidates(s, words: list[str], *, role: str = "",
-                            level: str = "", country: str = "",
-                            only_photo: bool = False, limit: int = 200,
-                            ) -> list[CandidateProfile]:
-    """Поиск кандидатов: слова (title/about/company), роль, уровень, страна, фото.
+def _search_ids_stmt(words: list[str], *, only_photo: bool = False,
+                     country: str = ""):
+    """Первый шаг поиска кандидатов (E): лёгкий SELECT без тяжёлых полей.
 
-    Профили неактивные и без about не показываем. Сортировка — по
-    updated_at DESC (D4): кто недавно обновлялся, тот выше. Роли/уровни/
-    страна — Python-фильтр (lower() в SQLite не умеет кириллицу, а тут
-    нужна переносимость); limit применяется ПОСЛЕ фильтров.
-
-    B9: % и _ из запроса пользователя экранируются (поиск «100%» больше
-    не матчит всех подряд), лимит выдачи — SEARCH_MAX_RESULTS.
+    Тянем только user_id/roles/levels — раньше ORM-объекты всех активных
+    анкет (с about до 4000 символов) загружались целиком, чтобы отфильтровать
+    роль/уровень/страну в Python. Страна — теперь SQL-фильтр (LIKE с
+    экранированием, как у слов поиска), условие «есть title или about» —
+    тоже в SQL.
     """
     q = (
-        select(CandidateProfile)
+        select(CandidateProfile.user_id, CandidateProfile.roles,
+               CandidateProfile.levels)
         .join(User, User.id == CandidateProfile.user_id)
         .where(CandidateProfile.active.is_(True),
                # v1.2: скрытые от рекрутеров анкеты в выдаче не участвуют
                CandidateProfile.searchable.is_(True),
-               User.blocked.is_(False), User.banned.is_(False))
+               User.blocked.is_(False), User.banned.is_(False),
+               or_(CandidateProfile.title != "", CandidateProfile.about != ""))
         .order_by(CandidateProfile.updated_at.desc())
     )
     if words:
@@ -270,22 +268,58 @@ async def search_candidates(s, words: list[str], *, role: str = "",
         # фильтр в SQL: не тянем deferred-блобы ради проверки
         q = q.where(or_(CandidateProfile.photo_file_id != "",
                         CandidateProfile.photo_blob.is_not(None)))
-    rows = await s.scalars(q)
-    out: list[CandidateProfile] = []
-    country_l = (country or "").strip().lower()
-    for c in rows:
-        if not (c.title or c.about):
+    country_l = (country or "").strip()
+    if country_l:
+        # E: страна — SQL-фильтр. lower()/LIKE в SQLite не понимают
+        # кириллицу (только ASCII), в PostgreSQL — понимают: поэтому
+        # точное вхождение ИЛИ регистронезависимое — на каждом диалекте
+        # срабатывает своя ветка. % и _ экранируются, как у слов поиска.
+        esc_raw = (country_l.replace("\\", "\\\\").replace("%", "\\%")
+                   .replace("_", "\\_"))
+        esc_low = esc_raw.lower()
+        q = q.where(
+            CandidateProfile.country.like(f"%{esc_raw}%", escape="\\")
+            | func.lower(CandidateProfile.country).like(
+                f"%{esc_low}%", escape="\\"))
+    return q
+
+
+async def search_candidates(s, words: list[str], *, role: str = "",
+                            level: str = "", country: str = "",
+                            only_photo: bool = False, limit: int = 200,
+                            ) -> list[CandidateProfile]:
+    """Поиск кандидатов: слова (title/about/company), роль, уровень, страна, фото.
+
+    Профили неактивные и без about не показываем. Сортировка — по
+    updated_at DESC (D4): кто недавно обновлялся, тот выше. limit
+    применяется ПОСЛЕ фильтров.
+
+    E (v1.4): двухшаговая схема — сначала лёгкий SELECT только
+    user_id/roles/levels (страна и «не пустая анкета» — уже в SQL), роль и
+    уровень проверяем в Python по этим колонкам; потом догружаем полные
+    анкеты найденных id кусками по 500. Тексты всех анкет (about до 4000
+    символов) больше не ездят в память на каждый поиск.
+
+    B9: % и _ из запроса пользователя экранируются (поиск «100%» больше
+    не матчит всех подряд), лимит выдачи — SEARCH_MAX_RESULTS.
+    """
+    rows = (await s.execute(
+        _search_ids_stmt(words, only_photo=only_photo, country=country))).all()
+    ids: list[int] = []
+    for user_id, roles, levels in rows:
+        if role and role not in (roles or []):
             continue
-        if country_l and country_l not in (c.country or "").lower():
+        if level and level not in (levels or []):
             continue
-        if role and role not in (c.roles or []):
-            continue
-        if level and level not in (c.levels or []):
-            continue
-        out.append(c)
-        if len(out) >= limit:
+        ids.append(user_id)
+        if len(ids) >= limit:
             break
-    return out
+    by_id: dict[int, CandidateProfile] = {}
+    for chunk in _chunks(ids, 500):
+        for c in await s.scalars(
+                select(CandidateProfile).where(CandidateProfile.user_id.in_(chunk))):
+            by_id[c.user_id] = c
+    return [by_id[i] for i in ids if i in by_id]
 
 
 async def visible_candidates(s, ids: list[int]) -> list[CandidateProfile]:
