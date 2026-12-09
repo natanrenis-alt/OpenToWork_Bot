@@ -30,8 +30,7 @@ log = logging.getLogger("otw.candidate")
 router = Router(name="candidate")
 
 CV_MAX_BYTES = 15 * 1024 * 1024
-# C2: минимум «О себе» — настройка CAND_ABOUT_MIN (по умолчанию 60)
-ABOUT_MIN_CHARS = 60
+# C2: минимум «О себе» — настройка CAND_ABOUT_MIN в конфиге (по умолчанию 60)
 # допустимые расширения CV (B2.3): обычные форматы резюме
 CV_EXTENSIONS = (".pdf", ".doc", ".docx", ".rtf", ".txt", ".odt")
 

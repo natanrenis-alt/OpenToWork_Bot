@@ -663,8 +663,6 @@ async def _show_updated_profile(m: Message, ctx: Ctx, session,
 @router.message(CandEdit.value, filters.TEXT_OR_SKIP)
 async def cand_edit_value(m: Message, state: FSMContext, ctx: Ctx, session):
     """Новое значение текстового поля профиля кандидата."""
-    from app.handlers.candidate import ABOUT_MIN_CHARS
-
     data = await state.get_data()
     field = data.get("edit_field", "")
     text = (m.text or "").strip()
@@ -675,9 +673,12 @@ async def cand_edit_value(m: Message, state: FSMContext, ctx: Ctx, session):
         await m.answer(texts.PROFILE_NO_PROFILES)
         return
     if field == "about":
-        if skipped or len(text) < ABOUT_MIN_CHARS:
+        # A1: минимум берём из конфига (CAND_ABOUT_MIN), а не из константы —
+        # визард и редактирование проверяют одно и то же
+        min_chars = ctx.cfg.cand_about_min
+        if skipped or len(text) < min_chars:
             await m.answer(
-                f"Слишком коротко: {len(text)} символов из {ABOUT_MIN_CHARS}. "
+                f"Слишком коротко: {len(text)} символов из {min_chars}. "
                 "Расскажите чуть подробнее — опыт, стек, чего хотите.")
             return
         cand.about = text[:_CAND_TEXT_MAX["about"]]

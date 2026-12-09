@@ -206,6 +206,10 @@ async def backfill_dedup_keys(engine: AsyncEngine,
     fingerprint и dedup_key (пачками по 500, чтобы не держать всю таблицу
     в памяти). Идемпотентно: строк с уже заполненным ключом не касается.
     Возвращает число обновлённых строк.
+
+    A4: только username/user_id — у channel-контактов dedup_key по
+    определению пустой (нет личного контакта), раньше такие строки
+    попадали в выборку и перезаписывались при каждом старте.
     """
     from sqlalchemy import update
 
@@ -221,6 +225,7 @@ async def backfill_dedup_keys(engine: AsyncEngine,
                        Vacancy.contact_value)
                 .where(Vacancy.id > last_id,
                        Vacancy.dedup_key == "",
+                       Vacancy.contact_kind.in_(("username", "user_id")),
                        Vacancy.contact_value != "")
                 .order_by(Vacancy.id).limit(batch))).all()
             if not rows:

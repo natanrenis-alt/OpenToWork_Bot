@@ -703,15 +703,23 @@ async def mark_pushed(s, vacancy_ids: list[int]) -> None:
 
 async def decide_vacancy(s, vacancy_id: int, approved: bool, admin_id: int,
                          note: str = "") -> Vacancy | None:
-    v = await s.get(Vacancy, vacancy_id)
-    if v is None or v.status != "pending":
+    """Решение модератора по pending-вакансии.
+
+    A2: условный UPDATE вместо «get → проверка → запись» — два админа,
+    нажавшие кнопки одновременно, больше не перезапишут статус друг
+    друга: UPDATE ловит только pending, второй вызов получает rowcount=0
+    и возвращает None. None — вакансии нет или она уже не pending.
+    """
+    res = await s.execute(
+        update(Vacancy)
+        .where(Vacancy.id == vacancy_id, Vacancy.status == "pending")
+        .values(status="approved" if approved else "rejected",
+                approved_at=utcnow() if approved else None,
+                decided_by=admin_id, rejection_note=note[:250])
+        .execution_options(synchronize_session=False))
+    if res.rowcount != 1:
         return None
-    v.status = "approved" if approved else "rejected"
-    v.approved_at = utcnow() if approved else None
-    v.decided_by = admin_id
-    v.rejection_note = note[:250]
-    await s.flush()
-    return v
+    return await s.get(Vacancy, vacancy_id, populate_existing=True)
 
 
 async def restore_vacancy(s, vacancy_id: int) -> Vacancy | None:
@@ -807,9 +815,18 @@ async def delete_expired_vacancies(s, ttl_days: int,
     rows = (await s.execute(
         select(Vacancy.id, Vacancy.external_id).where(Vacancy.posted_at < border))).all()
     if rows:
-        for _, external_id in rows:
-            if await s.get(SeenExternalId, external_id) is None:
-                s.add(SeenExternalId(external_id=external_id))
+        # A3: надгробия — без N+1: по одному SELECT существующих external_id
+        # на кусок и один flush на весь проход (раньше s.get на каждую
+        # вакансию давал по запросу на удаляемую строку)
+        graves: list[SeenExternalId] = []
+        for chunk in _chunks(list(rows), _IN_CHUNK):
+            existing = set(await s.scalars(
+                select(SeenExternalId.external_id).where(
+                    SeenExternalId.external_id.in_(
+                        [ext for _, ext in chunk]))))
+            graves.extend(SeenExternalId(external_id=ext)
+                          for _, ext in chunk if ext not in existing)
+        s.add_all(graves)
         await s.flush()
         for chunk in _chunks([vid for vid, _ in rows], _IN_CHUNK):
             await s.execute(delete(SentVacancy).where(SentVacancy.vacancy_id.in_(chunk)))
