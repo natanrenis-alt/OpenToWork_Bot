@@ -11,8 +11,9 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import (
-    AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine,
+    AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine,
 )
 
 from .config import SEED_CHANNELS
@@ -94,8 +95,12 @@ def make_engine(database_url: str, *, pool_size: int = 10,
         pool_timeout=30, pool_recycle=1800)
 
 
-# Бот и воркер стартуют одновременно: в PostgreSQL инициализацию схемы
-# сериализуем advisory-блокировкой (второй процесс просто подождёт).
+# Бот и воркер стартуют одновременно: в PostgreSQL ВСЯ инициализация (схема,
+# миграции, бэкфиллы, сиды каналов) сериализуется advisory-блокировкой на
+# отдельном соединении — второй процесс просто подождёт. v1.5: раньше лок
+# покрывал только create_all, а сиды и бэкфиллы бежали вне его — на пустой
+# БД оба процесса вставляли одни и те же 20 каналов, и один падал на
+# IntegrityError по channels.name (то же — с KV-маркером бэкфилла).
 _ADVISORY_LOCK_KEY = 727001
 
 # Точечные миграции для уже существующих баз: create_all не расширяет
@@ -174,31 +179,73 @@ def _run_migrations(conn) -> int:
 
 
 async def init_db(engine: AsyncEngine) -> None:
-    """Создать схему и засеять стартовые каналы (идемпотентно)."""
+    """Создать схему и засеять стартовые каналы (идемпотентно).
+
+    v1.5: в PostgreSQL advisory-блокировка держится всю инициализацию —
+    схему, миграции, бэкфиллы и сиды, а не только create_all: при
+    одновременном старте бота и воркера на пустой БД оба процесса
+    доходили до сидов (count → INSERT 20 каналов) и до KV-маркера
+    бэкфилла, и проигравший ронял старт IntegrityError'ом. Для SQLite
+    (advisory-локов нет) сиды дополнительно защищены ON CONFLICT DO
+    NOTHING, маркер бэкфилла — перехватом IntegrityError.
+    """
     is_pg = engine.dialect.name == "postgresql"
-    async with engine.begin() as conn:
-        if is_pg:
-            await conn.execute(
-                text(f"SELECT pg_advisory_lock({_ADVISORY_LOCK_KEY})"))
+    lock_conn: AsyncConnection | None = None
+    if is_pg:
+        lock_conn = await engine.connect()
         try:
+            await lock_conn.execute(
+                text(f"SELECT pg_advisory_lock({_ADVISORY_LOCK_KEY})"))
+        except Exception:
+            await lock_conn.close()
+            raise
+    try:
+        async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
             added = await conn.run_sync(_run_migrations)
             if added:
                 log.info("Миграции: добавлено колонок %d", added)
-        finally:
-            if is_pg:
-                await conn.execute(
+        await backfill_dedup_keys(engine)
+        await backfill_searchable(engine)
+        await _seed_channels(engine)
+    finally:
+        if lock_conn is not None:
+            try:
+                await lock_conn.execute(
                     text(f"SELECT pg_advisory_unlock({_ADVISORY_LOCK_KEY})"))
-    await backfill_dedup_keys(engine)
-    await backfill_searchable(engine)
-    # сиды каналов — только если таблица пуста (админ мог всё удалить намеренно)
+            finally:
+                await lock_conn.close()
+
+
+def _seed_stmt(dialect_name: str):
+    """INSERT сидов каналов с ON CONFLICT DO NOTHING (v1.5).
+
+    Даже когда два процесса одновременно увидели пустую таблицу (SQLite
+    без advisory-локов, старт до захвата лока), дубликат по channels.name
+    не роняет старт — лишние строки молча отбрасываются.
+    """
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+    from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+    insert = (pg_insert if dialect_name == "postgresql" else sqlite_insert)
+    stmt = insert(Channel).values([{"name": name} for name in SEED_CHANNELS])
+    return stmt.on_conflict_do_nothing(index_elements=["name"])
+
+
+async def _seed_channels(engine: AsyncEngine) -> None:
+    """Сиды стартовых каналов — только если таблица пуста (админ мог всё
+    удалить намеренно); сама вставка — конфликт-устойчивая (v1.5)."""
     from sqlalchemy import func, select
+
     async with AsyncSession(engine) as s:
         count = await s.scalar(select(func.count()).select_from(Channel))
-        if not count:
-            s.add_all([Channel(name=name) for name in SEED_CHANNELS])
-            await s.commit()
-            log.info("Seed: добавлено %d стартовых каналов парсинга", len(SEED_CHANNELS))
+        if count:
+            return
+        res = await s.execute(_seed_stmt(engine.dialect.name))
+        await s.commit()
+        if res.rowcount and res.rowcount > 0:
+            log.info("Seed: добавлено %d стартовых каналов парсинга",
+                     res.rowcount)
 
 
 async def backfill_dedup_keys(engine: AsyncEngine,
@@ -259,6 +306,10 @@ async def backfill_searchable(engine: AsyncEngine) -> None:
     они получили бы DEFAULT TRUE и внезапно всплыли бы в поиске).
     Идемпотентность — KV-маркер bf_searchable_done: без него каждый старт
     затирал бы новые независимые решения пользователей.
+
+    v1.5: маркер ставится устойчиво к гонке — если второй стартующий
+    процесс уже закоммитил его (SQLite без advisory-локов), проигравший
+    откатывается молча, а не роняет старт IntegrityError'ом по kv.key.
     """
     from sqlalchemy import select, update
 
@@ -273,7 +324,13 @@ async def backfill_searchable(engine: AsyncEngine) -> None:
                    CandidateProfile.searchable.is_(True))
             .values(searchable=False))
         s.add(KV(key="bf_searchable_done", value="1"))
-        await s.commit()
+        try:
+            await s.commit()
+        except IntegrityError:
+            # v1.5: маркер уже поставил параллельный процесс — его UPDATE
+            # делал то же самое, наш откатывается без последствий
+            await s.rollback()
+            return
         if res.rowcount:
             log.info("Бэкфилл searchable: скрыто %d ранее выключенных анкет",
                      res.rowcount)
