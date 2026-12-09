@@ -20,11 +20,12 @@ from app.fsm_storage import bind_session, unbind_session
 from app.gate import Gate
 from app.handlers import filters
 from app.keyboards import (
-    consent_kb, confirm_delete_kb, freq_kb, gate_kb,
+    cand_formats_kb, consent_kb, confirm_delete_kb, freq_kb, gate_kb,
     levels_kb, menu_reply_kb, profile_edit_kb, roles_kb, role_choice_kb,
     settings_kb, verify_retry_kb,
 )
 from app.parsing import normalize_tg_contact
+from app.roles import FORMAT_TITLES as _FORMAT_TITLES
 from app.verification import COOLDOWN_SEC, MAX_ATTEMPTS, MathTask, check_answer, make_task
 
 log = logging.getLogger("otw.common")
@@ -827,7 +828,9 @@ async def _settings_screen(ctx: Ctx, session, user) -> tuple[str, object]:
         want_all=bool(cand and cand.want_all),
         rec_active=bool(rec and rec.active),
         is_admin=ctx.cfg.is_admin(user.id),
-        cand_searchable=bool(cand and cand.searchable))
+        cand_searchable=bool(cand and cand.searchable),
+        cand_formats=list(cand.work_formats or []) if cand else None,
+        only_with_salary=bool(cand and cand.only_with_salary))
     return "⚙️ <b>Настройки</b>", kb
 
 
@@ -870,6 +873,73 @@ async def wantall_toggle(cb: CallbackQuery, session):
     cand.want_all = not cand.want_all
     await cb.message.answer(
         texts.CAND_WANT_ALL_ON if cand.want_all else texts.CAND_WANT_ALL_OFF)
+
+
+@router.callback_query(F.data == "settings:fmt")
+async def settings_formats(cb: CallbackQuery, state: FSMContext, session):
+    """v1.4: экран мультивыбора формата работы.
+
+    FSM-состояние не нужно: выбор живёт в данных (sel_formats), экраны
+    переключаются safe_edit на одном сообщении."""
+    await cb.answer()
+    cand = await repo.get_candidate(session, cb.from_user.id)
+    if not cand:
+        await cb.message.answer(texts.PROFILE_NO_CAND)
+        return
+    await state.update_data(sel_formats=list(cand.work_formats or []))
+    await safe_edit(cb, texts.CAND_FORMATS,
+                    reply_markup=cand_formats_kb(set(cand.work_formats or [])))
+
+
+@router.callback_query(F.data.startswith("cf:"))
+async def cand_format_toggle(cb: CallbackQuery, state: FSMContext):
+    """Переключить один формат в мультивыборе (cf:any — сбросить всё)."""
+    code = cb.data.split(":", 1)[1]
+    data = await state.get_data()
+    sel = set(data.get("sel_formats", []))
+    if code == "any":
+        sel.clear()          # «Любой формат» — сброс выбора
+    elif code in ("remote", "hybrid", "onsite"):
+        if code in sel:
+            sel.discard(code)
+        else:
+            sel.add(code)
+    await state.update_data(sel_formats=sorted(sel))
+    titles = [t for s, t in _FORMAT_TITLES.items() if s in sel]
+    await cb.answer("Форматы: %s" % (" · ".join(titles) or "любой"))
+    await safe_edit(cb, texts.CAND_FORMATS,
+                    reply_markup=cand_formats_kb(sel))
+
+
+@router.callback_query(F.data == "cfdone")
+async def cand_format_done(cb: CallbackQuery, state: FSMContext, ctx: Ctx,
+                           session):
+    """«Готово»: сохранить форматы и вернуться на экран настроек."""
+    cand = await repo.get_candidate(session, cb.from_user.id)
+    if not cand:
+        await cb.answer(texts.PROFILE_NO_CAND, show_alert=True)
+        return
+    data = await state.get_data()
+    sel = sorted(set(data.get("sel_formats", [])))
+    cand.work_formats = sel
+    await cb.answer()
+    text, kb = await _settings_screen(ctx, session, cb.from_user)
+    await safe_edit(cb, text, reply_markup=kb)
+
+
+@router.callback_query(F.data == "salary:toggle")
+async def salary_only_toggle(cb: CallbackQuery, ctx: Ctx, session):
+    """v1.4: «только вакансии с зарплатой» — тоггл с перерисовкой экрана
+    настроек на месте (новое сообщение не шлём)."""
+    cand = await repo.get_candidate(session, cb.from_user.id)
+    if not cand:
+        await cb.answer(texts.PROFILE_NO_CAND, show_alert=True)
+        return
+    cand.only_with_salary = not cand.only_with_salary
+    await cb.answer(texts.CAND_SALARY_ONLY_ON if cand.only_with_salary
+                    else texts.CAND_SALARY_ONLY_OFF)
+    text, kb = await _settings_screen(ctx, session, cb.from_user)
+    await safe_edit(cb, text, reply_markup=kb)
 
 
 @router.callback_query(F.data == "vis:toggle")

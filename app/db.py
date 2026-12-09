@@ -120,6 +120,9 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
     # v1.3 (T5): момент согласия на обработку данных. Бэкфилл НЕ делаем:
     # согласие не фиктивное — старым анкетам его не приписываем
     ("candidate_profiles", "consent_at", "TIMESTAMP"),
+    # v1.4: фильтры подбора — формат работы и «только с зарплатой»
+    ("candidate_profiles", "work_formats", "JSON NOT NULL DEFAULT '[]'"),
+    ("candidate_profiles", "only_with_salary", "BOOLEAN NOT NULL DEFAULT FALSE"),
 )
 # Индексы: CREATE INDEX IF NOT EXISTS поддерживается обоими диалектами
 _MIGRATION_INDEXES: tuple[str, ...] = (

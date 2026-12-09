@@ -171,6 +171,13 @@ ROLES: tuple[Role, ...] = (
 
 ROLES_BY_SLUG: dict[str, Role] = {r.slug: r for r in ROLES}
 
+# v1.4: форматы работы. FORMAT_SLUGS переводит значение парсера/визарда
+# (work_format вакансии) в слаг фильтра кандидата; FORMAT_TITLES — кнопки
+# и подпись в настройках. Пустой список у кандидата = любой формат.
+FORMAT_SLUGS = {"Remote": "remote", "Global Remote": "remote",
+                "Hybrid": "hybrid", "Onsite": "onsite"}
+FORMAT_TITLES = {"remote": "🏠 Удалёнка", "hybrid": "🔀 Гибрид", "onsite": "🏢 Офис"}
+
 # баллы теггинга: решают заголовок и навыки; описание — только контекст
 # (суммарно не больше _DESC_CAP, само по себе тег поставить не может)
 _STRONG_TITLE, _STRONG_SKILLS = 6, 3
@@ -250,6 +257,11 @@ def match_candidate(
     want_all: bool,
     vac_roles: list[str],
     vac_grade: str,
+    *,
+    cand_formats: list[str] | None = None,
+    only_with_salary: bool = False,
+    vac_format: str = "",
+    vac_salary: str = "",
 ) -> bool:
     """Подходит ли вакансия кандидату.
 
@@ -258,7 +270,19 @@ def match_candidate(
     диапазон: считаем c_level > lead > senior > middle > junior > intern,
     пересечение = совпадение ИЛИ соседний уровень (senior-вакансия видна
     middle+senior+lead — рынок редко маркируется точно).
+
+    v1.4: формат и зарплата — ПЕРВЫЕ проверки, действуют даже при
+    want_all=True (это явный выбор пользователя, а не расширение выдачи).
+    Формат вакансии неизвестен (пустой) — не отсекаем, как и с грейдом.
     """
+    # v1.4: фильтр формата — до want_all и ролей
+    if cand_formats:
+        vac_fmt = FORMAT_SLUGS.get(vac_format or "")
+        if vac_fmt is not None and vac_fmt not in cand_formats:
+            return False
+    # v1.4: «только с зарплатой» — пустая/пробельная зарплата отсекается
+    if only_with_salary and not (vac_salary or "").strip():
+        return False
     if want_all:
         return True
     if not cand_roles or not set(cand_roles) & set(vac_roles or []):

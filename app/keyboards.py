@@ -7,7 +7,7 @@ from aiogram.types import (
 )
 
 from . import texts
-from .roles import ROLES
+from .roles import FORMAT_TITLES, ROLES
 
 ROLES_PER_PAGE = 12
 
@@ -295,11 +295,14 @@ def menu_reply_kb(has_rec: bool) -> ReplyKeyboardMarkup:
 def settings_kb(has_cand: bool, has_rec: bool, cand_active: bool = True,
                 want_all: bool = False, rec_active: bool = True,
                 is_admin: bool = False,
-                cand_searchable: bool = True) -> InlineKeyboardMarkup:
+                cand_searchable: bool = True,
+                cand_formats: list[str] | None = None,
+                only_with_salary: bool = False) -> InlineKeyboardMarkup:
     """Настройки по реальным профилям (A5): деактивация кандидата и
     рекрутера — отдельными кнопками; «Роли/Периодичность/Все вакансии» —
     только при профиле кандидата. v1.2: видимость рекрутерам (searchable)
-    — отдельный тоггл, не зависящий от активации. Смена роли и
+    — отдельный тоггл, не зависящий от активации. v1.4: фильтры подбора —
+    формат работы (мультивыбор) и «только с зарплатой». Смена роли и
     админ-панель — тоже здесь (F1: постоянная reply-клавиатура заменила
     inline-меню)."""
     rows = []
@@ -308,6 +311,12 @@ def settings_kb(has_cand: bool, has_rec: bool, cand_active: bool = True,
         rows.append([cb("📩 Периодичность", "settings:freq")])
         rows.append([cb("🌐 Все вакансии: ВКЛ" if want_all
                         else "🌐 Все вакансии: ВЫКЛ", "wantall:toggle")])
+        # v1.4: формат работы — выбранные через « · », пусто — «любой»
+        fmts = " · ".join(FORMAT_TITLES[s] for s in (cand_formats or [])
+                          if s in FORMAT_TITLES) or "любой"
+        rows.append([cb(f"🏠 Формат: {fmts}", "settings:fmt")])
+        rows.append([cb("💵 Только с зарплатой: ВКЛ" if only_with_salary
+                        else "💵 Только с зарплатой: ВЫКЛ", "salary:toggle")])
         rows.append([cb("🙈 Скрыть от рекрутеров" if cand_searchable
                         else "👁 Показать рекрутерам", "vis:toggle")])
         rows.append([cb("😴 Деактивировать профиль кандидата" if cand_active
@@ -319,6 +328,16 @@ def settings_kb(has_cand: bool, has_rec: bool, cand_active: bool = True,
     if is_admin:
         rows.append([cb("🛡 Админ-панель", "adm:panel")])
     rows.append([cb("⬅️ В меню", "menu:main")])
+    return _kb(rows)
+
+
+def cand_formats_kb(selected: set[str]) -> InlineKeyboardMarkup:
+    """v1.4: мультивыбор формата работы (экран из настроек). Слаги
+    cf:remote|hybrid|onsite, «Готово» — cfdone, «Любой формат» — cf:any."""
+    rows = [[cb(("✓ " if slug in selected else "") + title, f"cf:{slug}")]
+             for slug, title in FORMAT_TITLES.items()]
+    rows.append([cb("🌀 Любой формат", "cf:any")])
+    rows.append([cb("✔️ Готово", "cfdone")])
     return _kb(rows)
 
 

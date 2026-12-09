@@ -90,6 +90,11 @@ class CandidateProfile(Base):
     # шаге визарда, до ввода любых персональных данных. NULL — анкета
     # создана до появления согласия либо согласие не дано
     consent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # v1.4: фильтры подбора — формат работы (слаги remote/hybrid/onsite,
+    # пустой список = любой) и «только вакансии с указанной зарплатой».
+    # Проверяются в match_candidate ДО want_all — это явный выбор пользователя
+    work_formats: Mapped[list] = mapped_column(JSON, default=list)
+    only_with_salary: Mapped[bool] = mapped_column(Boolean, default=False)
     last_digest_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)

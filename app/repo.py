@@ -225,8 +225,13 @@ async def delete_candidate(s, user_id: int) -> bool:
 
 
 def candidate_matches(c: CandidateProfile, v: Vacancy) -> bool:
+    """Матчинг кандидат ↔ вакансия (v1.4: + формат работы и зарплата)."""
     return match_candidate(c.roles or [], c.levels or [], bool(c.want_all),
-                           v.roles or [], v.grade or "")
+                           v.roles or [], v.grade or "",
+                           cand_formats=c.work_formats or [],
+                           only_with_salary=bool(c.only_with_salary),
+                           vac_format=v.work_format or "",
+                           vac_salary=v.salary or "")
 
 
 async def search_candidates(s, words: list[str], *, role: str = "",
