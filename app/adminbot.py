@@ -460,7 +460,18 @@ def _moderation_extra(v, author_username: str = "") -> str:
 
 async def render_moderation_card(v, author_username: str = "") -> str:
     """Карточка для предложки: вакансия (ужатая под лимит минус строка
-    источника) + бейдж источника, ролей и ссылки на оригинал."""
+    источника) + бейдж источника, ролей и ссылки на оригинал.
+
+    v1.4: эвристика антискама (app/scam.py) — при score ≥ SCAM_FLAG_SCORE
+    в карточке появляется предупреждение с причинами. Порог блокировки
+    (SCAM_BLOCK_SCORE) отсекает тексты ещё до вставки, сюда доходят
+    только «подозрительные» (обычно 2–3 балла)."""
+    from app.scam import SCAM_FLAG_SCORE, scam_check
+
     extra = _moderation_extra(v, author_username)
+    verdict = scam_check(f"{v.title}\n{v.description}")
+    if verdict.score >= SCAM_FLAG_SCORE:
+        extra += ("\n⚠️ <b>Возможный скам:</b> "
+                  + html.quote(", ".join(verdict.reasons)))
     base = vacancy_card_html(v, 0, max_len=4096 - len(extra) - 20)
     return base + extra

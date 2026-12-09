@@ -25,6 +25,7 @@ from app.keyboards import _kb, cb as cbb, url as urlb
 from app.models import utcnow
 from app.parsing import TGContact, normalize_tg_contact
 from app.roles import ROLES_BY_SLUG
+from app.scam import SCAM_BLOCK_SCORE, scam_check
 from app.textparse import parse_vacancy_text
 
 log = logging.getLogger("otw.recruiter")
@@ -393,6 +394,11 @@ async def vac_preview_action(cb: CallbackQuery, state: FSMContext, session,
         return
     data = await state.get_data()
     pv = _quick_pv(data, cb.from_user.id)
+    # v1.4: антискам — тот же порог, что и у пошагового пути (_submit_vacancy)
+    if await _refuse_if_scam(cb.message, ctx, pv.title or "",
+                             pv.description or ""):
+        await state.clear()
+        return
     v = await repo.insert_parsed_vacancy(
         session, pv, ttl_days=ctx.cfg.vacancy_ttl_days,
         author_user_id=cb.from_user.id)
@@ -590,14 +596,31 @@ async def vac_contact_invalid(m: Message):
     await m.answer(texts.NEED_TEXT)
 
 
+async def _refuse_if_scam(m: Message, ctx: Ctx, title: str, body: str) -> bool:
+    """v1.4: эвристический антискам для вакансий рекрутеров (заголовок + текст).
+
+    True = отказали (ответ уже отправлен, вставки не будет). Лимит
+    рекрутера при этом не тратится: счётчик считает вставленные строки,
+    а строки в БД нет."""
+    verdict = scam_check(f"{title}\n{body}")
+    if ctx.cfg.scam_filter_enabled and verdict.score >= SCAM_BLOCK_SCORE:
+        await m.answer(texts.VAC_SCAM_REFUSED)
+        return True
+    return False
+
+
 async def _submit_vacancy(m: Message, session, ctx: Ctx, user_id: int, data: dict):
     """Сборка вакансии рекрутера и постановка в очередь модерации.
 
     Вакансии рекрутеров всегда идут в модерацию (без автоодобрения):
     контакт и содержимое проверяет админ. B5: external_id — uuid4, чтобы
-    исправленная версия после отказа/закрытия не считалась дублем."""
+    исправленная версия после отказа/закрытия не считалась дублем.
+    v1.4: эвристический антискам — при score ≥ SCAM_BLOCK_SCORE вакансия
+    не вставляется (лимит рекрутера при этом не тратится)."""
     body = data.get("v_desc", "")
     title = data.get("v_title", "")
+    if await _refuse_if_scam(m, ctx, title, body):
+        return
     lines = [title]
     if data.get("v_company"):
         lines.append(f"Компания: {data['v_company']}")

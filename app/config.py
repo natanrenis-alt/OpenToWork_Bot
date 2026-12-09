@@ -173,6 +173,13 @@ class Config:
     mod_require_roles: bool = field(default_factory=lambda: _env_bool(
         "MOD_REQUIRE_ROLES", True))
 
+    # --- антискам (v1.4): эвристика app/scam.py для постов каналов и
+    # вакансий рекрутеров (hirify проверяет себя через card.is_scam);
+    # порог блокировки — SCAM_BLOCK_SCORE, предупреждение в карточке
+    # модерации — SCAM_FLAG_SCORE
+    scam_filter_enabled: bool = field(default_factory=lambda: _env_bool(
+        "SCAM_FILTER_ENABLED", True))
+
     # --- антифлуд (T3): скользящее окно на пользователя; 0 в любой из
     # переменных отключает мидлварь. 15 апдейтов за 10 секунд — с запасом
     # больше любой навигации по меню, но флуд обрежет

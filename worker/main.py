@@ -23,6 +23,7 @@ from app import repo
 from app.config import Config, load_config
 from app.db import init_db, make_engine, make_session_factory
 from app.parsing import is_allowed_language
+from app.scam import SCAM_BLOCK_SCORE, scam_check
 from app.textparse import looks_like_vacancy, parse_vacancy_text
 from app.tg_channels import ChannelClient, ChannelTransientError
 from worker.hirify import (
@@ -209,6 +210,15 @@ class Worker:
                 if not is_allowed_language(post.get("text", ""),
                                            self.cfg.vacancy_langs):
                     skipped += 1
+                    continue
+                # v1.4: эвристический антискам — дропы/обнал, «предоплата»,
+                # «лёгкие деньги» и т.п. в модерацию не тащим; курсор
+                # канала всё равно двигается (как у остальных пропущенных)
+                verdict = scam_check(post.get("text", ""))
+                if self.cfg.scam_filter_enabled and verdict.score >= SCAM_BLOCK_SCORE:
+                    skipped += 1
+                    log.info("Скам-фильтр: пост %s/%s пропущен (%s)",
+                             ch.name, post["id"], ", ".join(verdict.reasons))
                     continue
                 pv = parse_vacancy_text(
                     post["text"],
