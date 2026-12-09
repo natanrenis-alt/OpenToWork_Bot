@@ -138,6 +138,10 @@ def _vacancy_impl(v: Vacancy, likes: int, desc_limit: int) -> str:
         footer_bits.append(f"опубликовано {_fmt_date(v.posted_at)}")
     if likes > 0:
         footer_bits.append(f"❤️ {likes}")
+    if v.url:
+        # v1.5: ссылка на оригинал — кандидат может проверить источник
+        # (воркер теперь ставит t.me/<канал>/<пост> для постов каналов)
+        footer_bits.append(f'<a href="{E(v.url, quote=True)}">оригинал</a>')
     if footer_bits:
         lines.append(f"<i>{' · '.join(footer_bits)}</i>")
     return "\n\n".join(lines)

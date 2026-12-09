@@ -432,9 +432,10 @@ def _moderation_extra(v, author_username: str = "") -> str:
     с карточкой гарантированно влезть в лимит сообщения.
 
     B6: если контакт вакансии не совпадает с username автора — предупреждение
-    (рекрутер может указать чужой @username, модератор этого не видел)."""
-    from html import escape as url_escape
+    (рекрутер может указать чужой @username, модератор этого не видел).
 
+    v1.5: ссылка «оригинал» переехала в подвал базовой карточки (её видит
+    и кандидат) — здесь дубль больше не добавляем."""
     bits = [f"📦 Источник: <b>{html.quote(v.source)}</b>"]
     if v.author_user_id:
         bits.append(f"рекрутер <code>{v.author_user_id}</code>")
@@ -453,14 +454,13 @@ def _moderation_extra(v, author_username: str = "") -> str:
         bits.append("⚠️ роли не определены")
     if v.grade:
         bits.append("уровень: " + html.quote(v.grade))
-    if v.url:
-        bits.append(f'<a href="{url_escape(v.url, quote=True)}">оригинал</a>')
     return "\n\n" + " · ".join(bits)
 
 
 async def render_moderation_card(v, author_username: str = "") -> str:
     """Карточка для предложки: вакансия (ужатая под лимит минус строка
-    источника) + бейдж источника, ролей и ссылки на оригинал.
+    источника) + бейдж источника и ролей (ссылка «оригинал» — в подвале
+    базовой карточки, видна и кандидату; v1.5).
 
     v1.4: эвристика антискама (app/scam.py) — при score ≥ SCAM_FLAG_SCORE
     в карточке появляется предупреждение с причинами. Порог блокировки

@@ -234,6 +234,10 @@ class Worker:
                     posted_at_iso=post.get("created_at") or "",
                     extra_blocklist=channel_names,
                 )
+                # v1.5: оригинал поста — без url «оригинал» в карточке
+                # модерации не появлялся никогда, а кандидат не мог
+                # проверить источник вакансии
+                pv.url = f"https://t.me/{ch.name}/{post['id']}"
                 if not pv.has_direct_contact:
                     skipped += 1
                     continue  # прямой контакт рекрутера — обязательное требование
