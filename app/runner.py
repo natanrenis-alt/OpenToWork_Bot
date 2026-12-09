@@ -263,7 +263,8 @@ def _msk_now() -> datetime:
     return datetime.now(MSK)
 
 
-async def run_scheduler_tick(ctx: Ctx) -> dict[str, int] | None:
+async def run_scheduler_tick(ctx: Ctx, *,
+                             background_digests: bool = False) -> dict[str, int] | None:
     """Один тик планировщика. Состояние «последний день» — в БД (kv), не в памяти.
 
     P0-5: раньше last_digest_day держался в переменной — после рестарта
@@ -280,6 +281,13 @@ async def run_scheduler_tick(ctx: Ctx) -> dict[str, int] | None:
     v1.3: еженедельный дайджест больше не привязан жёстко к дню недели:
     если бот лежал весь weekly_weekday, он догоняет в первый же
     следующий ежедневный запуск (маркер weekly_digest_last_day).
+
+    v1.4 (блокировка тика): при background_digests=True рассылка дайджестов
+    уходит в фоновую задачу, и минутный тик сразу идёт дальше — во время
+    длинной рассылки (сотни чатов × send_delay) алерты «воркер не отвечает»/
+    «канал отключён» и уборка продолжают приходить каждую минуту, а не
+    замирают до конца рассылки. По умолчанию (тесты) — прежнее поведение:
+    ждать рассылку и вернуть её отчёт.
     """
     now = _msk_now()
     today = now.strftime("%Y-%m-%d")
@@ -297,13 +305,19 @@ async def run_scheduler_tick(ctx: Ctx) -> dict[str, int] | None:
             last_weekly = await repo.kv_get(s, "weekly_digest_last_day") or ""
             weekly = last_weekly < scheduled
             await s.commit()  # маркеры раньше рассылки: рестарт не повторит её
-            report = await run_digests(ctx, weekly=weekly)
-            if weekly:
-                # маркер после рассылки: упавший недельный прогон повторится
-                # (задвоений нет — окна per-candidate по last_digest_at)
-                await repo.kv_set(s, "weekly_digest_last_day", today)
-                await s.commit()
-            log.info("Дайджесты (weekly=%s): %s", weekly, report)
+            if background_digests:
+                # v1.4: рассылка — фоновой задачей; маркер еженедельного
+                # прогона она ставит сама по завершении (упавший повторится)
+                _spawn_digests(ctx, weekly,
+                               weekly_marker_day=today if weekly else None)
+            else:
+                report = await run_digests(ctx, weekly=weekly)
+                if weekly:
+                    # маркер после рассылки: упавший недельный прогон повторится
+                    # (задвоений нет — окна per-candidate по last_digest_at)
+                    await repo.kv_set(s, "weekly_digest_last_day", today)
+                    await s.commit()
+                log.info("Дайджесты (weekly=%s): %s", weekly, report)
         # страховочная уборка (основная — воркер) — раз в сутки.
         # v1.4: окно с догоном, как у дайджестов — «сегодня ещё не убирали И
         # уже ≥ 12:00 МСК»: бот, лежавший весь двенадцатый час (деплой,
@@ -331,6 +345,55 @@ async def run_scheduler_tick(ctx: Ctx) -> dict[str, int] | None:
         # C3: пульс воркера — давно не выходил на связь → алерт админу
         await _alert_worker_down(ctx, s)
     return report
+
+
+# фоновая рассылка дайджестов: одна одновременно; следующая не
+# запускается, пока предыдущая не закончилась (v1.4)
+_DIGEST_TASK: asyncio.Task | None = None
+
+
+def _spawn_digests(ctx: Ctx, weekly: bool,
+                   weekly_marker_day: str | None = None) -> None:
+    """Запустить рассылку дайджестов фоновой задачей (не блокирует тик).
+
+    Предыдущая рассылка ещё идёт → новой не нужно (её контент и так
+    актуален: окно per-candidate); маркер дня уже стоит, так что
+    завтрашний тик запустит свежую. Ошибки ловим здесь же — иначе
+    «Task exception was never retrieved» в журнале.
+
+    weekly_marker_day (v1.3-семантика в фоне): маркер еженедельного
+    прогона ставится ПОСЛЕ успешного завершения рассылки — упавший
+    недельный прогон повторится (задвоений нет, окна per-candidate).
+    """
+    global _DIGEST_TASK
+    if _DIGEST_TASK is not None and not _DIGEST_TASK.done():
+        log.warning("Дайджесты: прошлая рассылка ещё идёт — новую не запускаю")
+        return
+
+    async def _job() -> dict[str, int]:
+        try:
+            report = await run_digests(ctx, weekly=weekly)
+        except Exception:  # noqa: BLE001 — фоновая задача не умирает молча
+            log.exception("Фоновая рассылка дайджестов упала")
+            return {}
+        if weekly_marker_day:
+            try:
+                async with ctx.sessions() as s:
+                    await repo.kv_set(s, "weekly_digest_last_day",
+                                      weekly_marker_day)
+                    await s.commit()
+            except Exception:  # noqa: BLE001 — маркер не критичен
+                log.exception("Маркер еженедельного дайджеста не записан — "
+                              "прогон повторится")
+        return report
+
+    _DIGEST_TASK = asyncio.create_task(_job())
+
+    def _done(task: asyncio.Task) -> None:
+        if not task.cancelled() and task.exception() is None:
+            log.info("Дайджесты (фон): %s", task.result())
+
+    _DIGEST_TASK.add_done_callback(_done)
 
 
 async def _alert_disabled_channels(ctx: Ctx, s) -> None:
@@ -425,10 +488,15 @@ async def _alert_worker_down(ctx: Ctx, s) -> None:
 
 
 async def schedulers_tick(ctx: Ctx) -> None:
-    """Минутный тик: дайджесты по расписанию + страховочная уборка."""
+    """Минутный тик: дайджесты по расписанию (фоном) + страховочная уборка.
+
+    v1.4: рассылка дайджестов — в фоновой задаче, тик не стоит в очереди
+    за ней: алерты здоровья (воркер/каналы) ходят каждую минуту даже во
+    время длинной рассылки.
+    """
     while True:
         try:
-            await run_scheduler_tick(ctx)
+            await run_scheduler_tick(ctx, background_digests=True)
         except Exception:  # noqa: BLE001
             log.exception("Тик планировщика споткнулся — продолжаю")
         await asyncio.sleep(TICK_SEC)
@@ -542,9 +610,16 @@ async def main() -> None:
         tick.cancel()
         instant.cancel()
         stop_task.cancel()
+        # фоновая рассылка дайджестов тоже должна остановиться, иначе она
+        # ударится в закрытые сессии ботов во время выключения
+        if _DIGEST_TASK is not None and not _DIGEST_TASK.done():
+            _DIGEST_TASK.cancel()
         for t in (*pollings, pump, tick, instant, stop_task):
             with contextlib.suppress(asyncio.CancelledError):
                 await t
+        if _DIGEST_TASK is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await _DIGEST_TASK
         await bot.session.close()
         await admin_bot.session.close()
         await engine.dispose()

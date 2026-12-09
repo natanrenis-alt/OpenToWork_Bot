@@ -177,3 +177,68 @@ class TestSchedulerState:
                               digest_hour_msk=(cur_msk + 1) % 24,
                               send_delay=0)
         assert await run_scheduler_tick(env.ctx) is None
+
+    async def test_background_digests_do_not_block_tick(self, env, monkeypatch):
+        """v1.4: в фоновом режиме тик не ждёт рассылку — она идёт задачей,
+        а тик возвращается сразу; повторный тик во время рассылки не
+        запускает вторую (маркер дня + защита от наложения)."""
+        import asyncio
+
+        from app import runner
+
+        env.ctx.cfg = replace(env.ctx.cfg, digest_hour_msk=0, send_delay=0)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls = []
+
+        async def slow_digests(ctx, weekly=True):
+            calls.append(weekly)
+            started.set()
+            await release.wait()
+            return {"daily": 1, "weekly": 0, "leftover": 0}
+
+        monkeypatch.setattr(runner, "run_digests", slow_digests)
+        try:
+            # тик возвращается, не дожидаясь «долгой» рассылки
+            res = await asyncio.wait_for(
+                run_scheduler_tick(env.ctx, background_digests=True), timeout=1)
+            assert res is None  # отчёт — асинхронный, тик уже свободен
+            await asyncio.wait_for(started.wait(), timeout=1)
+            assert runner._DIGEST_TASK is not None
+            assert not runner._DIGEST_TASK.done()
+            # второй тик, пока рассылка идёт: маркер дня стоит — дайджест
+            # не перезапускается даже при прямом спавне
+            await run_scheduler_tick(env.ctx, background_digests=True)
+            runner._spawn_digests(env.ctx, weekly=True)  # защита от наложения
+            assert len(calls) == 1
+            release.set()
+            report = await asyncio.wait_for(runner._DIGEST_TASK, timeout=1)
+            assert report["daily"] == 1
+        finally:
+            if runner._DIGEST_TASK is not None:
+                runner._DIGEST_TASK.cancel()
+                try:
+                    await runner._DIGEST_TASK
+                except asyncio.CancelledError:
+                    pass
+                runner._DIGEST_TASK = None
+
+    async def test_background_digest_failure_is_logged_not_raised(self, env,
+                                                                  monkeypatch):
+        """Фоновая задача ловит свои ошибки: тик и процесс живут дальше."""
+        import asyncio
+
+        from app import runner
+
+        env.ctx.cfg = replace(env.ctx.cfg, digest_hour_msk=0, send_delay=0)
+
+        async def broken_digests(ctx, weekly=True):
+            raise RuntimeError("сеть легла")
+
+        monkeypatch.setattr(runner, "run_digests", broken_digests)
+        try:
+            await run_scheduler_tick(env.ctx, background_digests=True)
+            report = await asyncio.wait_for(runner._DIGEST_TASK, timeout=1)
+            assert report == {}  # ошибка проглочена и залогирована
+        finally:
+            runner._DIGEST_TASK = None
