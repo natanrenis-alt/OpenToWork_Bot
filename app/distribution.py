@@ -60,10 +60,14 @@ async def _send(bot: Bot, chat_id: int, text: str, markup=None, silent: bool = F
 
 async def send_vacancy_card(bot: Bot, s: AsyncSession, chat_id: int, v: Vacancy,
                             user_id: int, *, silent: bool = False):
-    """Карточка вакансии с кнопками ❤️/🚩. Возвращает Message."""
+    """Карточка вакансии с кнопками ❤️/🚩. Возвращает Message.
+
+    v1.4: вакансии рекрутеров (author_user_id) получают кнопку
+    «📨 Откликнуться» первым рядом."""
     likes, liked = await vacancy_like_state(s, v.id, user_id)
     html = vacancy_card_html(v, likes)
-    kb = vacancy_full_kb(v.contact_url, v.contact_kind, v.id, likes, liked)
+    kb = vacancy_full_kb(v.contact_url, v.contact_kind, v.id, likes, liked,
+                         can_apply=bool(v.author_user_id))
     msg = await _send(bot, chat_id, html, kb, silent=silent)
     await asyncio.sleep(0)  # точка yield
     return msg

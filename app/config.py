@@ -169,6 +169,10 @@ class Config:
     resume_like_notify_per_day: int = field(default_factory=lambda: _env_int(
         "RESUME_LIKE_NOTIFY_PER_DAY", 30))
 
+    # --- отклики на вакансии рекрутеров (v1.4); админ без лимита ---
+    apply_max_per_day: int = field(default_factory=lambda: _env_int(
+        "APPLY_MAX_PER_DAY", 20))
+
     # --- модерация: нельзя одобрить вакансию без ролей (B11) ---
     mod_require_roles: bool = field(default_factory=lambda: _env_bool(
         "MOD_REQUIRE_ROLES", True))

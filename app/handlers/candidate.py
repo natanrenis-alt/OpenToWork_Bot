@@ -14,13 +14,14 @@ from aiogram.types import CallbackQuery, Document, Message
 
 from app import repo, texts
 from app.distribution import (
-    Ctx, deliver_digest_page, send_vacancy_card, vacancy_like_state,
+    Ctx, deliver_digest_page, send_candidate_card, send_vacancy_card,
+    vacancy_like_state,
 )
 from app.handlers.filters import TEXT, TEXT_OR_SKIP
 from app.keyboards import (
-    REPORT_REASONS, cand_name_tg_kb, digest_more_kb, freq_kb, pager_kb,
-    report_action_kb, report_reasons_kb, role_choice_kb, roles_kb, skip_kb,
-    vacancy_full_kb,
+    REPORT_REASONS, apply_confirm_kb, cand_name_tg_kb, digest_more_kb, freq_kb,
+    pager_kb, report_action_kb, report_reasons_kb, role_choice_kb, roles_kb,
+    skip_kb, vacancy_full_kb,
 )
 
 from app.models import utcnow
@@ -403,7 +404,8 @@ async def like_vacancy(cb: CallbackQuery, ctx: Ctx, session):
     await cb.answer(("❤️ " + str(count)) if liked else ("💔 Лайк убран"))
     try:
         await cb.message.edit_reply_markup(reply_markup=vacancy_full_kb(
-            v.contact_url, v.contact_kind, v.id, count, liked))
+            v.contact_url, v.contact_kind, v.id, count, liked,
+            can_apply=bool(v.author_user_id)))
     except Exception:  # noqa: BLE001 — сообщение могли удалить
         pass
 
@@ -456,7 +458,8 @@ async def repv_reason(cb: CallbackQuery, ctx: Ctx, session):
     likes, liked = await vacancy_like_state(session, vid, cb.from_user.id)
     try:
         await cb.message.edit_reply_markup(reply_markup=vacancy_full_kb(
-            v.contact_url, v.contact_kind, v.id, likes, liked))
+            v.contact_url, v.contact_kind, v.id, likes, liked,
+            can_apply=bool(v.author_user_id)))
     except Exception:  # noqa: BLE001
         pass
     await cb.answer(texts.REPORT_THANKS, show_alert=False)
@@ -491,3 +494,114 @@ async def _alert_autohidden(ctx: Ctx, vacancy_id: int, reporters: int,
             reply_markup=autohide_kb(vacancy_id))
     except Exception as e:  # noqa: BLE001
         log.warning("Алерт об авто-скрытии не ушёл: %s", e)
+
+
+# ---------------------------------------------------------------- отклики (v1.4)
+
+
+async def _apply_checks(cb: CallbackQuery, ctx: Ctx, session, vid: int):
+    """Семь проверок перед откликом (и на confirm, и на apply_ok —
+    состояние могло измениться). None = отказ (ответ уже отправлен),
+    иначе (vacancy, cand, author_user)."""
+    # 1) вакансия есть, одобрена и принадлежит рекрутеру
+    v = await repo.get_vacancy(session, vid)
+    if v is None or v.status != "approved" or v.author_user_id is None:
+        await cb.answer(texts.VACANCY_UNAVAILABLE, show_alert=True)
+        return None
+    # 2) не своя вакансия
+    if v.author_user_id == cb.from_user.id:
+        await cb.answer(texts.VAC_APPLY_OWN, show_alert=True)
+        return None
+    # 3) профиль кандидата существует
+    cand = await repo.get_candidate(session, cb.from_user.id)
+    if cand is None:
+        await cb.answer(texts.VAC_APPLY_NEED_PROFILE, show_alert=True)
+        return None
+    # 4) анкета видима рекрутерам
+    if not cand.searchable:
+        await cb.answer(texts.VAC_APPLY_HIDDEN, show_alert=True)
+        return None
+    # 5) автор доступен: админ или активный рекрутер, не banned/blocked
+    author = await repo.get_user(session, v.author_user_id)
+    rec = await repo.get_recruiter(session, v.author_user_id)
+    author_ok = (ctx.cfg.is_admin(v.author_user_id)
+                 or (rec is not None and rec.active))
+    if (author is None or author.banned or author.blocked
+            or not author_ok):
+        await cb.answer(texts.VAC_APPLY_RECRUITER_UNAVAILABLE, show_alert=True)
+        return None
+    # 6) ещё не откликался
+    if await repo.has_applied(session, cb.from_user.id, vid):
+        await cb.answer(texts.VAC_APPLY_DUP, show_alert=True)
+        return None
+    # 7) дневной лимит (админ без лимита)
+    if not ctx.cfg.is_admin(cb.from_user.id):
+        today = await repo.applications_today(session, cb.from_user.id)
+        if today >= ctx.cfg.apply_max_per_day:
+            await cb.answer(texts.VAC_APPLY_LIMIT, show_alert=True)
+            return None
+    return v, cand, author
+
+
+@router.callback_query(F.data.startswith("apply:"))
+async def apply_to_vacancy(cb: CallbackQuery, ctx: Ctx, session):
+    """«📨 Откликнуться»: проверки → подтверждение с кнопками."""
+    vid = int(cb.data.split(":")[1])
+    checked = await _apply_checks(cb, ctx, session, vid)
+    if checked is None:
+        return
+    v, _cand, _author = checked
+    await cb.answer()
+    await cb.message.answer(
+        texts.VAC_APPLY_CONFIRM.format(
+            title=html.quote((v.title or "")[:80])),
+        reply_markup=apply_confirm_kb(v.id))
+
+
+@router.callback_query(F.data == "apply_no")
+async def apply_cancelled(cb: CallbackQuery):
+    """Отмена отклика: убрать сообщение подтверждения."""
+    await cb.answer()
+    try:
+        await cb.message.delete()
+    except Exception:  # noqa: BLE001 — сообщение могли удалить руками
+        pass
+
+
+@router.callback_query(F.data.startswith("apply_ok:"))
+async def apply_confirmed(cb: CallbackQuery, ctx: Ctx, session):
+    """Отправка отклика: рекрутеру — уведомление + карточка кандидата,
+    отклик фиксируется, CV/видео для него бесплатны до конца дня."""
+    vid = int(cb.data.split(":")[1])
+    checked = await _apply_checks(cb, ctx, session, vid)
+    if checked is None:
+        return
+    v, cand, author = checked
+    uid = cb.from_user.id
+    title_q = html.quote((v.title or "")[:80])
+    try:
+        await ctx.bot.send_message(
+            author.id, texts.VAC_APPLY_NOTIFY.format(title=title_q),
+            parse_mode="HTML")
+        await send_candidate_card(ctx.bot, session, author.id, cand,
+                                  viewer_id=author.id)
+    except TelegramForbiddenError:
+        # рекрутер закрыл чат с ботом — отклик НЕ сохраняем, кандидату отказ
+        await repo.mark_blocked(session, author.id)
+        log.info("Отклик на вакансию %s: рекрутер %s недоступен (Forbidden)",
+                 vid, author.id)
+        await cb.answer(texts.VAC_APPLY_RECRUITER_UNAVAILABLE, show_alert=True)
+        return
+    # остальные исключения не глотаем — их встретит errors_handler,
+    # а транзакция откатится (отклик не повиснет «отправлен, но не записан»)
+    await repo.add_application(session, uid, vid)
+    # CV и видео в присланной карточке бесплатны для этого рекрутера сегодня
+    await repo.mark_media_paid(session, "cv", author.id, uid)
+    await repo.mark_media_paid(session, "vid", author.id, uid)
+    log.info("Отклик: кандидат %s → вакансия %s (рекрутер %s)",
+             uid, vid, author.id)
+    await cb.answer(texts.VAC_APPLY_SENT)
+    try:
+        await cb.message.delete()
+    except Exception:  # noqa: BLE001 — сообщение могли удалить руками
+        pass

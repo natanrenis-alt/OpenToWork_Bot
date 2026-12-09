@@ -189,6 +189,25 @@ class VacancyLike(Base):
     )
 
 
+class VacancyApplication(Base):
+    """Отклик кандидата на вакансию рекрутера (v1.4).
+
+    Только для вакансий с author_user_id (у канальных/hirify контакт
+    внешний, кнопки «Откликнуться» у них нет). Уникальность пары
+    (user_id, vacancy_id) — на составном PK: повторный отклик отбивается
+    IntegrityError ещё до отправки, а гонка двух тапов — на уровне БД."""
+
+    __tablename__ = "vacancy_applications"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    vacancy_id: Mapped[int] = mapped_column(ForeignKey("vacancies.id"), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+    __table_args__ = (
+        Index("ix_vacancy_applications_vacancy", "vacancy_id"),
+    )
+
+
 class VacancyReport(Base):
     """Репорт вакансии: причина прилетает админу в предложку."""
 

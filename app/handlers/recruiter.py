@@ -701,11 +701,16 @@ async def _show_my_vacancies(m: Message, session, user_id: int,
     if not vacs:
         await m.answer(texts.MYVAC_EMPTY)
         return
+    # v1.4: счётчик откликов по вакансиям текущей страницы (один запрос)
+    app_counts = await repo.application_counts(session, [v.id for v in vacs])
     lines = [f"📂 <b>Мои вакансии</b> (всего {total})\n"]
     for v in vacs:
         when = v.created_at.strftime("%d.%m.%Y") if v.created_at else ""
         ln = (f"• {html.quote(v.title[:60])} — "
               f"{_VAC_STATUS.get(v.status, v.status)} · {when}")
+        apps = app_counts.get(v.id, 0)
+        if apps > 0:
+            ln += f" · 📨 {apps}"
         if v.status == "rejected" and v.rejection_note:
             ln += f"\n  Причина: {html.quote(v.rejection_note)}"
         lines.append(ln)

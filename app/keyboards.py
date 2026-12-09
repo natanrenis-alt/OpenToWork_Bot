@@ -123,14 +123,20 @@ def freq_kb() -> InlineKeyboardMarkup:
 
 
 def vacancy_full_kb(contact_url: str, contact_kind: str, vacancy_id: int,
-                    likes: int, liked: bool = False) -> InlineKeyboardMarkup:
-    """Карточка вакансии: акцентная кнопка контакта + ряд ❤️/🚩."""
+                    likes: int, liked: bool = False,
+                    can_apply: bool = False) -> InlineKeyboardMarkup:
+    """Карточка вакансии: акцентная кнопка контакта + ряд ❤️/🚩.
+
+    v1.4: can_apply — вакансия от рекрутера (author_user_id), первым
+    рядом кнопка «📨 Откликнуться» (apply:<id>). У канальных/hirify
+    вакансий контакты внешние — кнопки нет."""
+    rows = []
+    if can_apply:
+        rows.append([cb("📨 Откликнуться", f"apply:{vacancy_id}")])
     if contact_url and contact_kind == "channel":
-        rows = [[url("✉️ Открыть контакт (пост в канале)", contact_url, style="primary")]]
+        rows.append([url("✉️ Открыть контакт (пост в канале)", contact_url, style="primary")])
     elif contact_url:
-        rows = [[url("✉️ Написать рекрутеру", contact_url, style="primary")]]
-    else:
-        rows = []
+        rows.append([url("✉️ Написать рекрутеру", contact_url, style="primary")])
     rows.extend(vacancy_actions_kb(vacancy_id, likes, liked).inline_keyboard)
     return _kb(rows)
 
@@ -139,6 +145,14 @@ def vacancy_actions_kb(vacancy_id: int, likes: int, liked: bool = False) -> Inli
     heart = ("❤️" if liked else "🤍") + (f" {likes}" if likes else "")
     return _kb([
         [cb(heart, f"like:v:{vacancy_id}"), cb("🚩 Репорт", f"report:v:{vacancy_id}")],
+    ])
+
+
+def apply_confirm_kb(vacancy_id: int) -> InlineKeyboardMarkup:
+    """v1.4: подтверждение отклика — отправить анкету или отменить."""
+    return _kb([
+        [cb("✅ Отправить", f"apply_ok:{vacancy_id}")],
+        [cb("❌ Отмена", "apply_no")],
     ])
 
 

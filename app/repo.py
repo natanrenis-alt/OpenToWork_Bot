@@ -14,8 +14,8 @@ from sqlalchemy.exc import IntegrityError
 
 from .models import (
     Broadcast, CandidateProfile, Channel, FsmRecord, KV, ResumeLike, ResumeReport,
-    RecruiterProfile, SeenExternalId, SentVacancy, User, Vacancy, VacancyLike,
-    VacancyReport, utcnow,
+    RecruiterProfile, SeenExternalId, SentVacancy, User, Vacancy, VacancyApplication,
+    VacancyLike, VacancyReport, utcnow,
 )
 from .parsing import (
     ParsedVacancy, contact_dedup_key, content_fingerprint,
@@ -834,6 +834,10 @@ async def delete_expired_vacancies(s, ttl_days: int,
         s.add_all(graves)
         await s.flush()
         for chunk in _chunks([vid for vid, _ in rows], _IN_CHUNK):
+            # v1.4: отклики ссылаются на вакансии FK — в PG их надо снять
+            # раньше самих вакансий (порядок стирания хвостов)
+            await s.execute(delete(VacancyApplication).where(
+                VacancyApplication.vacancy_id.in_(chunk)))
             await s.execute(delete(SentVacancy).where(SentVacancy.vacancy_id.in_(chunk)))
             await s.execute(delete(VacancyLike).where(VacancyLike.vacancy_id.in_(chunk)))
             await s.execute(delete(VacancyReport).where(VacancyReport.vacancy_id.in_(chunk)))
@@ -842,6 +846,48 @@ async def delete_expired_vacancies(s, ttl_days: int,
     ts_border = utcnow() - timedelta(days=tombstone_days)
     await s.execute(delete(SeenExternalId).where(SeenExternalId.seen_at < ts_border))
     return len(rows)
+
+
+# ---------------------------------------------------------------- отклики (v1.4)
+
+
+async def add_application(s, user_id: int, vacancy_id: int) -> bool:
+    """Записать отклик кандидата на вакансию рекрутера.
+
+    Вставка в savepoint: IntegrityError (составной PK — повторный отклик
+    или гонка двух тапов) откатывает только вставку, не внешнюю
+    транзакцию. False — отклик уже был."""
+    try:
+        async with s.begin_nested():
+            s.add(VacancyApplication(user_id=user_id, vacancy_id=vacancy_id))
+            await s.flush()
+        return True
+    except IntegrityError:
+        return False
+
+
+async def has_applied(s, user_id: int, vacancy_id: int) -> bool:
+    return await s.get(VacancyApplication, (user_id, vacancy_id)) is not None
+
+
+async def applications_today(s, user_id: int) -> int:
+    """Отклики пользователя за последние 24 часа (дневной лимит)."""
+    border = utcnow() - timedelta(hours=24)
+    return int(await s.scalar(
+        select(func.count()).select_from(VacancyApplication)
+        .where(VacancyApplication.user_id == user_id,
+               VacancyApplication.created_at >= border)) or 0)
+
+
+async def application_counts(s, vacancy_ids: list[int]) -> dict[int, int]:
+    """Число откликов по списку вакансий одним запросом (GROUP BY)."""
+    if not vacancy_ids:
+        return {}
+    rows = (await s.execute(
+        select(VacancyApplication.vacancy_id, func.count())
+        .where(VacancyApplication.vacancy_id.in_(vacancy_ids))
+        .group_by(VacancyApplication.vacancy_id))).all()
+    return {vid: int(cnt or 0) for vid, cnt in rows}
 
 
 # ---------------------------------------------------------------- лайки / репорты
