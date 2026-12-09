@@ -527,6 +527,13 @@ def token_overlap(a: frozenset[str], b: frozenset[str]) -> float:
     return len(a & b) / min(len(a), len(b))
 
 
+def is_bot_username(name: str) -> bool:
+    """v1.5: юзернеймы TG-ботов обязаны заканчиваться на «bot» (правила
+    Telegram). «@xxx_bot» из футера поста — бот, а не рекрутер: таким
+    «контактом» в карточке не может быть человек."""
+    return (name or "").strip().lstrip("@").lower().endswith("bot")
+
+
 def normalize_tg_contact(raw: str) -> tuple[str, str] | None:
     """Ручной ввод контакта: @name | name | t.me/name | https://t.me/name |
     telegram.me/name → (username, url). None — не похоже на TG-контакт.

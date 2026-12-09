@@ -153,10 +153,13 @@ class Worker:
         без залпа старых постов в модерацию.
         """
         fresh_border = datetime.now(timezone.utc) - timedelta(days=self.cfg.channel_fresh_days)
-        channels = await repo.list_channels(s, enabled=True)
-        # подпись собственного канала — не контакт рекрутера: блокируем все
-        # имена каналов из таблицы (список читаем один раз на проход)
-        channel_names = frozenset(ch.name.lower() for ch in channels)
+        all_channels = await repo.list_channels(s)
+        # v1.5: блок-лист подписей — по ВСЕМ каналам таблицы, включая
+        # выключенные: пост читается из включённого канала, но промо-футер
+        # в нём может вести на любой другой — в том числе отключённый
+        # админом (раньше такой футер становился «контактом рекрутера»)
+        channel_names = frozenset(ch.name.lower() for ch in all_channels)
+        channels = [ch for ch in all_channels if ch.enabled]
         inserted_total = skipped_total = 0
         for ch in channels:
             is_first_read = not ch.last_post_id

@@ -13,7 +13,7 @@ from datetime import date
 from .parsing import (
     MENTION_BLOCKLIST, MENTION_RE, TELEGRAM_LINK_RE,
     TG_RESOLVE_RE, TG_SERVICE_PATHS, TG_USER_RE, TGContact, ParsedVacancy,
-    detect_grade, detect_work_format, is_counter_line,
+    detect_grade, detect_work_format, is_bot_username, is_counter_line,
     list_items_after, parse_salary,
 )
 
@@ -88,10 +88,45 @@ def _extract_skills(text: str, title: str) -> list[str]:
 # ---------------------------------------------------------------- контакты
 
 
+# v1.5: t.me/s/<name> — веб-превью КАНАЛА (имя может быть однобуквенным
+# «s», TELEGRAM_LINK_RE такие ссылки не ловит вовсе — минимум 3 символа)
+_CHANNEL_PREVIEW_RE = re.compile(
+    r"""(?:https?://)?(?:t\.me|telegram\.me)/s/([a-zA-Z][a-zA-Z0-9_]{2,31})""",
+    re.IGNORECASE)
+
+
+def _channel_names_in_text(text: str) -> set[str]:
+    """v1.5: имена, раскрытые в этом же тексте как КАНАЛЫ.
+
+    t.me/s/<name> — веб-превью канала, t.me/<name>/<id> — пост в канале
+    (у личных юзернеймов хвоста-идентификатора не бывает). Футер-подпись
+    «@some_channel» при наличии такой ссылки — подпись канала, а не
+    личный контакт рекрутера, даже если канала нет в таблице channels
+    (блок-лист воркера знает только свои каналы).
+    """
+    names: set[str] = set()
+    for m in _CHANNEL_PREVIEW_RE.finditer(text or ""):
+        names.add(m.group(1).lower())
+    for m in TELEGRAM_LINK_RE.finditer(text or ""):
+        username = m.group(1).strip().lstrip("@")
+        rest = (m.group(2) or "").strip()
+        if rest:                                  # t.me/<name>/<id>
+            names.add(username.lower())
+    return names
+
+
 def collect_contacts(text: str, *, blocklist: frozenset[str] = frozenset()) -> list[TGContact]:
-    """TG-контакты из текста: t.me/ссылки, tg://…, @упоминания (приоритет: ссылки)."""
+    """TG-контакты из текста: t.me/ссылки, tg://…, @упоминания (приоритет: ссылки).
+
+    v1.5: боты (юзернеймы на «bot») и каналы (имена из t.me/s/<name> и
+    t.me/<name>/<id> того же текста) личными контактами не считаются —
+    раньше футер «@some_channel» или «@xxx_bot» становился «Рекрутером»
+    в карточке. Ссылки на посты каналов (kind="channel") остаются как
+    раньше — это осознанный фолбэк «Канал рекрутера».
+    """
     contacts: list[TGContact] = []
     seen: set[str] = set()
+    channelish = _channel_names_in_text(text)
 
     def _add(c: TGContact) -> None:
         key = f"{c.kind}:{c.value.lower()}"
@@ -102,7 +137,8 @@ def collect_contacts(text: str, *, blocklist: frozenset[str] = frozenset()) -> l
 
     for m in TG_RESOLVE_RE.finditer(text):
         u = m.group(1).strip().lstrip("@")
-        if u.lower() in MENTION_BLOCKLIST or u.lower() in blocklist:
+        if (u.lower() in MENTION_BLOCKLIST or u.lower() in blocklist
+                or is_bot_username(u) or u.lower() in channelish):
             continue
         _add(TGContact("username", u, f"@{u}", f"https://t.me/{u}", "body"))
 
@@ -122,12 +158,15 @@ def collect_contacts(text: str, *, blocklist: frozenset[str] = frozenset()) -> l
             _add(TGContact("channel", username + rest, f"{username}{rest}",
                            f"https://t.me/{username}{rest}", "body"))
         else:
+            if is_bot_username(username) or low in channelish:
+                continue
             _add(TGContact("username", username, f"@{username}", f"https://t.me/{username}", "body"))
 
     for m in MENTION_RE.finditer(text):
         u = m.group(1).strip().lstrip("@")
         low = u.lower()
-        if low in MENTION_BLOCKLIST or low in TG_SERVICE_PATHS or low in blocklist or len(u) < 4:
+        if (low in MENTION_BLOCKLIST or low in TG_SERVICE_PATHS or low in blocklist
+                or len(u) < 4 or is_bot_username(u) or low in channelish):
             continue
         _add(TGContact("username", u, f"@{u}", f"https://t.me/{u}", "mention"))
 

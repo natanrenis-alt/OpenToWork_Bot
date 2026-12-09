@@ -29,6 +29,7 @@ import httpx
 
 from app.parsing import (
     ParsedVacancy, TGContact, detect_grade, is_allowed_language,
+    is_bot_username,
 )
 
 try:  # curl_cffi — TLS-отпечаток Chrome для «дорогих» запросов
@@ -383,6 +384,8 @@ class HirifyClient:
             username = (m.group(1) if m else value).lstrip("@")
             if username.lower() in HIRIFY_USERNAMES or username.lower() in ("telegram", "admin"):
                 continue
+            if is_bot_username(username):
+                continue  # v1.5: бот не рекрутер — как и в collect_contacts
             if rest:
                 out.append(TGContact("channel", f"{username}{rest}",
                                      f"{username}{rest}", f"https://t.me/{username}{rest}", "reveal"))
