@@ -10,7 +10,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from .models import (
@@ -891,6 +891,42 @@ async def restore_vacancy(s, vacancy_id: int) -> Vacancy | None:
     return v
 
 
+# F6: лёгкие колонки вакансии, нужные для матчинга (candidate_matches).
+# Раньше лента и дайджесты на КАЖДОГО пользователя грузили ORM-строки ВСЕХ
+# вакансий окна целиком (description до пары КБ, skills, контакты), чтобы
+# отфильтровать роль/грейд в Python. Теперь шаг 1 — лёгкий SELECT этих
+# колонок, шаг 2 — полные строки только для страницы, которая реально
+# отправляется (аналог лёгкой выборки поиска кандидатов из E-фикса).
+_VAC_MATCH_COLS = (Vacancy.id, Vacancy.roles, Vacancy.grade,
+                   Vacancy.work_format, Vacancy.salary, Vacancy.approved_at)
+
+
+async def _matched_vacancy_page(s, cand, cond, *, limit: int, offset: int = 0,
+                                exclude_ids: set[int] | None = None,
+                                ) -> tuple[list[Vacancy], int]:
+    """Общий движок week_vacancies/digest_vacancies (F6).
+
+    Матчинг (candidate_matches) идёт в Python по лёгким строкам (Row
+    поддерживает доступ по атрибутам), полные ORM-строки догружаются одним
+    IN-запросом только для страницы. Порядок и состав результата — как у
+    старой реализации."""
+    q = (
+        select(*_VAC_MATCH_COLS)
+        .where(Vacancy.status == "approved", cond)
+        .order_by(Vacancy.approved_at.desc())
+    )
+    rows = (await s.execute(q)).all()
+    excl = exclude_ids or set()
+    matched = [r for r in rows
+               if r.id not in excl and candidate_matches(cand, r)]
+    page_ids = [r.id for r in matched[offset:offset + limit]]
+    if not page_ids:
+        return [], len(matched)
+    by_id = {v.id: v for v in await s.scalars(
+        select(Vacancy).where(Vacancy.id.in_(page_ids)))}
+    return [by_id[i] for i in page_ids if i in by_id], len(matched)
+
+
 async def week_vacancies(s, cand: CandidateProfile, *, limit: int,
                          offset: int = 0, exclude_ids: set[int] | None = None,
                          ) -> tuple[list[Vacancy], int]:
@@ -899,18 +935,12 @@ async def week_vacancies(s, cand: CandidateProfile, *, limit: int,
     Окно — по approved_at (P0-5): вакансия из канала могла быть опубликована
     неделю назад, а одобрена модератором только вчера — она должна попасть
     в ленту (TTL всё равно отсчитывается от posted_at).
+    F6: полные строки — только для страницы (лёгкий шаг матчинга).
     """
     since = utcnow() - timedelta(days=7)
-    q = (
-        select(Vacancy)
-        .where(Vacancy.status == "approved", Vacancy.approved_at >= since)
-        .order_by(Vacancy.approved_at.desc())
-    )
-    rows = await s.scalars(q)
-    excl = exclude_ids or set()
-    matched = [v for v in rows if v.id not in excl and candidate_matches(cand, v)]
-    total = len(matched)
-    return matched[offset:offset + limit], total
+    return await _matched_vacancy_page(
+        s, cand, Vacancy.approved_at >= since,
+        limit=limit, offset=offset, exclude_ids=exclude_ids)
 
 
 async def digest_vacancies(s, cand: CandidateProfile, since: datetime,
@@ -921,6 +951,7 @@ async def digest_vacancies(s, cand: CandidateProfile, since: datetime,
     P0-5: фильтр по approved_at (не posted_at — ручная модерация откладывает
     дату); уже отправленное исключается в SQL (NOT EXISTS) ДО LIMIT — раньше
     лимит съедался отправленными и дайджест терял вакансии молча.
+    F6: полные строки — только для страницы (лёгкий шаг матчинга).
     Возвращает (страница, всего подходящих).
     """
     sent_exists = (
@@ -929,15 +960,9 @@ async def digest_vacancies(s, cand: CandidateProfile, since: datetime,
                SentVacancy.vacancy_id == Vacancy.id)
         .exists()
     )
-    q = (
-        select(Vacancy)
-        .where(Vacancy.status == "approved", Vacancy.approved_at >= since,
-               ~sent_exists)
-        .order_by(Vacancy.approved_at.desc())
-    )
-    rows = await s.scalars(q)
-    matched = [v for v in rows if candidate_matches(cand, v)]
-    return matched[offset:offset + limit], len(matched)
+    return await _matched_vacancy_page(
+        s, cand, and_(Vacancy.approved_at >= since, ~sent_exists),
+        limit=limit, offset=offset)
 
 
 # T4: у asyncpg предел 32767 параметров на запрос — длинный IN(...) после
