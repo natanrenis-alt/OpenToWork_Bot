@@ -1000,6 +1000,28 @@ async def digest_vacancies(s, cand: CandidateProfile, since: datetime,
 SEARCH_VACANCIES_MAX = 100
 
 
+async def liked_vacancies(s, user_id: int, *, limit: int,
+                          offset: int) -> tuple[list[Vacancy], int]:
+    """v1.7 T9: «Понравившиеся вакансии» — лайкнутые пользователем,
+    свежие по времени лайка.
+
+    Только approved (скрытые/закрытые/удалённые по TTL выпадают);
+    сортировка VacancyLike.created_at DESC — последний лайк сверху.
+    Возвращает (страница, всего)."""
+    likes_cond = (VacancyLike.user_id == user_id,
+                  Vacancy.status == "approved")
+    total = int(await s.scalar(
+        select(func.count()).select_from(VacancyLike)
+        .join(Vacancy, Vacancy.id == VacancyLike.vacancy_id)
+        .where(*likes_cond)) or 0)
+    q = (select(Vacancy)
+         .join(VacancyLike, VacancyLike.vacancy_id == Vacancy.id)
+         .where(*likes_cond)
+         .order_by(VacancyLike.created_at.desc())
+         .offset(offset).limit(limit))
+    return list(await s.scalars(q)), total
+
+
 async def search_vacancies(s, words: list[str], *, ttl_days: int,
                            limit: int, offset: int,
                            until: datetime | None) -> tuple[list[Vacancy], int]:

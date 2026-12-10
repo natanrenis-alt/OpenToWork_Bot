@@ -112,4 +112,4 @@ class TestBotCommands:
         assert len(calls) == 1
         assert [c.command for c in calls[0].commands] == [
             c for c, _ in BOT_COMMANDS]
-        assert len(BOT_COMMANDS) == 11  # v1.7 T8: +/find (до этого /privacy T5, /profile B1)
+        assert len(BOT_COMMANDS) == 12  # v1.7 T9: +/liked (до: /find T8, /privacy T5, /profile B1)

@@ -524,6 +524,47 @@ async def fnd_page(cb: CallbackQuery, ctx: Ctx, session, state: FSMContext):
                           offset, anchor=anchor)
 
 
+# ---------------------------------------------------------------- понравившиеся вакансии (v1.7 T9)
+
+
+@router.message(Command("liked"))
+@router.callback_query(F.data.startswith("lkd:"))
+async def liked_vacancies_page(event, ctx: Ctx, session):
+    """«Понравившиеся вакансии»: лайкнутые ❤️, свежие по времени лайка.
+
+    Карточки отправляются без записи в sent_vacancies (это личный
+    список, а не подборка). Пагинация — обычный offset: лайкнуть новую
+    вакансию между страницами здесь не страшно (список не сдвигается —
+    сортировка по времени лайка, новая встаёт в начало)."""
+    m = event.message if isinstance(event, CallbackQuery) else event
+    offset = 0
+    if isinstance(event, CallbackQuery):
+        await event.answer()
+        parts = (event.data or "").split(":")
+        try:
+            offset = int(parts[1])
+        except (IndexError, ValueError):
+            await event.answer()
+            return
+    vacs, total = await repo.liked_vacancies(
+        session, event.from_user.id,
+        limit=ctx.cfg.browse_page_size, offset=offset)
+    if not vacs:
+        await m.answer(texts.LIKED_EMPTY)
+        return
+    for v in vacs:
+        await send_vacancy_card(ctx.bot, session, event.from_user.id, v,
+                                event.from_user.id)
+        await asyncio.sleep(ctx.cfg.send_delay)
+    if offset + ctx.cfg.browse_page_size < total:
+        await m.answer(
+            f"Понравившихся вакансий: {total}",
+            reply_markup=pager_kb("lkd", offset, ctx.cfg.browse_page_size,
+                                  total))
+    elif offset:
+        await m.answer("Это все понравившиеся вакансии.")
+
+
 # ---------------------------------------------------------------- дайджест
 
 
