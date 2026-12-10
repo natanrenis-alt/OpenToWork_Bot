@@ -175,15 +175,6 @@ class Worker:
                               json.dumps(stats, ensure_ascii=False))
             await s.commit()
 
-    def _alert(self, title: str, *, detail: str = "") -> None:
-        """v2.0 T4: алерт из воркера. Воркер не ходит в Telegram (нет
-        токенов ботов) — алерт пишется в журнал как error; человек видит
-        состояние в админ-статистике («Бот: последний тик N мин назад»)."""
-        if detail:
-            log.error("%s (%s)", title, detail)
-        else:
-            log.error("%s", title)
-
     async def _check_bot_alive(self) -> None:
         """v2.0 T4: жив ли бот (зеркально C3, где бот проверяет воркера).
 
@@ -212,8 +203,11 @@ class Worker:
                     s, "bot_down_alerted_at",
                     datetime.now(timezone.utc).isoformat())
                 await s.commit()
-            self._alert("бот не выходит на связь",
-                        detail=f"последний тик {int(stale_min)} мин назад")
+            # v2.0 T4: алерт — через существующий F4-механизм воркера
+            # (троттлинг по категории в obs.alert_admin, уходит в админ-чат)
+            await self._alert(
+                "бот не выходит на связь",
+                detail=f"последний тик {int(stale_min)} мин назад")
         except Exception as e:  # noqa: BLE001 — проверка не должна ронять проход
             log.warning("v2.0 T4: проверка бота не удалась: %s", e)
 
@@ -309,6 +303,10 @@ class Worker:
         # админ видит, ЧТО отсекает контент (старьё/не вакансия/язык/скам/
         # нет контакта/дубль/ошибка), и может настраивать фильтры
         reasons: collections.Counter[str] = collections.Counter()
+        # v2.0 T6: кэш доверия и «уже логировали» за проход — по одному
+        # чтению истории решений на канал с новыми постами
+        trust_cache: dict[str, bool] = {}
+        trust_logged: set[str] = set()
         for ch in channels:
             # v1.7 T6: остановка по SIGTERM/SIGINT — текущий канал уже
             # обрабатывается, следующие пропускаем (обработанное закоммичено)
@@ -424,12 +422,32 @@ class Worker:
                                 skipped += 1
                                 reasons["no_contact"] += 1
                                 continue  # прямой контакт рекрутера — обязательное требование
+                            # v2.0 T6: автоодобрение канала ИЛИ
+                            # автодоверие — доверен по истории решений
+                            # человека И текст чист по скам-правилам
+                            # (score == 0: строже флага/блока v1.7 T3)
+                            use_auto = ch.auto_approve
+                            if not use_auto and self.cfg.auto_trust_enabled:
+                                if ch.name not in trust_cache:
+                                    trust_cache[ch.name] = await repo.channel_trusted(
+                                        s, ch.name, days=self.cfg.auto_trust_days,
+                                        min_decided=self.cfg.auto_trust_min_decided,
+                                        min_rate=self.cfg.auto_trust_min_rate)
+                                    if trust_cache[ch.name] and ch.name not in trust_logged:
+                                        trust_logged.add(ch.name)
+                                        decided, rate = await repo.channel_trust_stats(
+                                            s, ch.name, days=self.cfg.auto_trust_days)
+                                        log.info("Канал @%s: автодоверие "
+                                                 "(%d решений, rate %.2f)",
+                                                 ch.name, decided, rate)
+                                if trust_cache[ch.name] and verdict.score == 0:
+                                    use_auto = True
                             # v1.7 T3: автоодобрение не выводит из-под
                             # антискама — пост с 2–3 баллами (флаг, но не
                             # блок) идёт в модерацию как обычный pending,
                             # а не сразу в общий пул: «возможный скам»
                             # должен видеть админ
-                            auto_approve = ch.auto_approve and not (
+                            auto_approve = use_auto and not (
                                 self.cfg.scam_filter_enabled
                                 and verdict.score >= SCAM_FLAG_SCORE)
                             if await repo.insert_parsed_vacancy(

@@ -3,68 +3,76 @@
 Тик планировщика бота пишет KV bot_heartbeat в начале каждой минуты;
 воркер после своего пульса проверяет его: ключа нет — не алертим,
 возраст > BOT_DOWN_MIN минут — алерт «бот не выходит на связь» не чаще
-раза в 6 часов (KV bot_down_alerted_at). В админ-статистике — строка
-«Бот: последний тик N мин назад» / «Бот: нет данных».
+раза в 6 часов (KV bot_down_alerted_at). Алерт уходит через существующий
+F4-механизм воркера (Worker._alert → obs.alert_admin, троттлинг по
+категории). В админ-статистике — «Бот: последний тик N мин назад» /
+«Бот: нет данных».
 """
 from __future__ import annotations
 
-import logging
 import re
 from datetime import datetime, timedelta, timezone
 
 from app import repo
 
 
-def _errors(caplog):
-    return [r for r in caplog.records
-            if r.levelname == "ERROR" and "otw.worker" in r.name]
+class _AlertSpy:
+    """v2.0 T4: подмена Worker._alert — без сети, записи вызовов."""
+
+    def __init__(self, w):
+        self.calls: list[tuple] = []
+        spy = self
+
+        async def fake_alert(category, detail="", tail=""):
+            spy.calls.append((category, detail, tail))
+
+        w._alert = fake_alert  # type: ignore[method-assign]
 
 
 class TestCheckBotAlive:
-    async def test_v20_t4_fresh_heartbeat_no_alert(self, cfg, sessions, caplog):
+    async def test_v20_t4_fresh_heartbeat_no_alert(self, cfg, sessions):
         """v2.0 T4: свежий пульс — алерта нет, ключ-троттлинг не создаётся."""
         from worker.main import Worker
 
         w = Worker(cfg)
+        spy = _AlertSpy(w)
         async with sessions() as s:
             await repo.kv_set(s, "bot_heartbeat",
                               datetime.now(timezone.utc).isoformat())
             await s.commit()
-        with caplog.at_level(logging.ERROR, logger="otw.worker"):
-            await w._check_bot_alive()
-        assert _errors(caplog) == []
+        await w._check_bot_alive()
+        assert spy.calls == []
         async with sessions() as s:
             assert await repo.kv_get(s, "bot_down_alerted_at") is None
 
-    async def test_v20_t4_stale_heartbeat_alerts_once(self, cfg, sessions,
-                                                      caplog):
+    async def test_v20_t4_stale_heartbeat_alerts_once(self, cfg, sessions):
         """v2.0 T4: пульс 30 мин назад (BOT_DOWN_MIN=10) — алерт ровно
         один раз; повторный проход в пределах 6 часов молчит."""
         from worker.main import Worker
 
         w = Worker(cfg)
+        spy = _AlertSpy(w)
         old = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
         async with sessions() as s:
             await repo.kv_set(s, "bot_heartbeat", old)
             await s.commit()
-        with caplog.at_level(logging.ERROR, logger="otw.worker"):
-            await w._check_bot_alive()
-            await w._check_bot_alive()
-        errors = [r for r in _errors(caplog) if "не выходит" in r.getMessage()]
-        assert len(errors) == 1
-        assert re.search(r"последний тик \d+ мин назад",
-                         errors[0].getMessage())
+        await w._check_bot_alive()
+        await w._check_bot_alive()
+        assert len(spy.calls) == 1
+        category, detail, _tail = spy.calls[0]
+        assert category == "бот не выходит на связь"
+        assert re.search(r"последний тик \d+ мин назад", detail)
         async with sessions() as s:
             assert await repo.kv_get(s, "bot_down_alerted_at") is not None
 
-    async def test_v20_t4_no_key_no_alert(self, cfg, sessions, caplog):
+    async def test_v20_t4_no_key_no_alert(self, cfg, sessions):
         """v2.0 T4: ключа нет — бот ещё ни разу не тикнул, алерта нет."""
         from worker.main import Worker
 
         w = Worker(cfg)
-        with caplog.at_level(logging.ERROR, logger="otw.worker"):
-            await w._check_bot_alive()
-        assert _errors(caplog) == []
+        spy = _AlertSpy(w)
+        await w._check_bot_alive()
+        assert spy.calls == []
         async with sessions() as s:
             assert await repo.kv_get(s, "bot_down_alerted_at") is None
 

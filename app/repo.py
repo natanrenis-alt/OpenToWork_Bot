@@ -1675,6 +1675,38 @@ async def channel_source_stats(s, days: int = 7) -> dict[str, dict[str, int]]:
     return out
 
 
+async def channel_trust_stats(s, channel_name: str, *, days: int) -> tuple[int, float]:
+    """v2.0 T6: (решений человека, доля одобрений) по каналу за days дней.
+
+    Считаются только человеческие решения: decided_by IS NOT NULL и != 0 —
+    автоодобрения воркера (decided_by=0) на доверие не влияют. Позитив:
+    approved/closed, негатив: rejected/hidden. created_at — окно."""
+    border = utcnow() - timedelta(days=days)
+    rows = (await s.execute(
+        select(Vacancy.status, func.count())
+        .where(Vacancy.source == f"channel:{channel_name}",
+               Vacancy.created_at >= border,
+               Vacancy.decided_by.is_not(None),
+               Vacancy.decided_by != 0)
+        .group_by(Vacancy.status))).all()
+    pos = sum(int(cnt or 0) for st, cnt in rows
+              if st in ("approved", "closed"))
+    neg = sum(int(cnt or 0) for st, cnt in rows
+              if st in ("rejected", "hidden"))
+    decided = pos + neg
+    return decided, (pos / decided if decided else 0.0)
+
+
+async def channel_trusted(s, channel_name: str, *, days: int,
+                          min_decided: int, min_rate: float) -> bool:
+    """v2.0 T6: доверен ли канал по истории решений модератора.
+
+    Доверен, если человеческих решений ≥ min_decided И доля одобрений
+    ≥ min_rate за последние days дней."""
+    decided, rate = await channel_trust_stats(s, channel_name, days=days)
+    return decided >= min_decided and rate >= min_rate
+
+
 # ---------------------------------------------------------------- рассылки
 
 

@@ -229,6 +229,15 @@ async def adm_channels(cb: CallbackQuery, ctx: Ctx, session):
     await cb.answer()
     channels = await repo.list_channels(session)
     stats = await repo.channel_source_stats(session, days=7)
+    # v2.0 T6: 🤝 у названия — канал доверен по истории решений
+    trusted_names: set[str] = set()
+    if ctx.cfg.auto_trust_enabled:
+        for ch in channels:
+            if await repo.channel_trusted(
+                    session, ch.name, days=ctx.cfg.auto_trust_days,
+                    min_decided=ctx.cfg.auto_trust_min_decided,
+                    min_rate=ctx.cfg.auto_trust_min_rate):
+                trusted_names.add(ch.name)
     lines = ["📺 <b>Каналы парсинга</b>\n"]
     rows: list[list] = []
     for ch in channels:
@@ -241,7 +250,9 @@ async def adm_channels(cb: CallbackQuery, ctx: Ctx, session):
         else:
             mark = "🟡"  # 1..95 неудач подряд
         lines.append(
-            f"{mark} @{html.quote(ch.name)} · +{st['total']} за 7д · "
+            f"{mark} @{html.quote(ch.name)}"
+            f"{' 🤝' if ch.name in trusted_names else ''} · "
+            f"+{st['total']} за 7д · "
             f"✅{st['approved']} ❌{st['rejected']} · "
             f"авто: {'да' if ch.auto_approve else 'нет'}")
         rows.append([

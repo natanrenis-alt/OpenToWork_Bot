@@ -114,6 +114,17 @@ class Config:
     # v2.0 T4: пульс бота (KV bot_heartbeat, раз в минуту) старше N минут —
     # воркер алертит «бот не выходит на связь» (не чаще раза в 6 часов)
     bot_down_min: int = field(default_factory=lambda: _env_int("BOT_DOWN_MIN", 10))
+    # v2.0 T6: автодоверие каналов — канал с достаточной историей
+    # человеческих решений и высокой долей одобрений публикуется без
+    # модерации (если текст чист по скам-маркерам)
+    auto_trust_enabled: bool = field(default_factory=lambda: _env_bool(
+        "AUTO_TRUST_ENABLED", False))
+    auto_trust_min_decided: int = field(default_factory=lambda: _env_int(
+        "AUTO_TRUST_MIN_DECIDED", 20))
+    auto_trust_min_rate: float = field(default_factory=lambda: _env_float(
+        "AUTO_TRUST_MIN_RATE", 0.9))
+    auto_trust_days: int = field(default_factory=lambda: _env_int(
+        "AUTO_TRUST_DAYS", 30))
     channel_fresh_days: int = field(default_factory=lambda: _env_int("CHANNEL_FRESH_DAYS", 7))
     # v1.2: сколько страниц ?before= догоняем за проход по каналу —
     # одна страница теряла посты живых каналов, без потолка можно
