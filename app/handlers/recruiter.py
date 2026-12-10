@@ -540,9 +540,10 @@ async def vac_level(cb: CallbackQuery, state: FSMContext):
 
 @router.message(VacW.desc, TEXT)
 async def vac_desc(m: Message, state: FSMContext, session):
-    if len(m.text.strip()) < 100:
-        await m.answer("Описание слишком короткое — кандидаты хотят подробностей "
-                       "(минимум 100 символов).")
+    # v1.9 T2: порог — общая константа QUICK_TEXT_MIN (был литерал 100)
+    if len(m.text.strip()) < QUICK_TEXT_MIN:
+        await m.answer(f"Описание слишком короткое — кандидаты хотят подробностей "
+                       f"(минимум {QUICK_TEXT_MIN} символов).")
         return
     rec = await repo.get_recruiter(session, m.from_user.id)
     data = await state.get_data()
