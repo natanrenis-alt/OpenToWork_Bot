@@ -550,9 +550,13 @@ async def main() -> None:
               default=DefaultBotProperties(parse_mode="HTML"))
     admin_bot = Bot(cfg.admin_bot_token,
                     default=DefaultBotProperties(parse_mode="HTML"))
-    ctx = Ctx(cfg=cfg, sessions=sessions, bot=bot, admin_bot=admin_bot)
     gate = Gate(cfg.gate_channel, cfg.gate_chat, cfg.gate_cache_sec,
                 neg_cache_sec=cfg.gate_neg_cache_sec)
+    # F2: гейт в Ctx — фоновой доставке (instant, дайджесты) он перепроверяет
+    # подписку перед каждой отправкой: отписавшиеся больше не получают
+    # карточки в фоне (клик-пути и так гейтятся middleware)
+    ctx = Ctx(cfg=cfg, sessions=sessions, bot=bot, admin_bot=admin_bot,
+              gate=gate)
 
     # A6: рассылки, «зависшие» в running из-за рестарта — помечаем и
     # сообщаем админу (иначе они навсегда остаются «идущими» в журнале)

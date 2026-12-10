@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from . import repo
 from .cards import _visible_len, candidate_card_caption, vacancy_card_html
 from .config import Config
+from .gate import Gate
 from .keyboards import candidate_actions_kb, digest_more_kb, vacancy_full_kb
 from .models import (
     Broadcast, CandidateProfile, RecruiterProfile, User, Vacancy, utcnow,
@@ -36,12 +37,34 @@ CAPTION_LIMIT = 1024
 
 @dataclass
 class Ctx:
-    """Общий контекст сервисов бота (кладётся в dispatcher workflow data)."""
+    """Общий контекст сервисов бота (кладётся в dispatcher workflow data).
+
+    gate — гейт подписки (F2): фоновой доставке (instant, дайджесты) он
+    нужен, чтобы отписавшиеся перестали получать вакансии. None — проверка
+    выключена (тесты)."""
 
     cfg: Config
     sessions: async_sessionmaker[AsyncSession]
     bot: Bot
     admin_bot: Bot
+    gate: Gate | None = None
+
+
+async def gate_denies(ctx: Ctx, uid: int) -> bool:
+    """F2: пользователь точно отписался от канала/чата?
+
+    True — гейт вернул False: фоновой доставке (instant, дайджесты) карточки
+    больше не уходят. None/ошибка проверки — доставляем как раньше
+    (fail-open, v1.4): сбой Telegram API не «вычёркивает» подписанных.
+    Клик-путям это не нужно — там гейт и так стоит в middleware."""
+    if ctx.gate is None:
+        return False
+    try:
+        verdict = await ctx.gate.check(ctx.bot, uid)
+    except Exception as e:  # noqa: BLE001 — проверка недоступна, не блокируем
+        log.debug("Гейт при доставке для %s недоступен: %s", uid, e)
+        return False
+    return verdict is False
 
 
 async def _send(bot: Bot, chat_id: int, text: str, markup=None, silent: bool = False):
@@ -222,6 +245,8 @@ async def instant_delivery_tick(ctx: Ctx) -> int:
             day_counts = await repo.instant_day_counts(
                 s, uids, utcnow() - timedelta(hours=24))
         for c in chunk:
+            if await gate_denies(ctx, c.user_id):
+                continue  # F2: отписался от канала/чата — карточки не шлём
             try:
                 sent = await _deliver_instant_to_user(
                     ctx, c, recent,
@@ -343,6 +368,9 @@ async def _run_one_digest(ctx: Ctx, mode: str, header: str, window: timedelta,
         cand = await repo.get_candidate(s, uid)
         if cand is None:
             return
+        if await gate_denies(ctx, uid):
+            return  # F2: отписался — окно дайджеста НЕ закрываем: подпишется,
+            #  доберёт недоставленное (last_digest_at не двигается)
         since = cand.last_digest_at or (utcnow() - window)
         vacs, total = await repo.digest_vacancies(
             s, cand, since, ctx.cfg.digest_page_size)
