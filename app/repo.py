@@ -1766,6 +1766,20 @@ async def admin_stats(s) -> dict:
             worker_errors = 0
             worker_reasons = {}
 
+    # v2.0 T4: пульс бота — когда последний раз тикнул планировщик
+    # (зеркально worker_min_ago)
+    bot_min_ago: int | None = None
+    bot_raw = await kv_get(s, "bot_heartbeat")
+    if bot_raw:
+        try:
+            bot_dt = datetime.fromisoformat(bot_raw)
+            if bot_dt.tzinfo is None:
+                bot_dt = bot_dt.replace(tzinfo=timezone.utc)
+            bot_min_ago = int(
+                (datetime.now(timezone.utc) - bot_dt).total_seconds() // 60)
+        except ValueError:
+            bot_min_ago = None
+
     return {
         "users": await _count(User, User.blocked.is_(False)),
         "users_new_24h": await _count(
@@ -1800,4 +1814,6 @@ async def admin_stats(s) -> dict:
         "worker_errors": worker_errors,
         # v1.8 T5: причины пропуска постов последнего прохода воркера
         "worker_reasons": worker_reasons,
+        # v2.0 T4: пульс бота
+        "bot_min_ago": bot_min_ago,
     }

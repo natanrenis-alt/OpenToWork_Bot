@@ -100,6 +100,12 @@ def render_stats(stats: dict, short: bool = False) -> str:
                 f"старьё {reasons.get('old', 0)}")
     else:
         lines.append("Воркер: нет данных (ещё не выходил на связь)")
+    # v2.0 T4: пульс бота (зеркально пульсу воркера)
+    bot_min = stats.get("bot_min_ago")
+    if bot_min is not None:
+        lines.append(f"Бот: последний тик {bot_min} мин назад")
+    else:
+        lines.append("Бот: нет данных")
     return "\n".join(lines)
 
 

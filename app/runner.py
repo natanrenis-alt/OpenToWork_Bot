@@ -342,6 +342,11 @@ async def run_scheduler_tick(ctx: Ctx, *,
     today = now.strftime("%Y-%m-%d")
     report: dict[str, int] | None = None
     async with ctx.sessions() as s:
+        # v2.0 T4: пульс бота — в начале каждого минутного тика; воркер по
+        # нему понимает, жив ли бот-сервис (зеркально worker_heartbeat)
+        await repo.kv_set(s, "bot_heartbeat",
+                          datetime.now(timezone.utc).isoformat())
+        await s.commit()
         # дайджесты: сегодня ещё не запускали и время уже ≥ digest_hour_msk
         if (now.hour >= ctx.cfg.digest_hour_msk
                 and (await repo.kv_get(s, "digest_last_day")) != today):

@@ -111,6 +111,9 @@ class Config:
 
     # --- воркер ---
     worker_interval_min: int = field(default_factory=lambda: _env_int("WORKER_INTERVAL_MIN", 15))
+    # v2.0 T4: пульс бота (KV bot_heartbeat, раз в минуту) старше N минут —
+    # воркер алертит «бот не выходит на связь» (не чаще раза в 6 часов)
+    bot_down_min: int = field(default_factory=lambda: _env_int("BOT_DOWN_MIN", 10))
     channel_fresh_days: int = field(default_factory=lambda: _env_int("CHANNEL_FRESH_DAYS", 7))
     # v1.2: сколько страниц ?before= догоняем за проход по каналу —
     # одна страница теряла посты живых каналов, без потолка можно

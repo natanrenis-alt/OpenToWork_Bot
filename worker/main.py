@@ -175,6 +175,48 @@ class Worker:
                               json.dumps(stats, ensure_ascii=False))
             await s.commit()
 
+    def _alert(self, title: str, *, detail: str = "") -> None:
+        """v2.0 T4: алерт из воркера. Воркер не ходит в Telegram (нет
+        токенов ботов) — алерт пишется в журнал как error; человек видит
+        состояние в админ-статистике («Бот: последний тик N мин назад»)."""
+        if detail:
+            log.error("%s (%s)", title, detail)
+        else:
+            log.error("%s", title)
+
+    async def _check_bot_alive(self) -> None:
+        """v2.0 T4: жив ли бот (зеркально C3, где бот проверяет воркера).
+
+        Тик планировщика бота пишет KV bot_heartbeat каждую минуту. Ключа
+        нет — бот ещё ни разу не тикнул, не алертим; возраст > BOT_DOWN_MIN
+        минут — алерт не чаще раза в 6 часов (KV bot_down_alerted_at).
+        Исключения гасим с log.warning — проверка не должна ронять проход."""
+        try:
+            async with self.sessions() as s:
+                raw = await repo.kv_get(s, "bot_heartbeat")
+                if not raw:
+                    return
+                hb = _parse_iso(raw)
+                if hb is None:
+                    return
+                stale_min = (datetime.now(timezone.utc)
+                             - hb).total_seconds() / 60
+                if stale_min <= self.cfg.bot_down_min:
+                    return
+                last = _parse_iso(
+                    await repo.kv_get(s, "bot_down_alerted_at") or "")
+                if last is not None and (datetime.now(timezone.utc) - last) \
+                        < timedelta(hours=6):
+                    return
+                await repo.kv_set(
+                    s, "bot_down_alerted_at",
+                    datetime.now(timezone.utc).isoformat())
+                await s.commit()
+            self._alert("бот не выходит на связь",
+                        detail=f"последний тик {int(stale_min)} мин назад")
+        except Exception as e:  # noqa: BLE001 — проверка не должна ронять проход
+            log.warning("v2.0 T4: проверка бота не удалась: %s", e)
+
     # ------------------------------------------------------------ проходы
 
     async def run_once(self) -> dict[str, int]:
@@ -228,6 +270,8 @@ class Worker:
         # v1.8 T5: причины пропусков канальных постов последнего прохода
         stats["reasons"] = dict(self._pass_reasons)
         await self._write_heartbeat(stats)
+        # v2.0 T4: сразу после пульса воркера — проверка бота
+        await self._check_bot_alive()
         return stats
 
     # порог неудач подряд (≈ сутки при интервале 15 минут), после которого
