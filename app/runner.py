@@ -118,9 +118,9 @@ def build_dispatcher(ctx: Ctx, gate: Gate, storage=None) -> Dispatcher:
     dp.include_router(admin_router)
     dp.include_router(recruiter_router)
     dp.include_router(candidate_router)
-    # v2.0 T1: устаревшие колбэки (InaccessibleMessage, 48 ч) — раньше
-    # access_middleware и любого хендлера; спека требует «после throttle,
-    # до access», но throttle-middleware в проекте нет — она первая.
+    # v2.0 T1: устаревшие колбэки (InaccessibleMessage, 48 ч) — по спеке:
+    # после throttle (v1.4 T3), до access_middleware — снаружи гейта и
+    # верификации, без сессии БД
     dp.callback_query.outer_middleware(stale_callback_middleware)
     for observer in (dp.message, dp.callback_query):
         observer.outer_middleware(access_middleware)

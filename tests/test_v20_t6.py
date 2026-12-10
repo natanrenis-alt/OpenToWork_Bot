@@ -137,6 +137,7 @@ class TestWorkerAutoTrust:
         async with sessions() as s:
             await w.channels_pass(s)
             await s.commit()
+        await w.engine.dispose()  # без ResourceWarning
         return await _fetch_by_external(sessions, f"tg:{CH}/5")
 
     async def test_v20_t6_trusted_clean_post_approved(self, cfg, sessions,

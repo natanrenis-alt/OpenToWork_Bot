@@ -35,7 +35,9 @@ def test_v20_t3_new_keys(title, expected):
 @pytest.mark.parametrize("title,expected", [
     ("Python Developer", ["python"]),
     ("Frontend Developer React", ["frontend"]),
-    ("Head of Retention", []),   # retention — weak: 2 < 3, тега нет
+    # v1.6: weak-заголовок стоит 3 — тег ставится и без strong; теги эти
+    # были и ДО T3 — поведение не изменилось, новых тегов T3 не добавил
+    ("Head of Retention", ["management", "crm"]),
 ])
 def test_v20_t3_unchanged(title, expected):
     """v2.0 T3: поведение на старых заголовках не изменилось."""
@@ -66,8 +68,10 @@ class TestAuditor:
         assert tags("Аудитор") == []
 
     def test_v20_t3_en_auditor_weak_only(self):
-        """v2.0 T3: английский «Internal Auditor» — только weak: тега нет."""
-        assert tags("Internal Auditor") == []
+        """v2.0 T3: английский «Internal Auditor» — только weak-ключ
+        «auditor»: при v1.6 (weak-заголовок = 3) тег finance ставится без
+        strong — как задумано понижением до weak."""
+        assert tags("Internal Auditor") == ["finance"]
 
     def test_v20_t3_smart_auditor_is_security(self):
         """v2.0 T3: аудит смарт-контрактов — ИБ, не финансы."""
@@ -84,9 +88,14 @@ class TestLiveCasino:
             < slugs.index("blockchain")
 
     def test_v20_t3_in_keyboards(self):
-        """v2.0 T3: клавиатуры ролей подхватывают новую роль."""
-        from app.keyboards import moderation_roles_kb, roles_kb
+        """v2.0 T3: клавиатуры ролей подхватывают новую роль (страница
+        выбирается динамически — с 53 ролями это 5 страниц)."""
+        from app.keyboards import ROLES_PER_PAGE, moderation_roles_kb, roles_kb
+        from app.roles import ROLES
 
-        for kb in (roles_kb(2, set()), moderation_roles_kb(1, 2, set())):
+        slugs = [r.slug for r in ROLES]
+        page = slugs.index("live_casino") // ROLES_PER_PAGE
+        for kb in (roles_kb(page, set()),
+                   moderation_roles_kb(1, page, set())):
             texts = [b.text for row in kb.inline_keyboard for b in row]
-            assert any("Live Casino" in t for t in texts)
+            assert any("Live Casino" in t for t in texts), texts[:8]

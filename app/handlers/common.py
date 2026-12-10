@@ -229,9 +229,8 @@ async def stale_callback_middleware(handler, event: CallbackQuery, data):
     на нём падают, а хендлеры продолжают пробовать. Теперь: алерт «Это
     сообщение устарело» + новое сообщение с меню (reply-клавиатура — та же
     функция, что в show_main_menu); хендлер НЕ вызывается. Регламент
-    порядка: регистрируется на callback_query РАНЬШЕ access_middleware
-    (throttle-middleware в проекте нет) и отвечает до гейта/верификации —
-    устаревший колбэк не должен открывать сессию БД и гонять гейт."""
+    порядка (спека T1): на callback_query ПОСЛЕ throttle (v1.4 T3) и
+    ДО access_middleware — отвечает до гейта/верификации, без сессии БД."""
     if _is_stale_cb(event):
         await _answer_stale_cb(event)
         bot = data.get("bot")

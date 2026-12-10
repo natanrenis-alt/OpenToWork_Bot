@@ -318,6 +318,15 @@ async def _deliver_instant_to_user(ctx: Ctx, cand: InstantCandidate,
     todo = [v for v in matched if v.id not in already]
     day_left = max(0, ctx.cfg.instant_max_per_day - day_sent)
     todo = todo[:min(ctx.cfg.instant_max_per_tick, day_left)]
+    # v2.0 T5: дневной лимит достигнут и остались ещё подходящие — одна
+    # заметка в день (kv capnote:<uid>:<дата МСК>). ДО ранних выходов
+    # (пустой todo / гейт F2): при достигнутом лимите day_left=0 и todo
+    # всегда пуст, sent этого тика 0 — остаток здесь точен; случай
+    # «дошёл до лимита ЗА этот тик» догоняет блок после цикла.
+    if day_sent >= ctx.cfg.instant_max_per_day:
+        remaining = sum(1 for v in matched if v.id not in already)
+        if remaining > 0:
+            await _maybe_cap_note(ctx, uid, day_sent, remaining)
     if not todo:
         return 0
     if await gate_denies(ctx, uid):

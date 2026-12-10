@@ -44,6 +44,7 @@ class TestCheckBotAlive:
         assert spy.calls == []
         async with sessions() as s:
             assert await repo.kv_get(s, "bot_down_alerted_at") is None
+        await w.engine.dispose()  # без ResourceWarning
 
     async def test_v20_t4_stale_heartbeat_alerts_once(self, cfg, sessions):
         """v2.0 T4: пульс 30 мин назад (BOT_DOWN_MIN=10) — алерт ровно
@@ -64,6 +65,7 @@ class TestCheckBotAlive:
         assert re.search(r"последний тик \d+ мин назад", detail)
         async with sessions() as s:
             assert await repo.kv_get(s, "bot_down_alerted_at") is not None
+        await w.engine.dispose()  # без ResourceWarning
 
     async def test_v20_t4_no_key_no_alert(self, cfg, sessions):
         """v2.0 T4: ключа нет — бот ещё ни разу не тикнул, алерта нет."""
@@ -75,6 +77,7 @@ class TestCheckBotAlive:
         assert spy.calls == []
         async with sessions() as s:
             assert await repo.kv_get(s, "bot_down_alerted_at") is None
+        await w.engine.dispose()  # без ResourceWarning
 
     async def test_v20_t4_run_once_calls_check(self, cfg, sessions, monkeypatch):
         """v2.0 T4: run_once вызывает проверку сразу после пульса воркера."""
@@ -90,6 +93,7 @@ class TestCheckBotAlive:
         stats = await w.run_once()
         assert called == [True]
         assert "channels" in stats
+        await w.engine.dispose()  # без ResourceWarning
 
 
 class TestBotStats:

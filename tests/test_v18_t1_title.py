@@ -90,7 +90,9 @@ class TestGreetingRe:
         # «ствуем вас в команду»
         v = parse_vacancy_text(
             "Приветствуем вас в команду! DevOps Engineer. @devops_hr")
-        assert v.title == "Приветствуем вас в команду"
+        # v2.0 T2: normalize_title_line дополнительно срезает хвост
+        # «в команду» — «Приветствуем» остаётся целым (\b работает)
+        assert v.title == "Приветствуем вас"
 
 
 class TestPrefixOnlyLine:
