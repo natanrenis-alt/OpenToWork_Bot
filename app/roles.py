@@ -102,11 +102,19 @@ ROLES: tuple[Role, ...] = (
          strong=("vip manager", "vip менеджер", "вип менеджер"),
          weak=("vip", "вип")),
     Role("sales_manager", "Sales Manager",
+         # v2.0 T3: +bizdev/business development/менеджер по развитию бизнеса
+         # (v1.6: +продавец*)
          strong=("sales manager", "sales", "продаж*", "продавец*",
-                 "менеджер по продажам"),
+                 "менеджер по продажам",
+                 "bizdev", "biz dev", "business development",
+                 "менеджер по развитию бизнеса"),
          weak=("б2б", "b2b", "коммерческ*")),
     Role("affiliate", "Affiliate / Media Buyer",
-         strong=("affiliate", "media buyer", "медиабайер*"),
+         # v2.0 T3: +partner manager/партнёрск(ий/ез) менеджер — «affiliate»
+         # уже был в strong с самого начала, не дублируем
+         strong=("affiliate", "media buyer", "медиабайер*",
+                 "partner manager", "партнёрск* менеджер*",
+                 "партнерск* менеджер*"),
          weak=("media buy", "арбитраж*", "webmaster", "вебмастер", "traff*",
                "траф*", "cpa")),
     # v1.8 T4: привлечение игроков — отдельная ниша iGaming
@@ -133,8 +141,12 @@ ROLES: tuple[Role, ...] = (
          strong=("hr", "эчар*", "рекрутер*", "recruiter"),
          weak=("людьми", "персонал", "тайм менеджер")),
     Role("finance", "Финансы / Бухгалтерия",
+         # v2.0 T3: одиночный «аудитор*» убран (аудиторы бывают любых
+         # ведомств): финансы берут только финансовых и внутренних;
+         # английское «auditor» понижено до weak
          strong=("finance", "финанс*", "бухгалтер*", "accountant", "cfo",
-                 "аудитор*", "казнач*")),
+                 "аудитор* финанс*", "внутренний аудитор", "казнач*"),
+         weak=("auditor",)),
     Role("trader", "Трейдер",
          strong=("trader", "трейдер*"),
          weak=("trading", "трейдинг", "market maker", "маркет мейкер",
@@ -143,8 +155,11 @@ ROLES: tuple[Role, ...] = (
          strong=("lawyer", "юрист*", "legal", "compliance", "комплаенс"),
          weak=("лиценз*", "aml", "kyc")),
     Role("fraud", "Fraud / Антифрод",
+         # v2.0 T3: +risk analyst/риск-аналитик; «риск менеджер» получил
+         # словоформы (*), добавлен дефисный «риск-менеджер*»
          strong=("fraud", "антифрод*", "фрод", "chargeback", "чарджбэк",
-                 "risk manager", "риск менеджер"),
+                 "risk manager", "risk analyst", "риск-аналитик*",
+                 "риск менеджер*", "риск-менеджер*"),
          weak=("риски",)),
     Role("payments", "Пейменты",
          strong=("payment*", "пеймент*", "процессинг", "эквайринг", "payout"),
@@ -153,21 +168,35 @@ ROLES: tuple[Role, ...] = (
          strong=("crm", "срм"),
          weak=("retention", "ретенш*", "базовый отдел", "key account")),
     Role("customer_support", "Customer Support / Live Chat",
-         strong=("customer support", "оператор чата", "поддержки клиент*"),
-         weak=("live chat", "лайн поддержки")),
+         # v2.0 T3: +саппорт*/оператор поддержки/support agent/operator;
+         # «live chat» переехал из weak в strong
+         strong=("customer support", "оператор чата", "оператор поддержки",
+                 "поддержки клиент*", "саппорт*", "support agent",
+                 "support operator", "live chat"),
+         weak=("лайн поддержки",)),
     # v1.8 T4: customer success — удержание, не поддержка
     Role("customer_success", "Customer Success",
          strong=("customer success", "успех клиентов", "саксес менеджер")),
     Role("gamedev", "Game Dev",
-         strong=("gamedev", "game dev", "геймдев"),
+         # v2.0 T3: +слоты/game developer/разработчик игр/unity developer;
+         # «геймдев» получил словоформы (*)
+         strong=("gamedev", "game dev", "геймдев*",
+                 "slot developer", "slot game", "game developer",
+                 "разработчик игр*", "unity developer"),
          weak=("unity", "unreal", "игров*", "casino game", "слот машин*")),
+    # v2.0 T3: новая роль в конце блока iGaming — дилеры/крупье live-казино
+    Role("live_casino", "Live Casino / Дилер",
+         strong=("dealer", "дилер*", "крупье", "live casino", "live-casino",
+                 "game presenter", "shuffler")),
     Role("blockchain", "Blockchain Developer",
          strong=("blockchain", "блокчейн", "solidity", "web3", "смарт контракт",
                  "smart contract"),
          weak=("evm",)),
     Role("security", "Информационная безопасность",
+         # v2.0 T3: аудит смарт-контрактов — это ИБ, а не финансы
          strong=("information security", "информационная безопасность",
-                 "security engineer", "pentest", "пентест*"),
+                 "security engineer", "pentest", "пентест*",
+                 "аудитор смарт*", "smart contract audit*", "аудит смарт*"),
          weak=("иб", "soc")),
     Role("sysadmin", "Системный администратор",
          strong=("системный администратор", "sysadmin", "сисадмин*",
@@ -226,6 +255,12 @@ _DESC_CAP = 2
 _THRESHOLD = 3         # порог тега
 _DESC_LEN = 600         # описание учитывается только в начале
 _MAX_ROLES = 4
+
+# v2.0 T3: ключи, которыми ОТЛИЧАЕТСЯ техподдержка от саппорта клиентов:
+# если их нет в тексте, «support» рядом с «customer_support» — почти
+# всегда один и тот же саппорт, тег «support» снимается как дубль
+_SUPPORT_IT_KEYS = ("техподдерж", "helpdesk", "it support", "sysadmin",
+                     "тех.поддерж")
 
 
 def _key_re(key: str) -> re.Pattern:
@@ -287,7 +322,15 @@ def tag_vacancy_roles(title: str, skills: list[str], description: str) -> list[s
             # сортировка по баллам по убыванию; при равенстве — порядок словаря
             scored.append((-score, n, role.slug))
     scored.sort()
-    return [slug for _s, _n, slug in scored[:_MAX_ROLES]]
+    result = [slug for _s, _n, slug in scored[:_MAX_ROLES]]
+    # v2.0 T3: дедуп тегов — «support» + «customer_support» без ИТ-ключей
+    # (техподдерж*/helpdesk/it support/sysadmin/тех.поддерж*) — это один
+    # и тот же саппорт: снимаем «support», если ключей нет в тексте
+    if "support" in result and "customer_support" in result:
+        hay = f"{title_l}\n{skills_l}\n{(description or '').lower()}"
+        if not any(k in hay for k in _SUPPORT_IT_KEYS):
+            result.remove("support")
+    return result
 
 
 def match_candidate(

@@ -302,13 +302,15 @@ class TestRoleTaggingV2:
         assert roles == ["frontend"]
 
     def test_sorted_by_score_desc(self):
-        # python: strong в заголовке (6); gamedev: игров* в заголовке (3)
-        # + unity в навыках (1) + casino game в описании (1, кап 2) = 5
+        # v2.0 T3: «разработчик игр*» стал strong у gamedev — 6 сверху
+        # слабых (игров* в заголовке 2 + unity в навыках 1 + casino game
+        # в описании, кап 2): против python 6 — gamedev впереди, порядок
+        # по убыванию баллов
         roles = tag_vacancy_roles(
             "Разработчик игровых автоматов (python)", ["unity"],
             "casino game студия")
-        assert roles[0] == "python"
-        assert "gamedev" in roles
+        assert roles[0] == "gamedev"
+        assert roles == ["gamedev", "python"]
 
     def test_max_four_roles_by_score(self):
         roles = tag_vacancy_roles("Python React Java PHP Go Developer", [], "")
