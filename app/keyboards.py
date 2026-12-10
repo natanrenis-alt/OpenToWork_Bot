@@ -47,6 +47,15 @@ def skip_kb(data: str) -> InlineKeyboardMarkup:
     return _kb([[cb("⏭ Пропустить", data)]])
 
 
+def cand_cv_step_kb() -> InlineKeyboardMarkup:
+    """v1.9 T6: шаг CV — быстрый путь. Одна кнопка пропускает только CV,
+    вторая сразу CV + ссылки + фото (в конец визарда, к выбору ролей)."""
+    return _kb([
+        [cb("⏭ Пропустить", "skip:cand_cv")],
+        [cb("⏩ Пропустить CV, ссылки и фото", "skip:cand_optional")],
+    ])
+
+
 def cand_name_tg_kb(first_name: str) -> InlineKeyboardMarkup:
     """C2: кнопка «Я — <имя из Telegram>» на шаге имени кандидата —
     пропускает ручной ввод."""

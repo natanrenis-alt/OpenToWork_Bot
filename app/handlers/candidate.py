@@ -21,7 +21,7 @@ from app.distribution import (
 from app.handlers.filters import TEXT, TEXT_OR_SKIP
 from app.keyboards import (
     REPORT_REASONS, apply_confirm_kb, application_decision_kb,
-    cand_name_tg_kb, digest_more_kb, freq_kb,
+    cand_cv_step_kb, cand_name_tg_kb, digest_more_kb, freq_kb,
     pager_kb, report_action_kb, report_reasons_kb, role_choice_kb, roles_kb,
     skip_kb, vacancy_full_kb,
 )
@@ -144,8 +144,9 @@ async def w_about(m: Message, state: FSMContext, ctx: Ctx):
         return
     await state.update_data(about=m.text.strip()[:4000])
     await state.set_state(CandW.cv)
-    # B2.2: CV необязателен — кнопка «Пропустить» на шаге
-    await m.answer(texts.CAND_CV, reply_markup=skip_kb("skip:cand_cv"))
+    # B2.2: CV необязателен — кнопка «Пропустить» на шаге; v1.9 T6: рядом
+    # быстрый путь «Пропустить CV, ссылки и фото» — сразу к выбору ролей
+    await m.answer(texts.CAND_CV, reply_markup=cand_cv_step_kb())
 
 
 @router.message(CandW.about)
@@ -209,6 +210,17 @@ async def skip_cv(cb: CallbackQuery, state: FSMContext):
     await state.set_state(CandW.links)
     await cb.message.answer(texts.CAND_LINKS,
                             reply_markup=skip_kb("skip:cand_links"))
+
+
+@router.callback_query(CandW.cv, F.data == "skip:cand_optional")
+async def skip_optional(cb: CallbackQuery, state: FSMContext):
+    """v1.9 T6: быстрый путь — пропустить CV, ссылки и фото разом.
+
+    Кто не хочет возиться с файлами, попадает сразу к выбору ролей;
+    поля остаются пустыми (CV сброшен явно, links/foto и так пусты)."""
+    await cb.answer()
+    await state.update_data(cv_file_id="", cv_file_name="")
+    await _after_photo_cb(cb, state)
 
 
 @router.message(CandW.cv)
