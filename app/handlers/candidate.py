@@ -291,11 +291,29 @@ async def save_candidate_from_state(ctx: Ctx, session, user, data: dict,
     записью в БД (в FSM хранятся только file_id). Скачивание упало —
     сохраняем профиль с file_id и пустым блобом: карточка всё равно уйдёт
     по file_id, а пользователю ошибку не показываем.
+
+    v1.7 T7: байты CV сверяются с сигнатурой заявленного формата
+    (app/files.py): подменённый файл (exe под именем cv.pdf) не
+    сохраняется вовсе — ни блоб, ни file_id; пользователю уходит
+    CAND_CV_REJECTED (ошибки отправки глотаем — сохранение важнее).
     """
+    from app.files import cv_bytes_match
+
     photo_file_id = data.get("photo_file_id", "")
     cv_file_id = data.get("cv_file_id", "")
     photo_blob = await _download(ctx.bot, photo_file_id) if photo_file_id else None
     cv_blob = await _download(ctx.bot, cv_file_id) if cv_file_id else None
+    cv_file_name = data.get("cv_file_name", "")
+    if cv_blob is not None and not cv_bytes_match(cv_file_name, cv_blob):
+        log.warning("CV не похож на %s (сигнатура не совпала) — не сохраняю",
+                    cv_file_name or "заявленный формат")
+        cv_blob = None
+        cv_file_id = ""
+        cv_file_name = ""
+        try:
+            await ctx.bot.send_message(user.id, texts.CAND_CV_REJECTED)
+        except Exception as e:  # noqa: BLE001 — чат мог закрыться
+            log.debug("CAND_CV_REJECTED не дошёл: %s", e)
     # T5: согласие фиксировалось в FSM на первом шаге визарда; распарсь ISO
     raw_consent = data.get("consent_at") or ""
     try:
@@ -315,7 +333,7 @@ async def save_candidate_from_state(ctx: Ctx, session, user, data: dict,
         video_file_id=data.get("video_file_id", ""),
         cv_blob=cv_blob,
         cv_file_id=cv_file_id,
-        cv_file_name=data.get("cv_file_name", ""),
+        cv_file_name=cv_file_name,
         roles=data.get("sel_roles", []),
         levels=data.get("sel_levels", []),
         frequency=frequency,

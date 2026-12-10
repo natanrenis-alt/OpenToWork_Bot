@@ -743,9 +743,14 @@ async def cand_edit_value(m: Message, state: FSMContext, ctx: Ctx, session):
 
 @router.message(CandEdit.value, F.document)
 async def cand_edit_cv(m: Message, state: FSMContext, ctx: Ctx, session):
-    """Новое CV: только документ допустимого формата (валидация как в визарде)."""
+    """Новое CV: только документ допустимого формата (валидация как в визарде).
+
+    v1.7 T7: байты сверяются с сигнатурой формата (app/files.py) —
+    подменённый файл не сохраняется, FSM-состояние НЕ сбрасывается
+    (пользователь может тут же прислать настоящий файл)."""
     from pathlib import PurePosixPath
 
+    from app.files import cv_bytes_match
     from app.handlers.candidate import CV_EXTENSIONS, _download
 
     data = await state.get_data()
@@ -762,6 +767,12 @@ async def cand_edit_cv(m: Message, state: FSMContext, ctx: Ctx, session):
         await m.answer(texts.CAND_CV_BAD_FORMAT)
         return
     blob = await _download(ctx.bot, m.document.file_id)
+    if blob is not None and not cv_bytes_match(
+            m.document.file_name or "", blob):
+        # подмена содержимого: CV не сохраняем, состояние остаётся —
+        # пользователь может прислать настоящий файл тем же шагом
+        await m.answer(texts.CAND_CV_REJECTED)
+        return
     cand.cv_blob = blob  # None при сбое скачивания — file_id всё равно есть
     cand.cv_file_id = m.document.file_id
     cand.cv_file_name = (m.document.file_name or "cv.pdf")[:250]

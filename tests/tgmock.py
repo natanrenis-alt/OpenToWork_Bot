@@ -96,6 +96,16 @@ def make_bot(token: str = "111111:main",
                default=DefaultBotProperties(parse_mode="HTML"))
 
 
+def download_stream(bot: Bot, payload: bytes) -> None:
+    """v1.7 T7: подменить байты скачивания файла (download_file) — например,
+    настоящий PDF, чтобы CV прошёл проверку сигнатуры."""
+    async def _stream(url, headers=None, timeout=30, chunk_size=65536,
+                      raise_for_status=True):
+        yield payload
+
+    bot.session.stream_content = _stream
+
+
 # ---------------------------------------------------------------- builders
 
 

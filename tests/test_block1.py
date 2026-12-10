@@ -764,6 +764,9 @@ class TestWizardMediaFileIds:
         assert data.get("cv_file_id") == "doc-file"
 
     async def test_profile_gets_cv_bytes_downloaded_at_save(self, env):
+        # v1.7 T7: байты CV обязаны совпадать с сигнатурой формата —
+        # дефолтный фейк мока больше не проходит, даём настоящий PDF
+        tgmock.download_stream(env.main_bot, b"%PDF-1.4 fake-wizard\n")
         await run_candidate_wizard(env)
         await feed(env, upd(18, callback_query=cbq("fq:instant", 42)))
         async with env.sessions() as s:
@@ -771,7 +774,7 @@ class TestWizardMediaFileIds:
             assert cand is not None
             await ensure_blobs(s, cand, "cv_blob")
             # байты скачаны при сохранении и дошли до профиля
-            assert cand.cv_blob == b"fake-file-bytes"
+            assert cand.cv_blob == b"%PDF-1.4 fake-wizard\n"
 
     async def test_failed_download_keeps_file_id_without_blob(self, env,
                                                                monkeypatch):

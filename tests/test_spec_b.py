@@ -136,6 +136,9 @@ class TestCandidateFieldEdit:
                    for t in tgmock.sent_texts(env.main_bot))
 
     async def test_edit_cv_document(self, env):
+        # v1.7 T7: байты CV обязаны совпадать с сигнатурой формата —
+        # дефолтный фейк мока больше не проходит, даём настоящий PDF
+        tgmock.download_stream(env.main_bot, b"%PDF-1.4 fake-edit\n")
         await self._made(env)
         await feed(env, upd(19, callback_query=cbq("pe:c:cv", 42)))
         await feed(env, upd(20, message=doc_msg(42, name="new_cv.pdf")))
@@ -143,7 +146,7 @@ class TestCandidateFieldEdit:
             cand = await repo.get_candidate(s, 42)
             await ensure_blobs(s, cand, "cv_blob")
             assert cand.cv_file_id == "doc-file"
-            assert cand.cv_blob == b"fake-file-bytes"
+            assert cand.cv_blob == b"%PDF-1.4 fake-edit\n"
 
     async def test_edit_media_photo(self, env):
         await self._made(env)
