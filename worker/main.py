@@ -33,6 +33,27 @@ from worker.hirify import (
 
 log = logging.getLogger("otw.worker")
 
+# F3: маркеры «вакансия закрыта» в ОТРЕДАКТИРОВАННОМ посте канала. t.me/s
+# отдаёт посты в текущем виде, id не меняется: если автор отредактировал
+# пост-вакансию на «закрыто», вакансия в БД жила до TTL — кандидаты
+# получали мёртвую вакансию. Проверяем старые посты (id ≤ курсора) на этих
+# проходах, закрываем совпавшие approved-вакансии.
+CLOSED_MARKERS = (
+    "вакансия закрыта", "вакансия закрылась", "вакансия заполнена",
+    "вакансия неактуальна", "вакансия не актуальна", "уже не актуальна",
+    "позиция закрыта", "позиция заполнена",
+    "вакансия filled", "vacancy closed", "vacancy filled",
+    "position closed", "position filled",
+)
+
+
+def post_is_closed(text: str) -> bool:
+    """Похоже ли содержимое поста на «вакансия закрыта» (lower в Python —
+    не LIKE: SQLite- lower() кириллицу не понимает, тут это не важно)."""
+    t = (text or "").lower()
+    return any(m in t for m in CLOSED_MARKERS)
+
+
 # Разделы каталога hirify → параметры публичного GET /api/vacancies
 HIRIFY_FEED_PARAMS = {
     "remote": "work_format=remote",
@@ -204,6 +225,20 @@ class Worker:
                     await asyncio.sleep(self.channel_pause)
                 continue
             new_posts = [p for p in posts if p["id"] > (ch.last_post_id or 0)]
+            # F3: отредактированные старые посты (id ≤ курсора) — если автор
+            # переписал пост-вакансию на «закрыто», закрываем её в БД.
+            # t.me/s отдаёт текущее содержимое страницы, id не меняется.
+            pre_cursor = ch.last_post_id or 0
+            closed = 0
+            for post in posts:
+                if post["id"] > pre_cursor or not post_is_closed(post.get("text", "")):
+                    continue
+                if await repo.close_channel_vacancy(
+                        s, f"tg:{ch.name}/{post['id']}"):
+                    closed += 1
+            if closed:
+                log.info("Канал %s: правки постов — закрыто %d вакансии(й)",
+                         ch.name, closed)
             inserted = 0
             skipped = 0
             for post in new_posts:

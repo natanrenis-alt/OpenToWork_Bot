@@ -838,6 +838,22 @@ async def mark_pushed(s, vacancy_ids: list[int]) -> None:
         .values(pushed_at=utcnow()))
 
 
+async def close_channel_vacancy(s, external_id: str) -> bool:
+    """F3: вакансия закрыта источником (пост канала отредактирован на
+    «вакансия закрыта»). Закрываем только approved: pending ещё не
+    публиковалась, rejected/closed уже не в выдаче. Все выборки доставки
+    и ленты фильтруют status == "approved" — «closed» выпадает из них сам.
+    True — закрыли ровно одну вакансию.
+    """
+    res = await s.execute(
+        update(Vacancy)
+        .where(Vacancy.external_id == external_id,
+               Vacancy.status == "approved")
+        .values(status="closed")
+        .execution_options(synchronize_session=False))
+    return res.rowcount == 1
+
+
 async def decide_vacancy(s, vacancy_id: int, approved: bool, admin_id: int,
                          note: str = "") -> Vacancy | None:
     """Решение модератора по pending-вакансии.
