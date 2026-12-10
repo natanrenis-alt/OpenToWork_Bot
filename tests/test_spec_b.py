@@ -349,12 +349,20 @@ class TestOnboarding:
 
     async def test_first_match_after_wizard(self, env, sessions):
         """После завершения визарда — сразу первая подборка (B2.4)."""
+        from datetime import timedelta
+
+        from app.models import utcnow
+
         from tests.test_repo import make_pv
         async with sessions() as s:
             v = await repo.insert_parsed_vacancy(
                 s, make_pv(external_id="tg:first/1",
                            title="First Python Job"))
             await repo.decide_vacancy(s, v.id, True, 1)
+            # v1.7 T5: лента листается по срезу approved_at <= anchor
+            # (целые секунды) — сдвигаем одобрение на пару секунд назад,
+            # как «давно одобренную» в реальной выдаче
+            v.approved_at = utcnow() - timedelta(seconds=2)
             await s.commit()
             vid = v.id
         await run_candidate_wizard(env)

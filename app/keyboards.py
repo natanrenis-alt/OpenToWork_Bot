@@ -372,17 +372,25 @@ def search_filters_kb() -> InlineKeyboardMarkup:
 
 
 def pager_kb(prefix: str, offset: int, page_size: int, total: int,
-             *, next_offset: int | None = None) -> InlineKeyboardMarkup:
+             *, next_offset: int | None = None,
+             suffix: str = "") -> InlineKeyboardMarkup:
     """Пагинация: prefix — 'vac'/'spg'/'fav' и т.п., offset — текущий сдвиг.
 
     next_offset — куда ведёт «Ещё ›»: по умолчанию offset+page_size, но если
     страница оказалась короче (B9: дневной лимит обрезал выдачу поиска),
-    следующий сдвиг = ровно на показанное, а не на целую страницу."""
+    следующий сдвиг = ровно на показанное, а не на целую страницу.
+
+    v1.7 T5: suffix дописывается к callback_data ПОСЛЕ числа
+    (f"{prefix}:{n}{suffix}") — так лента и поиск передают anchor среза
+    (vac:<offset>:<anchor>): одобренная между страницами вакансия не даёт
+    дублей. Итоговая длина callback_data должна оставаться ≤ 64 байт."""
     rows = []
-    left = cb("‹ Назад", f"{prefix}:{max(0, offset - page_size)}") if offset > 0 else None
+    left = cb("‹ Назад", f"{prefix}:{max(0, offset - page_size)}{suffix}") \
+        if offset > 0 else None
     if next_offset is None:
         next_offset = offset + page_size
-    right = cb("Ещё ›", f"{prefix}:{next_offset}") if next_offset < total else None
+    right = cb("Ещё ›", f"{prefix}:{next_offset}{suffix}") \
+        if next_offset < total else None
     if left or right:
         row = [b for b in (left, right) if b]
         rows.append(row)

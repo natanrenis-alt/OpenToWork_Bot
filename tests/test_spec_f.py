@@ -69,6 +69,14 @@ class TestReplyKeyboard:
             v = await repo.insert_parsed_vacancy(
                 s, make_pv(external_id="tg:f/1", title="Reply Kb Python Job"))
             await repo.decide_vacancy(s, v.id, True, 1)
+            # v1.7 T5: лента листается по срезу approved_at <= anchor
+            # (целые секунды), поэтому «давно одобренную» вакансию сдвигаем
+            # на пару секунд назад — как в реальной выдаче
+            from datetime import timedelta
+
+            from app.models import utcnow
+
+            v.approved_at = utcnow() - timedelta(seconds=2)
             await s.commit()
         await feed(env, upd(19, message=msg("🔎 Вакансии", 42)))
         assert any("Reply Kb Python Job" in t

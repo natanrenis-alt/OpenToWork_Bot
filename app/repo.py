@@ -925,13 +925,20 @@ _VAC_MATCH_COLS = (Vacancy.id, Vacancy.roles, Vacancy.grade,
 
 async def _matched_vacancy_page(s, cand, cond, *, limit: int, offset: int = 0,
                                 exclude_ids: set[int] | None = None,
+                                until: datetime | None = None,
                                 ) -> tuple[list[Vacancy], int]:
     """Общий движок week_vacancies/digest_vacancies (F6).
 
     Матчинг (candidate_matches) идёт в Python по лёгким строкам (Row
     поддерживает доступ по атрибутам), полные ORM-строки догружаются одним
     IN-запросом только для страницы. Порядок и состав результата — как у
-    старой реализации."""
+    старой реализации.
+
+    v1.7 T5: until — верхняя граница окна по approved_at (включительно):
+    лента листается по СТАБИЛЬНОМУ срезу (anchor), и вакансия, одобренная
+    между страницами, не сдвигает выдачу — без дублей и пропусков."""
+    if until is not None:
+        cond = and_(cond, Vacancy.approved_at <= until)
     q = (
         select(*_VAC_MATCH_COLS)
         .where(Vacancy.status == "approved", cond)
@@ -951,6 +958,7 @@ async def _matched_vacancy_page(s, cand, cond, *, limit: int, offset: int = 0,
 
 async def week_vacancies(s, cand: CandidateProfile, *, limit: int,
                          offset: int = 0, exclude_ids: set[int] | None = None,
+                         until: datetime | None = None,
                          ) -> tuple[list[Vacancy], int]:
     """Вакансии за неделю под профиль кандидата (+сколько всего).
 
@@ -958,11 +966,12 @@ async def week_vacancies(s, cand: CandidateProfile, *, limit: int,
     неделю назад, а одобрена модератором только вчера — она должна попасть
     в ленту (TTL всё равно отсчитывается от posted_at).
     F6: полные строки — только для страницы (лёгкий шаг матчинга).
-    """
+    v1.7 T5: until — стабильный срез ленты (anchor): одобренная между
+    страницами вакансия не даёт дублей и пропусков."""
     since = utcnow() - timedelta(days=7)
     return await _matched_vacancy_page(
         s, cand, Vacancy.approved_at >= since,
-        limit=limit, offset=offset, exclude_ids=exclude_ids)
+        limit=limit, offset=offset, exclude_ids=exclude_ids, until=until)
 
 
 async def digest_vacancies(s, cand: CandidateProfile, since: datetime,

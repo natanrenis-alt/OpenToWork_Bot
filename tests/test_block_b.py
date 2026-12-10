@@ -238,7 +238,10 @@ class TestRoleChoiceFallback:
 
 class TestGlobalErrorHandler:
     async def test_callback_error_answers_hint(self, env):
-        await feed(env, upd(1, callback_query=cbq("vac:abc", 42)))  # ValueError в хендлере
+        # v1.7 T5: vac:abc больше не падает (невалидные числа — тихий
+        # cb.answer), поэтому глобальный хвост проверяем на колбэке,
+        # который действительно кидает исключение (int("abc") в like)
+        await feed(env, upd(1, callback_query=cbq("like:v:abc", 42)))
         alerts = [c.text for c in tgmock.calls_of(env.main_bot, AnswerCallbackQuery)]
         assert texts.ERROR_HINT in alerts
 

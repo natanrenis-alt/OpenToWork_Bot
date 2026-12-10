@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime
+import time
+from datetime import datetime, timezone
 
 from aiogram import Bot, F, Router, html
 from aiogram.exceptions import TelegramForbiddenError
@@ -327,13 +328,26 @@ async def save_candidate_from_state(ctx: Ctx, session, user, data: dict,
 
 
 async def show_vacancies(m: Message, ctx: Ctx, session, user_id: int,
-                         offset: int = 0, empty_text: str | None = None):
+                         offset: int = 0, empty_text: str | None = None,
+                         anchor: int | None = None):
+    """Лента «Вакансии за неделю» (v1.7 T5: страницы по стабильному срезу).
+
+    anchor — unix-секунды UTC, фиксирующие выдачу: все страницы кнопки
+    «Ещё ›» листают один и тот же срез (approved_at <= anchor), поэтому
+    вакансия, одобренная между страницами, не повторяет последнюю карточку
+    предыдущей страницы и не сдвигает total. None = «сейчас» (первая
+    страница/старые кнопки vac:<offset>)."""
     cand = await repo.get_candidate(session, user_id)
     if not cand:
         await m.answer(texts.ROLE_CHOICE, reply_markup=role_choice_kb())
         return
+    if anchor is None:
+        anchor = int(time.time())
+    # наивный UTC — единый паттерн времени проекта (models.utcnow)
+    until = datetime.fromtimestamp(anchor, tz=timezone.utc).replace(tzinfo=None)
     vacs, total = await repo.week_vacancies(
-        session, cand, limit=ctx.cfg.browse_page_size, offset=offset)
+        session, cand, limit=ctx.cfg.browse_page_size, offset=offset,
+        until=until)
     if not vacs and offset == 0:
         await m.answer(empty_text or texts.NO_VACANCIES)
         return
@@ -346,7 +360,8 @@ async def show_vacancies(m: Message, ctx: Ctx, session, user_id: int,
     if offset + ctx.cfg.browse_page_size < total:
         await m.answer(
             f"Вакансий по вашему профилю за неделю: {total}",
-            reply_markup=pager_kb("vac", offset, ctx.cfg.browse_page_size, total))
+            reply_markup=pager_kb("vac", offset, ctx.cfg.browse_page_size,
+                                  total, suffix=f":{anchor}"))
     elif offset:
         await m.answer("Это все вакансии за неделю по вашему профилю.")
 
@@ -358,9 +373,25 @@ async def cmd_vacancies(m: Message, ctx: Ctx, session):
 
 @router.callback_query(F.data.startswith("vac:"))
 async def vac_page(cb: CallbackQuery, ctx: Ctx, session):
-    offset = int(cb.data.split(":")[1])
+    """Пагинация ленты. v1.7 T5: формат vac:<offset>:<anchor> — срез
+    выдачи; старые кнопки vac:<offset> и меню vac:0 работают как раньше
+    (anchor = сейчас). Невалидные числа — тихий cb.answer без исключения."""
+    parts = cb.data.split(":")
+    try:
+        offset = int(parts[1])
+    except (IndexError, ValueError):
+        await cb.answer()
+        return
+    anchor: int | None = None
+    if len(parts) > 2:
+        try:
+            anchor = int(parts[2])
+        except ValueError:
+            await cb.answer()
+            return
     await cb.answer()
-    await show_vacancies(cb.message, ctx, session, cb.from_user.id, offset)
+    await show_vacancies(cb.message, ctx, session, cb.from_user.id, offset,
+                         anchor=anchor)
 
 
 # ---------------------------------------------------------------- дайджест
