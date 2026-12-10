@@ -1041,8 +1041,11 @@ async def search_vacancies(s, words: list[str], *, ttl_days: int,
     if until is not None:
         q = q.where(Vacancy.approved_at <= until)
     for w in words:
-        # B9: % и _ — служебные символы LIKE, экранируем (как в поиске анкет)
-        esc = w.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        # B9: % и _ — служебные символы LIKE, экранируем (как в поиске анкет);
+        # слово приводим к нижнему регистру сами: в SQLite LIKE регистронезависим
+        # и без этого, а в PostgreSQL — чувствителен (lower() на колонке мало)
+        esc = (w.lower().replace("\\", "\\\\").replace("%", "\\%")
+               .replace("_", "\\_"))
         like = f"%{esc}%"
         q = q.where(
             func.lower(Vacancy.title).like(like, escape="\\")

@@ -23,6 +23,13 @@ CAND = dict(display_name="C", title="Python Dev", about="x",
             roles=["python"], levels=["senior"], frequency="daily")
 
 
+async def _mk_cand(s, uid: int = 42):
+    # PostgreSQL строго держит FK: строка в users обязательна
+    # (SQLite прощает, поэтому дефект всплыл только в прогоне на PG)
+    await repo.upsert_user(s, uid)
+    return await repo.set_candidate(s, uid, **CAND)
+
+
 async def _mk_vac(s, ext: str, *, title: str | None = None,
                   roles: list[str] | None = None,
                   approved: bool = True) -> Vacancy:
@@ -41,7 +48,7 @@ class TestWeekVacanciesBehavior:
         for i in range(4):
             await _mk_vac(session, f"tg:f6/w{i}")
         await _mk_vac(session, "tg:f6/wx", roles=["designer"])  # не подходит
-        cand = await repo.set_candidate(session, 42, **CAND)
+        cand = await _mk_cand(session)
         page0, total = await repo.week_vacancies(session, cand, limit=2)
         page1, total2 = await repo.week_vacancies(session, cand, limit=2,
                                                   offset=2)
@@ -59,7 +66,7 @@ class TestWeekVacanciesBehavior:
     async def test_exclude_ids(self, session):
         await _mk_vac(session, "tg:f6/e1")
         await _mk_vac(session, "tg:f6/e2")
-        cand = await repo.set_candidate(session, 42, **CAND)
+        cand = await _mk_cand(session)
         vacs, total = await repo.week_vacancies(
             session, cand, limit=10, exclude_ids={v.id for v in
                                                   (await session.scalars(
@@ -69,14 +76,14 @@ class TestWeekVacanciesBehavior:
     async def test_pending_not_in_feed(self, session):
         await _mk_vac(session, "tg:f6/p1", approved=False)
         await _mk_vac(session, "tg:f6/p2")
-        cand = await repo.set_candidate(session, 42, **CAND)
+        cand = await _mk_cand(session)
         _, total = await repo.week_vacancies(session, cand, limit=10)
         assert total == 1
 
 
 class TestDigestVacanciesBehavior:
     async def test_since_and_sent_filter(self, session):
-        cand = await repo.set_candidate(session, 42, **CAND)
+        cand = await _mk_cand(session)
         old = await _mk_vac(session, "tg:f6/d0", approved=True)
         old.approved_at = utcnow() - timedelta(days=10)  # вне окна
         await session.commit()
@@ -90,7 +97,7 @@ class TestDigestVacanciesBehavior:
         assert [v.id for v in vacs] == [v2.id]
 
     async def test_pagination(self, session):
-        cand = await repo.set_candidate(session, 42, **CAND)
+        cand = await _mk_cand(session)
         for i in range(3):
             await _mk_vac(session, f"tg:f6/dp{i}")
         since = utcnow() - timedelta(days=7)
@@ -105,7 +112,7 @@ class TestLightQuery:
     async def test_full_rows_loaded_only_for_page(self, session, engine):
         """SQL-страж: матчинг идёт без description, полный SELECT c
         description — только IN-запрос страницы."""
-        cand = await repo.set_candidate(session, 42, **CAND)
+        cand = await _mk_cand(session)
         for i in range(4):
             await _mk_vac(session, f"tg:f6/l{i}")
         await session.commit()
