@@ -25,7 +25,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from aiogram import Bot, Dispatcher
+from aiogram import Bot, Dispatcher, html
 from aiogram.client.default import DefaultBotProperties
 from aiogram.exceptions import (
     TelegramBadRequest,
@@ -415,8 +415,10 @@ async def _alert_disabled_channels(ctx: Ctx, s) -> None:
             await ctx.admin_bot.send_message(
                 ctx.cfg.admin_chat_id,
                 texts.ALERT_CHANNEL_DISABLED.format(
-                    name=ch.name, fails=ch.fail_count,
-                    error=ch.last_error or "—"),
+                    # html.quote: имя канала и текст ошибки из Telegram — при
+                    # parse_mode=HTML «<>&» ломали разметку алерта.
+                    name=html.quote(ch.name), fails=ch.fail_count,
+                    error=html.quote(ch.last_error or "—")),
                 parse_mode="HTML")
         except Exception as e:  # noqa: BLE001 — алерт не должен ронять тик
             log.warning("Алерт о канале %s не ушёл: %s", ch.name, e)
@@ -444,7 +446,8 @@ async def _notify_expiring_vacancies(ctx: Ctx, s) -> None:
             await ctx.bot.send_message(
                 v.author_user_id,
                 texts.NOTIFY_VAC_EXPIRING.format(
-                    title=(v.title or "")[:80]),
+                    # html.quote: название вакансии — пользовательский ввод.
+                    title=html.quote((v.title or "")[:80])),
                 reply_markup=kb, parse_mode="HTML")
         except Exception as e:  # noqa: BLE001 — уведомление не критично
             log.debug("Уведомление об истечении не дошло: %s", e)

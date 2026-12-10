@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 
-from aiogram import F, Router
+from aiogram import F, Router, html
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -539,12 +539,14 @@ async def show_profile(m_or_cb, ctx: Ctx, session, state: FSMContext,
         if not (cand.contact or "").strip():
             await m.answer(texts.PROFILE_NO_CONTACT_WARN)
     if rec:
-        who = f"{rec.display_name}"
+        # html.quote: имя/компания/контакт — пользовательский ввод, при
+        # parse_mode=HTML символы «<>&» ломали разметку (can't parse entities).
+        who = html.quote(rec.display_name)
         if rec.company:
-            who += f" · {rec.company}"
+            who += f" · {html.quote(rec.company)}"
         await m.answer(
             f"🧑‍💼 <b>Ваш профиль рекрутера</b>\n\n{who}\n"
-            f"Контакт: {rec.contact}")
+            f"Контакт: {html.quote(rec.contact)}")
     await m.answer(
         texts.PROFILE_TITLE,
         reply_markup=profile_edit_kb(
