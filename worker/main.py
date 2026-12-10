@@ -24,7 +24,7 @@ from app.config import Config, load_config
 from app.db import init_db, make_engine, make_session_factory
 from app.obs import alert_admin, traceback_tail
 from app.parsing import is_allowed_language
-from app.scam import SCAM_BLOCK_SCORE, scam_check
+from app.scam import SCAM_BLOCK_SCORE, SCAM_FLAG_SCORE, scam_check
 from app.textparse import looks_like_vacancy, parse_vacancy_text
 from app.tg_channels import ChannelClient, ChannelTransientError
 from worker.hirify import (
@@ -331,9 +331,17 @@ class Worker:
                             if not pv.has_direct_contact:
                                 skipped += 1
                                 continue  # прямой контакт рекрутера — обязательное требование
+                            # v1.7 T3: автоодобрение не выводит из-под
+                            # антискама — пост с 2–3 баллами (флаг, но не
+                            # блок) идёт в модерацию как обычный pending,
+                            # а не сразу в общий пул: «возможный скам»
+                            # должен видеть админ
+                            auto_approve = ch.auto_approve and not (
+                                self.cfg.scam_filter_enabled
+                                and verdict.score >= SCAM_FLAG_SCORE)
                             if await repo.insert_parsed_vacancy(
                                     s, pv, ttl_days=self.cfg.vacancy_ttl_days,
-                                    auto_approve=ch.auto_approve):
+                                    auto_approve=auto_approve):
                                 inserted += 1
                             else:
                                 skipped += 1
@@ -421,6 +429,17 @@ class Worker:
                 try:
                     detail = await client.fetch_detail(card.slug)
                     text = str(detail.get("clear_text") or detail.get("text") or "")
+                    # v1.7 T3: антискам и «вакансия закрыта» — ДО запроса
+                    # контактов, чтобы не жечь бесплатные попытки на карточку,
+                    # которая не будет вставлена вовсе
+                    verdict = scam_check(f"{card.title}\n{text}")
+                    if ((self.cfg.scam_filter_enabled
+                            and verdict.score >= SCAM_BLOCK_SCORE)
+                            or post_is_closed(text)):
+                        await repo.add_tombstone(
+                            s, f"hirify:{card.vacancy_id}")
+                        skipped += 1
+                        break  # к следующей карточке (commit + пауза ниже)
                     res = await client.fetch_contacts(card.slug)
                     if not res.contacts:
                         # B6: карточка без бесплатных контактов — надгробие,
@@ -431,13 +450,18 @@ class Worker:
                         skipped += 1
                     else:
                         pv = card_to_parsed(card, text, res.contacts)
+                        # v1.7 T3: флаг антискама (2–3 балла) гасит
+                        # автоодобрение hirify — карточка уходит в модерацию
+                        auto_approve = self.cfg.hirify_auto_approve and not (
+                            self.cfg.scam_filter_enabled
+                            and verdict.score >= SCAM_FLAG_SCORE)
                         # v1.7 T2: вставка в savepoint — ошибка БД (не
                         # IntegrityError) откатывает только вставку и не
                         # ломает сессию остальным карточкам
                         async with s.begin_nested():
                             inserted_ok = await repo.insert_parsed_vacancy(
                                 s, pv, ttl_days=self.cfg.vacancy_ttl_days,
-                                auto_approve=self.cfg.hirify_auto_approve)
+                                auto_approve=auto_approve)
                         if inserted_ok:
                             inserted += 1
                         else:
