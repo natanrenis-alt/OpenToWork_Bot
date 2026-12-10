@@ -3,6 +3,7 @@
 """
 from __future__ import annotations
 
+import re
 import time
 
 from sqlalchemy import text
@@ -113,28 +114,26 @@ class TestMigrationsNoSwallow:
 
 class TestDepsAndDocker:
     def test_requirements_ranges(self):
-        """D3: зависимости — совместимые диапазоны, а не открытые >=."""
+        """D3 → F5: раньше диапазоны, теперь ТОЧНЫЕ пины (==) — плавающие
+        диапазоны ломали деплой (подробный страж — tests/test_v16_f5_pins.py,
+        здесь только что все семь пакетов на месте и запинены)."""
         from pathlib import Path
 
         req = (Path(__file__).resolve().parent.parent
                / "requirements.txt").read_text()
-        expected = {
-            "aiogram": (">=3.31,<4", "aiogram>=3.31,<4"),
-            "sqlalchemy": (">=2.0,<2.1",
-                           "sqlalchemy[asyncio]>=2.0,<2.1"),
-            "aiosqlite": (">=0.20,<1", "aiosqlite>=0.20,<1"),
-            "asyncpg": (">=0.29,<1", "asyncpg>=0.29,<1"),
-            "httpx": (">=0.27,<1", "httpx>=0.27,<1"),
-            "curl_cffi": (">=0.14,<1", "curl_cffi>=0.14,<1"),
-            "python-dotenv": (">=1.0,<2", "python-dotenv>=1.0,<2"),
-        }
-        lines = {ln.strip().split(">=")[0].split("[")[0]: ln.strip()
-                 for ln in req.splitlines() if ln.strip()}
-        full_lines = {ln.strip() for ln in req.splitlines() if ln.strip()}
-        for pkg, (rng, full) in expected.items():
-            assert full in full_lines, pkg
-            assert lines.get(pkg) == full, pkg
-            assert rng in lines[pkg]
+        expected = (
+            "aiogram", "sqlalchemy", "aiosqlite", "asyncpg",
+            "httpx", "curl_cffi", "python-dotenv",
+        )
+        lines = {ln.strip().split("==")[0].split("[")[0]: ln.strip()
+                 for ln in req.splitlines()
+                 if ln.strip() and not ln.strip().startswith("#")}
+        for pkg in expected:
+            assert pkg in lines, pkg
+            # точный пин: pkg[extras]==x.y.z (extras допустимы, диапазоны нет)
+            assert re.match(rf"^{re.escape(pkg)}(\[[^\]]*\])?==[0-9]", lines[pkg]), (
+                f"{pkg}: ожидался точный пин {pkg}==x.y.z, "
+                f"фактически «{lines[pkg]}»")
 
     def test_dockerfile_unprivileged_user(self):
         """D3: непривилегированный пользователь app и каталог data/."""
