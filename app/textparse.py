@@ -198,6 +198,17 @@ def _split_title_company(header: str) -> tuple[str, str]:
     parts = [p.strip() for p in _HEADER_SPLIT_RE.split(header) if p.strip()]
     if len(parts) >= 2 and not _TITLE_STOP_RE.search(parts[1]) and len(parts[1]) <= 80:
         return parts[0], parts[1]
+    # v1.8 T1: «Должность at Компания» — латинское « at » как разделитель:
+    # правая часть обязана начинаться с заглавной и содержать ≤3 слов;
+    # скобочная приписка («(Berlin / Remote EU)») в компанию не попадает
+    m = _AT_SPLIT_RE.search(header)
+    if m:
+        left = header[:m.start()].strip()
+        right = _PAREN_PART_RE.sub("", header[m.end():]).strip()
+        if (left and right and right[0].isupper()
+                and len(right.split()) <= 3
+                and not _TITLE_STOP_RE.search(right) and len(right) <= 80):
+            return left, right
     return header, ""
 
 
@@ -205,10 +216,35 @@ def _split_title_company(header: str) -> tuple[str, str]:
 
 # Конец предложения: точка/!/? с пробелом или концом строки после него
 _SENT_END_RE = re.compile(r"[.!?](?=\s|$)")
+# v1.8 T1: приветствие в начале строки — не заголовок («Привет! Ищем…»);
+# \b не даёт «hi» выхватить начало «Hiring», «привет» — «Приветствуем»
+_GREETING_RE = re.compile(
+    r"(?i)^(?:всем\s+привет|привет|добрый\s+(?:день|вечер|утро)|здравствуйте|"
+    r"hello|hi|hey|друзья|коллеги)\b[!.,:;\s-]*")
+# v1.8 T1: хвост условий в заголовке — «…, от 5000 usd», «…. €70-90k»
+_COND_TAIL_RE = re.compile(
+    r"(?i),\s*(?:от|до|зп|зарплата|оплата|salary|from|up to)\b|\.\s*[€$₽]")
+# v1.8 T1: латинское « at » — разделитель «Должность at Компания»
+_AT_SPLIT_RE = re.compile(r"(?i)\s+at\s+")
+# v1.8 T1: скобочная приписка в компании: «Acme (Berlin / Remote EU)» → «Acme»
+_PAREN_PART_RE = re.compile(r"\s*\([^()]*\)")
 # Глагольные префиксы в начале поста: «Ищем …», «Требуется …» и т.п.
+# v1.8 T1: добавлены «мы ищем», «мы в поиске», «в команду ищем»,
+# «в команду требуется», «we are looking for», «looking for»,
+# «открыта позиция», «открыта вакансия на позицию»; после глагола
+# допускается необязательное прилагательное («крутого», «опытного»…);
+# завершающие знаки — как у приветствия (в т.ч. «!» в «Hiring! …»),
+# необязательные: строка из одного префикса («Открыта вакансия»)
+# заголовком не считается
 _TITLE_VERB_PREFIX_RE = re.compile(
-    r"(?i)^(?:ищем|ищу|требуется|нужен|нужна|открыта\s+вакансия|hiring|"
-    r"we\s+are\s+hiring|в\s+поиске)[:\s-]+")
+    r"(?i)^(?:мы\s+ищем|мы\s+в\s+поиске|в\s+команду\s+ищем|в\s+команду\s+требуется|"
+    r"we\s+are\s+looking\s+for|looking\s+for|"
+    r"открыта\s+вакансия(?:\s+на\s+позицию)?|открыта\s+позиция|"
+    r"ищем|ищу|требуется|нужен|нужна|открыта\s+вакансия|"
+    r"we\s+are\s+hiring|hiring|в\s+поиске)"
+    r"(?:\s*(?:крутого|крутую|опытного|опытную|талантливого|талантливую|"
+    r"классного|классную|сильного|сильную|ответственного|ответственную))?"
+    r"[!.,:;\s-]*")
 # «Компания X ищет/приглашает …» — вводная фраза, не заголовок
 _TITLE_COMPANY_INTRO_RE = re.compile(
     r"(?i)^(?:компания|в\s+компании|от\s+компании)\s+"
@@ -218,41 +254,88 @@ _TITLE_COMPANY_INTRO_RE = re.compile(
 
 
 def _strip_title_prefixes(s: str) -> str:
-    """Убрать вводные префиксы. Не трогаем, если после удаления осталось
-    меньше 5 символов — заголовок не должен опустеть."""
+    """Убрать вводные префиксы.
+
+    v1.8 T1: строка, ЦЕЛИКОМ состоящая из вводной фразы («Открыта
+    вакансия», «Мы ищем:»), возвращает "" — заголовка в ней нет, вызывающий
+    код перейдёт к следующей строке. Если после удаления осталось меньше
+    5 символов, но не пусто — оставляем как было (заголовок не должен
+    опустеть)."""
     for _ in range(3):
         m = _TITLE_COMPANY_INTRO_RE.match(s) or _TITLE_VERB_PREFIX_RE.match(s)
         if not m:
             break
         rest = s[m.end():].lstrip()
         if len(rest.strip()) < 5:
+            if not rest.strip():
+                return ""
             break
         s = rest
     return s
 
 
+def _intro_only_line(ln: str) -> bool:
+    """v1.8 T1: строка-приветствие или строка-вводная («Открыта вакансия»,
+    «Мы ищем:», «Привет!») — заголовка в ней нет: после удаления
+    приветствия и вводных префиксов остаётся меньше 5 символов."""
+    s = ln.strip()
+    for _ in range(3):
+        stripped = _GREETING_RE.sub("", s).strip()
+        if stripped == s:
+            break
+        s = stripped
+    if len(s) < 5:
+        return True
+    return len(_strip_title_prefixes(s).strip()) < 5
+
+
 def _fallback_title(lines: list[str]) -> str:
     """Заголовок из первой содержательной строки (A4).
 
-    Режем по первому концу предложения, убираем вводные префиксы, длинный
-    хвост режем по последнему пробелу до позиции 90 и добавляем «…» —
-    никогда не режем посреди слова.
+    v1.8 T1: приветствие в начале («Привет!», «Hello,») и вводные фразы
+    («Мы ищем …», «Открыта вакансия») заголовком не являются — если строка
+    после очистки опустела (<5 символов), берём следующую непустую строку
+    без счётчиков канала и хэштегов. Префиксы срезаем ДО резки по концу
+    предложения — иначе «Привет! Мы ищем X» обрезается по «!» и заголовком
+    становится приветствие. Хвост условий («…, от 5000 usd», «…. €70-90k»)
+    отрезаем. Длинный хвост режем по последнему пробелу до позиции 90 и
+    добавляем «…» — никогда не режем посреди слова.
     """
-    first = next((ln for ln in lines if ln.strip() and not is_counter_line(ln)), "")
-    s = first.strip()
-    if not s:
-        return ""
-    m = _SENT_END_RE.search(s)
-    if m and m.start() > 0:
-        s = s[:m.start()].rstrip(" ,;:-|") or s
-    s = _strip_title_prefixes(s).strip()
-    if len(s) > 90:
-        cut = s[:90]
-        sp = cut.rfind(" ")
-        if sp > 0:
-            cut = cut[:sp]
-        s = cut.rstrip(" ,;:-|") + "…"
-    return s
+    for ln in lines:
+        s = ln.strip()
+        if not s or is_counter_line(ln):
+            continue
+        # a) приветствие (может быть двойным: «Привет, друзья!»)
+        for _ in range(3):
+            stripped = _GREETING_RE.sub("", s).strip()
+            if stripped == s:
+                break
+            s = stripped
+        if len(s) < 5:
+            continue
+        # b) вводные префиксы — до резки по концу предложения
+        s = _strip_title_prefixes(s).strip()
+        if len(s) < 5:
+            continue
+        # c) первый конец предложения
+        m = _SENT_END_RE.search(s)
+        if m and m.start() > 0:
+            s = s[:m.start()].rstrip(" ,;:-|") or s
+        # d) хвост условий: «…, от 5000 usd» / «…. €70-90k»
+        m = _COND_TAIL_RE.search(s)
+        if m and m.start() > 0:
+            s = s[:m.start()].rstrip(" ,;:-|") or s
+        s = s.strip()
+        if not s:
+            continue
+        if len(s) > 90:
+            cut = s[:90]
+            sp = cut.rfind(" ")
+            if sp > 0:
+                cut = cut[:sp]
+            s = cut.rstrip(" ,;:-|") + "…"
+        return s
+    return ""
 
 
 def parse_vacancy_text(
@@ -302,11 +385,16 @@ def parse_vacancy_text(
                     break
 
     # 2б) заголовок из первой содержательной строки (счётчики канала пропускаем)
+    # v1.8 T1: строка-приветствие или строка-вводная тоже пропускаем —
+    # иначе заголовком становится «Привет!» из первой строки
     if not title and desc_lines:
         for i, ln in enumerate(desc_lines):
             if not ln.strip():
                 continue
             if is_counter_line(ln):
+                desc_lines[i] = ""
+                continue
+            if _intro_only_line(ln):
                 desc_lines[i] = ""
                 continue
             if _is_header_like(ln):
@@ -327,6 +415,11 @@ def parse_vacancy_text(
 
     if not title:
         title = _fallback_title(lines) or "Вакансия"
+        if not company:
+            # v1.8 T1: «Должность at Компания» — компания из fallback-заголовка
+            t, c = _split_title_company(title)
+            if c:
+                title, company = t or title, c
 
     grade = detect_grade(body, title)
     employment = ""
