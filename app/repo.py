@@ -460,6 +460,28 @@ async def digest_due_candidates(s, mode: str) -> list[CandidateProfile]:
     return out
 
 
+async def digest_due_user_ids(s, mode: str) -> list[int]:
+    """v1.7 T4: лёгкий вариант digest_due_candidates — только user_id.
+
+    run_digests использует от результата ровно одно поле (user_id), а
+    старая выборка грузила целые ORM-профили (about до 4000 символов)
+    всех подписчиков режима. Здесь те же условия (active, не blocked/
+    banned, frequency == mode), но окно last_digest_at фильтруется в SQL,
+    а не в Python. Старую функцию оставляем — её используют тесты.
+    """
+    period = timedelta(hours=20) if mode == "daily" else timedelta(days=6)
+    q = (
+        select(CandidateProfile.user_id)
+        .join(User, User.id == CandidateProfile.user_id)
+        .where(CandidateProfile.active.is_(True), User.blocked.is_(False),
+               User.banned.is_(False),
+               CandidateProfile.frequency == mode,
+               or_(CandidateProfile.last_digest_at.is_(None),
+                   CandidateProfile.last_digest_at <= utcnow() - period))
+    )
+    return list(await s.scalars(q))
+
+
 # ---------------------------------------------------------------- рекрутеры
 
 

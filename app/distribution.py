@@ -369,7 +369,9 @@ async def run_digests(ctx: Ctx, *, weekly: bool = True) -> dict[str, int]:
     for mode, window in modes:
         header = DIGEST_HEADER[mode]
         async with ctx.sessions() as s:
-            due = [c.user_id for c in await repo.digest_due_candidates(s, mode)]
+            # v1.7 T4: лёгкая выборка — только user_id (профили с about
+            # до 4000 символов не грузятся), окно периода фильтруется в SQL
+            due = await repo.digest_due_user_ids(s, mode)
         for uid in due:
             await _run_one_digest(ctx, mode, header, window, uid, report)
     return report
