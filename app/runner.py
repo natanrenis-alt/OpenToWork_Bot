@@ -468,7 +468,14 @@ async def _alert_disabled_channels(ctx: Ctx, s) -> None:
 async def _notify_expiring_vacancies(ctx: Ctx, s) -> None:
     """C1: авторам approved-вакансий, до TTL-удаления которых осталось
     ≤ VACANCY_EXPIRY_WARN_DAYS дней — уведомление с кнопкой «Продлить»
-    (если продления остались). Один раз на вакансию: KV exp_warn:<id>."""
+    (если продления остались). Один раз на вакансию: KV exp_warn:<id>.
+
+    v1.8 T7: флаг exp_warn ставится ПОСЛЕ успешной отправки. Раньше он
+    писался до send_message, и при временной ошибке (сеть, flood) автор
+    больше никогда не получал напоминание. Теперь: успех → флаг;
+    TelegramForbiddenError → флаг (повторять бесполезно) + mark_blocked;
+    любая другая ошибка → без флага, напоминание повторится на следующем
+    суточном проходе."""
     from app.keyboards import _kb, cb
 
     vacs = await repo.expiring_recruiter_vacancies(
@@ -477,7 +484,6 @@ async def _notify_expiring_vacancies(ctx: Ctx, s) -> None:
         key = f"exp_warn:{v.id}"
         if await repo.kv_get(s, key):
             continue
-        await repo.kv_set(s, key, "1")
         kb = None
         if (v.extensions or 0) < ctx.cfg.vacancy_max_extensions:
             kb = _kb([[cb("🔄 Продлить", f"ext:{v.id}")]])
@@ -488,8 +494,20 @@ async def _notify_expiring_vacancies(ctx: Ctx, s) -> None:
                     # html.quote: название вакансии — пользовательский ввод.
                     title=html.quote((v.title or "")[:80])),
                 reply_markup=kb, parse_mode="HTML")
+        except TelegramForbiddenError:
+            # автор заблокировал бота: доставить нельзя, повторять
+            # бессмысленно — флаг ставим и отмечаем пользователя blocked
+            await repo.kv_set(s, key, "1")
+            await repo.mark_blocked(s, v.author_user_id)
+            log.info("Напоминание об истечении: автор %s недоступен "
+                     "(Forbidden)", v.author_user_id)
         except Exception as e:  # noqa: BLE001 — уведомление не критично
+            # временная ошибка (сеть/flood): флаг НЕ ставим — повторим на
+            # следующем суточном проходе
             log.debug("Уведомление об истечении не дошло: %s", e)
+            continue
+        else:
+            await repo.kv_set(s, key, "1")
     await s.commit()
 
 
