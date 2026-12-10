@@ -14,7 +14,7 @@ from .parsing import (
     MENTION_BLOCKLIST, MENTION_RE, TELEGRAM_LINK_RE,
     TG_RESOLVE_RE, TG_SERVICE_PATHS, TG_USER_RE, TGContact, ParsedVacancy,
     detect_grade, detect_work_format, is_bot_username, is_counter_line,
-    list_items_after, parse_salary,
+    list_items_after, parse_salary, _GENERIC_TAGS,
 )
 
 # ---------------------------------------------------------------- заголовок
@@ -75,17 +75,36 @@ _SKILLS: list[str] = [
 ]
 _SKILL_RE = {s: re.compile(rf"(?i)(?<![\w#+]){re.escape(s)}(?![\w#+])") for s in _SKILLS}
 _HASHTAG_RE = re.compile(r"(?<!\w)#([a-zA-Zа-яА-ЯёЁ][\w-]{1,30})")
+# v1.8 T3: неоднозначные короткие слова («go» в «we go beyond», «bi» в
+# «BI team») засчитываются навыками ТОЛЬКО из заголовка, строки-списка
+# стека или хэштега — не из произвольного текста поста
+_AMBIGUOUS_SKILLS = frozenset(
+    {"go", "express", "bi", "ml", "ton", "dao", "dex", "cex", "tron", "polygon"})
+# v1.8 T3: строка-список стека: «Стек: Go, PostgreSQL», «Stack: …»,
+# «Навыки: …», «Требования: …» — с эмодзи/маркером впереди (T2)
+_STACK_LINE_RE = re.compile(
+    r"(?i)" + _LABEL_LEAD +
+    r"(?:стек|stack|навыки|skills|технологии|tech|требования|requirements)\s*[::]")
 
 
 def _extract_skills(text: str, title: str) -> list[str]:
     found: list[tuple[int, str]] = []
+    # v1.8 T3: неоднозначные навыки ищем только в заголовке и строках стека
+    stack_text = "\n".join(
+        ln for ln in text.splitlines() if _STACK_LINE_RE.match(ln))
     for skill, rx in _SKILL_RE.items():
+        if skill in _AMBIGUOUS_SKILLS:
+            m = rx.search(title) or rx.search(stack_text)
+            if m:
+                found.append((m.start(), skill))
+            continue
         m = rx.search(title) or rx.search(text)
         if m:
             found.append((m.start(), skill))
     for m in _HASHTAG_RE.finditer(text):
         tag = m.group(1)
-        if len(tag) >= 3 and tag.lower() not in {"вакансия", "работа", "job", "hiring"}:
+        # v1.8 T3: стоп-лист хэштегов — общий _GENERIC_TAGS из parsing.py
+        if len(tag) >= 3 and tag.lower() not in _GENERIC_TAGS:
             found.append((m.start(), tag))
     found.sort(key=lambda p: p[0])
     out: list[str] = []

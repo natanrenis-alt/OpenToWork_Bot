@@ -396,6 +396,9 @@ _GENERIC_TAGS = frozenset((
     "remote", "удаленка", "удалёнка", "удаленно", "удалённо", "career", "careers",
     "срочно", "urgent", "urgently", "hot", "open", "opening", "fulltime",
     "full_time", "parttime", "part_time", "резюме", "cv",
+    # v1.8 T3: служебные хэштеги, не дающие навыков/ролей
+    "vacancy", "vacancies", "вакансии", "it", "itjobs", "hr", "jobsearch",
+    "работа_удаленно", "ищуработу", "нужнысотрудники",
 ))
 _COUNTER_HEAD_RE = re.compile(r"^\d+[\s.,:№|—–-]*(?=#\S)")
 _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-zа-яё])(?=[A-ZА-ЯЁ])")
