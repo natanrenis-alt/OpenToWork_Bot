@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import repo
 from app.config import Config, load_config
 from app.db import init_db, make_engine, make_session_factory
+from app.obs import alert_admin, traceback_tail
 from app.parsing import is_allowed_language
 from app.scam import SCAM_BLOCK_SCORE, scam_check
 from app.textparse import looks_like_vacancy, parse_vacancy_text
@@ -87,6 +88,9 @@ class Worker:
         self.channel_pause = channel_pause
         self._last_cleanup: datetime | None = None
         self._hirify: HirifyClient | None = None
+        # F4: бот для инцидент-алертов поднимается лениво при первом падении
+        # (обычный Bot — просто HTTP-клиент, с поллингом не конфликтует)
+        self._alert_bot = None
 
     async def start(self) -> None:
         await init_db(self.engine)
@@ -96,15 +100,34 @@ class Worker:
         while True:
             try:
                 await self.run_once()
-            except Exception:  # noqa: BLE001 — воркер не умирает от одного прохода
+            except Exception as e:  # noqa: BLE001 — воркер не умирает от прохода
                 log.exception("Проход воркера упал — продолжаю по расписанию")
+                await self._alert("воркер · run_once", tail=traceback_tail(e))
             await asyncio.sleep(self.cfg.worker_interval_min * 60)
 
     async def stop(self) -> None:
         await self.channels.close()
         if self._hirify:
             await self._hirify.close()
+        if self._alert_bot is not None:
+            await self._alert_bot.session.close()
         await self.engine.dispose()
+
+    async def _alert(self, category: str, detail: str = "",
+                     tail: str = "") -> None:
+        """F4: инцидент-алерт админу (троттлинг — в obs.alert_admin).
+
+        Воркер сам не ловит исключения отправки: алерт не должен ронять
+        стадии. Токен предложки — тот же канал, которым бегут алерты бота."""
+        if self._alert_bot is None:
+            from aiogram import Bot
+            from aiogram.client.default import DefaultBotProperties
+
+            self._alert_bot = Bot(
+                self.cfg.admin_bot_token,
+                default=DefaultBotProperties(parse_mode="HTML"))
+        await alert_admin(self._alert_bot, self.cfg.admin_chat_id,
+                          category, detail=detail, tail=tail)
 
     async def _write_heartbeat(self, stats: dict[str, int]) -> None:
         """C3: пульс воркера — KV worker_heartbeat + worker_last_stats."""
@@ -145,9 +168,13 @@ class Worker:
                         stage_key = "channels" if name == "channels_pass" else "hirify"
                         stats[stage_key] += int(res[0] or 0)
                         stats["skipped"] += int(res[1] or 0)
-                except Exception:  # noqa: BLE001 — стадия не тянет за собой остальные
+                except Exception as e:  # noqa: BLE001 — стадия не тянет остальные
                     log.exception("Стадия %s упала — остальные идут как обычно", name)
                     await s.rollback()
+                    # F4: админ узнаёт о падении стадии сразу, а не из логов
+                    await self._alert(
+                        f"воркер · {name}",
+                        tail=traceback_tail(e))
         await self._write_heartbeat(stats)
         return stats
 

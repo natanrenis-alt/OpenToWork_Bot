@@ -518,6 +518,14 @@ ALERT_BROADCAST_INTERRUPTED = (
     "⚠️ Рассылка #{bid} прервана рестартом — запустите заново, если нужно."
 )
 
+# --- алерты об инцидентах (F4) ---
+ALERT_INCIDENT = (
+    "🚨 <b>Инцидент: {category}</b>\n\n{detail}{suppressed}{tail}"
+)
+ALERT_INCIDENT_SUPPRESSED = (
+    "\n(+{n} похожих с прошлого алерта — детали в логах)"
+)
+
 # --- контакты (B3) ---
 CONTACT_INVALID = (
     "Не похоже на Telegram-контакт. Пришлите @username или ссылку t.me/..."

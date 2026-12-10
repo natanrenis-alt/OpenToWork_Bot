@@ -121,11 +121,15 @@ def build_dispatcher(ctx: Ctx, gate: Gate, storage=None) -> Dispatcher:
     return dp
 
 
-async def errors_handler(event: ErrorEvent) -> bool:
+async def errors_handler(event: ErrorEvent, ctx: Ctx) -> bool:
     """Глобальный хвост: лог исключения + вежливый ответ пользователю.
 
     «message is not modified» — штатный ответ повторного эдита, игнорируем
     без лога и без алерта.
+
+    F4: об инциденте узнаёт админ, а не только логи — троттлированный
+    алерт в админ-чат (obs.alert_admin: не чаще раза в 10 минут, хвост
+    трейсбека прикладывается). Алерт не роняет сам обработчик ошибок.
     """
     exception = event.exception
     if isinstance(exception, TelegramBadRequest) and \
@@ -133,6 +137,15 @@ async def errors_handler(event: ErrorEvent) -> bool:
         return True
     log.exception("Необработанная ошибка апдейта")
     update = event.update
+    try:
+        from app import obs
+
+        await obs.alert_admin(
+            ctx.admin_bot, ctx.cfg.admin_chat_id, "бот",
+            detail=_update_brief(update),
+            tail=obs.traceback_tail(exception))
+    except Exception:  # noqa: BLE001 — алерт не должен ронять error-хвост
+        pass
     if not isinstance(update, Update):
         return True
     try:
@@ -143,6 +156,18 @@ async def errors_handler(event: ErrorEvent) -> bool:
     except Exception:  # noqa: BLE001 — чат мог закрыться, не роняем обработчик
         pass
     return True
+
+
+def _update_brief(update) -> str:
+    """Кратко об апдейте для алерта: тип события и юзер."""
+    uid: int | None = None
+    obj = update.message or update.callback_query or update.my_chat_member \
+        if isinstance(update, Update) else None
+    if obj is not None:
+        uid = getattr(getattr(obj, "from_user", None), "id", None)
+    kind = getattr(update, "event_type", "?") if isinstance(update, Update) \
+        else "?"
+    return f"{kind} от {uid}" if uid else str(kind)
 
 
 # Роутеры модульные; при повторной сборке диспетчера (тесты) их надо

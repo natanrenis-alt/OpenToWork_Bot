@@ -249,7 +249,7 @@ class TestGlobalErrorHandler:
         await feed(env, upd(1, message=msg("/vacancies", 42)))
         assert texts.ERROR_HINT in tgmock.sent_texts(env.main_bot)
 
-    async def test_not_modified_ignored_silently(self, caplog):
+    async def test_not_modified_ignored_silently(self, caplog, env):
         import logging
 
         from aiogram.exceptions import TelegramBadRequest
@@ -259,14 +259,20 @@ class TestGlobalErrorHandler:
             message="Bad Request: message is not modified")
         with caplog.at_level(logging.ERROR):
             result = await errors_handler(
-                ErrorEvent(update=Update(update_id=1), exception=exc))
+                ErrorEvent(update=Update(update_id=1), exception=exc),
+                env.ctx)
         assert result is True
         assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
-    async def test_other_errors_logged(self, caplog):
+    async def test_other_errors_logged(self, caplog, env):
         import logging
+        from app import obs
+
+        obs.reset_throttle()
         with caplog.at_level(logging.ERROR):
             await errors_handler(
-                ErrorEvent(update=Update(update_id=1), exception=RuntimeError("boom")))
+                ErrorEvent(update=Update(update_id=1),
+                           exception=RuntimeError("boom")),
+                env.ctx)
         assert any("Необработанная ошибка" in r.getMessage()
                    for r in caplog.records)
