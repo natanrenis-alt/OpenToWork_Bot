@@ -1535,6 +1535,7 @@ async def admin_stats(s) -> dict:
     # C3: пульс воркера — когда последний проход и сколько вставил вакансий
     worker_min_ago: int | None = None
     worker_inserted = 0
+    worker_errors = 0
     hb_raw = await kv_get(s, "worker_heartbeat")
     if hb_raw:
         try:
@@ -1551,8 +1552,12 @@ async def admin_stats(s) -> dict:
             parsed_stats = json.loads(stats_raw)
             worker_inserted = (int(parsed_stats.get("channels", 0))
                                + int(parsed_stats.get("hirify", 0)))
+            # v1.7 T2: сколько «ядовитых» постов/карточек упало за последний
+            # проход; старые пульсы без ключа errors читаем как 0
+            worker_errors = int(parsed_stats.get("errors", 0) or 0)
         except (ValueError, TypeError):
             worker_inserted = 0
+            worker_errors = 0
 
     return {
         "users": await _count(User, User.blocked.is_(False)),
@@ -1585,4 +1590,5 @@ async def admin_stats(s) -> dict:
         "sent_by_via": sent_by_via,
         "worker_min_ago": worker_min_ago,
         "worker_inserted": worker_inserted,
+        "worker_errors": worker_errors,
     }

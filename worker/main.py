@@ -91,10 +91,19 @@ class Worker:
         # F4: бот для инцидент-алертов поднимается лениво при первом падении
         # (обычный Bot — просто HTTP-клиент, с поллингом не конфликтует)
         self._alert_bot = None
+        # v1.7 T2: счётчик «ядовитых» постов/карточек/каналов прохода —
+        # исключения больше не валит стадию, но должны быть видны в пульсе
+        # и админ-статистике; сбрасывается в начале каждого run_once
+        self._pass_errors = 0
+        # v1.7 T2: сколько проходов подряд карточка hirify падает с
+        # неожидаемым исключением; после 3 — надгробие (иначе «ядовитая»
+        # карточка повторяется каждые 15 минут вечно)
+        self._card_fails: dict[int, int] = {}
 
     async def start(self) -> None:
         await init_db(self.engine)
-        await self._write_heartbeat({"channels": 0, "hirify": 0, "skipped": 0})
+        await self._write_heartbeat(
+            {"channels": 0, "hirify": 0, "skipped": 0, "errors": 0})
         log.info("Воркер запущен: интервал %d мин, TTL вакансий %d дней",
                  self.cfg.worker_interval_min, self.cfg.vacancy_ttl_days)
         while True:
@@ -150,11 +159,17 @@ class Worker:
 
         C3: возвращает статистику прохода и пишет её в пульс (KV).
 
+        v1.7 T2: в статистике и пульсе появился ключ errors — сколько
+        «ядовитых» постов/карточек/каналов упало с исключением за проход
+        (сами исключения изолированы и проход не роняют; счётчик — чтобы
+        деградацию было видно в админ-статистике, а не только в логах).
+
         Замечание: channels_pass (E1) и hirify_pass (v1.4) сами коммитят
         по мере обработки (канал/карточка) — финальный commit здесь просто
         закрывает хвост.
         """
-        stats = {"channels": 0, "hirify": 0, "skipped": 0}
+        self._pass_errors = 0
+        stats = {"channels": 0, "hirify": 0, "skipped": 0, "errors": 0}
         stages: list[tuple[str, object]] = [("channels_pass", self.channels_pass)]
         if self.cfg.hirify_enabled and (self.cfg.hirify_cookie or self.cfg.hirify_password):
             stages.append(("hirify_pass", self.hirify_pass))
@@ -175,6 +190,7 @@ class Worker:
                     await self._alert(
                         f"воркер · {name}",
                         tail=traceback_tail(e))
+        stats["errors"] = self._pass_errors
         await self._write_heartbeat(stats)
         return stats
 
@@ -237,83 +253,111 @@ class Worker:
                 if self.channel_pause:
                     await asyncio.sleep(self.channel_pause)
                 continue
-            await repo.channel_ok(s, ch.name)
-            if is_first_read:
-                # v1.2: первое чтение — подписываемся «на будущее»: курсор в
-                # максимум страницы, старые посты в модерацию не тащим
-                # (раньше до 20 постов с каждого нового канала разом летели
-                # в предложку и заваливали её)
-                await repo.set_channel_cursor(s, ch.name,
-                                              max(p["id"] for p in posts))
-                await s.commit()
-                log.info("Канал %s: первый проход — курсор %d, "
-                         "без вставок", ch.name, max(p["id"] for p in posts))
-                if self.channel_pause:
-                    await asyncio.sleep(self.channel_pause)
-                continue
-            new_posts = [p for p in posts if p["id"] > (ch.last_post_id or 0)]
-            # F3: отредактированные старые посты (id ≤ курсора) — если автор
-            # переписал пост-вакансию на «закрыто», закрываем её в БД.
-            # t.me/s отдаёт текущее содержимое страницы, id не меняется.
-            pre_cursor = ch.last_post_id or 0
-            closed = 0
-            for post in posts:
-                if post["id"] > pre_cursor or not post_is_closed(post.get("text", "")):
-                    continue
-                if await repo.close_channel_vacancy(
-                        s, f"tg:{ch.name}/{post['id']}"):
-                    closed += 1
-            if closed:
-                log.info("Канал %s: правки постов — закрыто %d вакансии(й)",
-                         ch.name, closed)
             inserted = 0
-            skipped = 0
-            for post in new_posts:
-                created = _parse_iso(post.get("created_at", ""))
-                if created and created < fresh_border:
-                    skipped += 1  # старьё: окно свежести
+            # v1.7 T2: тело обработки канала ПОСЛЕ успешного fetch — в
+            # try/except: сбой (БД, парсинг) роняет только этот канал, а не
+            # весь проход; это НЕ нездоровье канала — channel_fail не зовём
+            # (посты попробуются снова), но админу алертим. Каналы после
+            # него (список по алфавиту) обрабатываются как обычно.
+            try:
+                await repo.channel_ok(s, ch.name)
+                if is_first_read:
+                    # v1.2: первое чтение — подписываемся «на будущее»: курсор в
+                    # максимум страницы, старые посты в модерацию не тащим
+                    # (раньше до 20 постов с каждого нового канала разом летели
+                    # в предложку и заваливали её)
+                    await repo.set_channel_cursor(s, ch.name,
+                                                  max(p["id"] for p in posts))
+                    await s.commit()
+                    log.info("Канал %s: первый проход — курсор %d, "
+                             "без вставок", ch.name, max(p["id"] for p in posts))
                     continue
-                if not looks_like_vacancy(post.get("text", "")):
-                    skipped += 1
-                    continue
-                if not is_allowed_language(post.get("text", ""),
-                                           self.cfg.vacancy_langs):
-                    skipped += 1
-                    continue
-                # v1.4: эвристический антискам — дропы/обнал, «предоплата»,
-                # «лёгкие деньги» и т.п. в модерацию не тащим; курсор
-                # канала всё равно двигается (как у остальных пропущенных)
-                verdict = scam_check(post.get("text", ""))
-                if self.cfg.scam_filter_enabled and verdict.score >= SCAM_BLOCK_SCORE:
-                    skipped += 1
-                    log.info("Скам-фильтр: пост %s/%s пропущен (%s)",
-                             ch.name, post["id"], ", ".join(verdict.reasons))
-                    continue
-                pv = parse_vacancy_text(
-                    post["text"],
-                    source=f"channel:{ch.name}",
-                    external_id=f"tg:{ch.name}/{post['id']}",
-                    posted_at_iso=post.get("created_at") or "",
-                    extra_blocklist=channel_names,
-                )
-                # v1.5: оригинал поста — без url «оригинал» в карточке
-                # модерации не появлялся никогда, а кандидат не мог
-                # проверить источник вакансии
-                pv.url = f"https://t.me/{ch.name}/{post['id']}"
-                if not pv.has_direct_contact:
-                    skipped += 1
-                    continue  # прямой контакт рекрутера — обязательное требование
-                if await repo.insert_parsed_vacancy(
-                        s, pv, ttl_days=self.cfg.vacancy_ttl_days,
-                        auto_approve=ch.auto_approve):
-                    inserted += 1
-                else:
-                    skipped += 1
-            inserted_total += inserted
-            skipped_total += skipped
-            if new_posts:
-                await repo.set_channel_cursor(s, ch.name, max(p["id"] for p in new_posts))
-            await s.commit()  # E1: каждый канал зафиксирован вместе с курсором
+                new_posts = [p for p in posts if p["id"] > (ch.last_post_id or 0)]
+                # F3: отредактированные старые посты (id ≤ курсора) — если автор
+                # переписал пост-вакансию на «закрыто», закрываем её в БД.
+                # t.me/s отдаёт текущее содержимое страницы, id не меняется.
+                pre_cursor = ch.last_post_id or 0
+                closed = 0
+                for post in posts:
+                    if post["id"] > pre_cursor or not post_is_closed(post.get("text", "")):
+                        continue
+                    if await repo.close_channel_vacancy(
+                            s, f"tg:{ch.name}/{post['id']}"):
+                        closed += 1
+                if closed:
+                    log.info("Канал %s: правки постов — закрыто %d вакансии(й)",
+                             ch.name, closed)
+                skipped = 0
+                for post in new_posts:
+                    # v1.7 T2: «ядовитый» пост (исключение в парсинге/БД)
+                    # валит только себя: savepoint не портит сессию, курсор
+                    # канала всё равно двигается, соседние посты и каналы
+                    # обрабатываются как обычно
+                    try:
+                        async with s.begin_nested():
+                            created = _parse_iso(post.get("created_at", ""))
+                            if created and created < fresh_border:
+                                skipped += 1  # старьё: окно свежести
+                                continue
+                            if not looks_like_vacancy(post.get("text", "")):
+                                skipped += 1
+                                continue
+                            if not is_allowed_language(post.get("text", ""),
+                                                       self.cfg.vacancy_langs):
+                                skipped += 1
+                                continue
+                            # v1.4: эвристический антискам — дропы/обнал,
+                            # «предоплата», «лёгкие деньги» и т.п. в модерацию
+                            # не тащим; курсор канала всё равно двигается
+                            # (как у остальных пропущенных)
+                            verdict = scam_check(post.get("text", ""))
+                            if self.cfg.scam_filter_enabled and verdict.score >= SCAM_BLOCK_SCORE:
+                                skipped += 1
+                                log.info("Скам-фильтр: пост %s/%s пропущен (%s)",
+                                         ch.name, post["id"],
+                                         ", ".join(verdict.reasons))
+                                continue
+                            pv = parse_vacancy_text(
+                                post["text"],
+                                source=f"channel:{ch.name}",
+                                external_id=f"tg:{ch.name}/{post['id']}",
+                                posted_at_iso=post.get("created_at") or "",
+                                extra_blocklist=channel_names,
+                            )
+                            # v1.5: оригинал поста — без url «оригинал» в карточке
+                            # модерации не появлялся никогда, а кандидат не мог
+                            # проверить источник вакансии
+                            pv.url = f"https://t.me/{ch.name}/{post['id']}"
+                            if not pv.has_direct_contact:
+                                skipped += 1
+                                continue  # прямой контакт рекрутера — обязательное требование
+                            if await repo.insert_parsed_vacancy(
+                                    s, pv, ttl_days=self.cfg.vacancy_ttl_days,
+                                    auto_approve=ch.auto_approve):
+                                inserted += 1
+                            else:
+                                skipped += 1
+                    except Exception:  # noqa: BLE001 — пост не тянет канал (v1.7 T2)
+                        log.exception("Канал %s: пост %s не обработан — пропускаю",
+                                      ch.name, post.get("id"))
+                        self._pass_errors += 1
+                        skipped += 1
+                        continue
+                inserted_total += inserted
+                skipped_total += skipped
+                if new_posts:
+                    await repo.set_channel_cursor(s, ch.name, max(p["id"] for p in new_posts))
+                await s.commit()  # E1: каждый канал зафиксирован вместе с курсором
+            except Exception as e:  # noqa: BLE001 — канал не тянет проход (v1.7 T2)
+                # сбой обработки канала (БД и т.п.) — это не нездоровье
+                # канала: channel_fail НЕ вызываем, курсор не двигаем
+                # (посты попробуются снова), идём к следующему каналу
+                await s.rollback()
+                log.exception("Канал %s: обработка упала — канал пропущен", ch.name)
+                self._pass_errors += 1
+                await self._alert(f"воркер · канал {ch.name}",
+                                  tail=traceback_tail(e))
+                continue
             if inserted:
                 log.info("Канал %s: +%d вакансий в модерацию", ch.name, inserted)
             if self.channel_pause:
@@ -330,6 +374,12 @@ class Worker:
         контакты не дёргаются заново каждые 15 минут. Временные сбои
         (HirifyError, HirifySessionExpired, HirifyNoFreeContacts) надгробия
         не ставят: карточка будет попробована в следующем проходе.
+
+        v1.7 T2: и ЛЮБОЕ другое исключение (ValueError из resp.json(), ошибка
+        БД…) больше не валит весь проход — попытка карточки просто
+        заканчивается, счётчик неудач растёт, после 3 проходов подряд
+        «ядовитая» карточка получает надгробие; вставка — в savepoint,
+        чтобы ошибка БД не ломала сессию остальным карточкам.
 
         v1.4: коммит ПОСЛЕ КАЖДОЙ карточки (как E1 в каналах). Раньше весь
         проход шёл одной транзакцией с коммитом в конце — обрыв посередине
@@ -375,22 +425,32 @@ class Worker:
                     if not res.contacts:
                         # B6: карточка без бесплатных контактов — надгробие,
                         # чтобы не перезапрашивать её каждые 15 минут
-                        await repo.add_tombstone(
-                            s, f"hirify:{card.vacancy_id}")
+                        async with s.begin_nested():
+                            await repo.add_tombstone(
+                                s, f"hirify:{card.vacancy_id}")
                         skipped += 1
                     else:
                         pv = card_to_parsed(card, text, res.contacts)
-                        if await repo.insert_parsed_vacancy(
+                        # v1.7 T2: вставка в savepoint — ошибка БД (не
+                        # IntegrityError) откатывает только вставку и не
+                        # ломает сессию остальным карточкам
+                        async with s.begin_nested():
+                            inserted_ok = await repo.insert_parsed_vacancy(
                                 s, pv, ttl_days=self.cfg.vacancy_ttl_days,
-                                auto_approve=self.cfg.hirify_auto_approve):
+                                auto_approve=self.cfg.hirify_auto_approve)
+                        if inserted_ok:
                             inserted += 1
                         else:
                             # T2: дубликат по fingerprint/dedup_key — строки
                             # в БД нет, и без надгробия каждый проход снова
                             # дёргает fetch_detail + fetch_contacts
-                            await repo.add_tombstone(
-                                s, f"hirify:{card.vacancy_id}")
+                            async with s.begin_nested():
+                                await repo.add_tombstone(
+                                    s, f"hirify:{card.vacancy_id}")
                             skipped += 1
+                    # успех (вставка/надгробие/нет контактов) — счётчик
+                    # неудач этой карточки обнуляется (v1.7 T2)
+                    self._card_fails.pop(card.vacancy_id, None)
                     break
                 except HirifyNoFreeContacts:
                     log.warning("Hirify: бесплатные контакты исчерпаны — остаток пропускаю")
@@ -403,6 +463,20 @@ class Worker:
                     break  # перелогин не удался — до следующего прохода
                 except HirifyError as e:
                     log.warning("Hirify: вакансия %s пропущена: %s", card.slug, e)
+                    break
+                except Exception as e:  # noqa: BLE001 — карточка не валит проход (v1.7 T2)
+                    # неожидаемое (ValueError из resp.json(), ошибка БД):
+                    # проход жив, карточка будет попробована в следующем
+                    # проходе; после 3 неудач подряд — надгробие, чтобы не
+                    # повторять «ядовитую» карточку вечно
+                    fails = self._card_fails.get(card.vacancy_id, 0) + 1
+                    self._card_fails[card.vacancy_id] = fails
+                    self._pass_errors += 1
+                    log.warning("Hirify: карточка %s упала (%s) — неудача %d",
+                                card.slug, e, fails)
+                    if fails >= 3:
+                        await repo.add_tombstone(s, f"hirify:{card.vacancy_id}")
+                        skipped += 1
                     break
             if stop_pass:
                 break

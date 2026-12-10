@@ -78,8 +78,13 @@ def render_stats(stats: dict, short: bool = False) -> str:
     # C3: пульс воркера
     worker_min = stats.get("worker_min_ago")
     if worker_min is not None:
+        # v1.7 T2: сколько «ядовитых» постов/карточек упало за последний
+        # проход — видно в статистике, а не только в логах; 0/нет ключа
+        # (старые пульсы) — фрагмент не добавляется
+        errors = int(stats.get("worker_errors", 0) or 0)
+        err_part = f", ошибок: {errors}" if errors > 0 else ""
         lines.append(f"Воркер: последний проход {worker_min} мин назад, "
-                     f"+{stats.get('worker_inserted', 0)} вакансий")
+                     f"+{stats.get('worker_inserted', 0)} вакансий{err_part}")
     else:
         lines.append("Воркер: нет данных (ещё не выходил на связь)")
     return "\n".join(lines)

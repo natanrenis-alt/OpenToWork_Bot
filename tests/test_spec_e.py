@@ -5,7 +5,6 @@ last_ok_at, last_error, автоотключение на 96 неудачах, �
 сброс при включении); E3 — панель каналов с показателями; E4 —
 /add_channel принимает любые формы ссылки на канал.
 """
-import pytest
 
 from aiogram.methods import EditMessageText, SendMessage
 
@@ -79,8 +78,13 @@ class TestCommitPerChannel:
 
     async def test_crash_midway_keeps_earlier_channels(self, cfg, sessions,
                                                        monkeypatch):
-        """Жёсткий сценарий: исключение ВНУТРИ обработки канала — данные
+        """Жёсткий сценарий: исключение ВНУТРИ обработки поста — данные
         ранее обработанных каналов уже закоммичены (E1).
+
+        v1.7 T2: падение парсинга отдельного поста больше не валит
+        channels_pass целиком (осознанная смена поведения): «ядовитый»
+        пост изолирован savepoint'ом и пропускается, соседние каналы и
+        посты обрабатываются, курсор двигается.
 
         v1.2: каналы не на первом чтении (курсоры выставлены заранее),
         иначе первый проход поставил бы только курсоры и parse не вызвался
@@ -109,13 +113,16 @@ class TestCommitPerChannel:
 
         monkeypatch.setattr(wmain, "parse_vacancy_text", fake_parse)
         async with sessions() as s:
-            with pytest.raises(RuntimeError):
-                await worker.channels_pass(s)
-            await s.rollback()
-        # first_jobs успел закоммититься ДО падения на second_jobs
+            # раньше: pytest.raises(RuntimeError) — исключение поста
+            # роняло стадию; теперь изолировано (v1.7 T2)
+            inserted, skipped = await worker.channels_pass(s)
+            await s.commit()
+        assert calls == ["channel:first_jobs", "channel:second_jobs"]
         async with sessions() as s:
             first = await repo.get_channel(s, "first_jobs")
+            second = await repo.get_channel(s, "second_jobs")
             assert first.last_post_id == 5  # курсор зафиксирован
+            assert second.last_post_id == 7  # курсор двигается и мимо «ядовитого» поста (T2)
             from sqlalchemy import select
             from app.models import Vacancy
             vacs = (await s.scalars(

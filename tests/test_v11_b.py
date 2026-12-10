@@ -915,7 +915,8 @@ class TestHirifyCrashConsistency:
         w._ensure_hirify_logged_in = fake
         return w
 
-    async def test_crash_midway_keeps_processed_cards(self, cfg, sessions):
+    async def test_crash_midway_keeps_processed_cards(self, cfg, sessions,
+                                                      monkeypatch):
         from worker.hirify import Card, ContactsResult, TGContact
 
         ok = Card(vacancy_id=101, slug="ok-one", source="telegram",
@@ -944,11 +945,19 @@ class TestHirifyCrashConsistency:
         async def _client():
             return Fake()
 
+        async def _no_sleep(sec):
+            return None
+
+        # v1.7 T2: проход больше не падает — паузы «человеческого темпа»
+        # выполняются полностью; без мока тест спал бы 3 c на карточку
+        monkeypatch.setattr("worker.main.asyncio.sleep", _no_sleep)
         w = self._worker(cfg, _client)
         async with sessions() as s:
-            with pytest.raises(RuntimeError):
-                await w.hirify_pass(s)
-            await s.rollback()  # как сделал бы run_once, поймав исключение
+            # v1.7 T2: RuntimeError от fetch_detail больше не роняет проход
+            # (осознанная смена поведения): «упавшая» карточка копит счётчик
+            # неудач и пропускается, обработанные до неё зафиксированы
+            await w.hirify_pass(s)
+            await s.commit()
         async with sessions() as s:
             # карточка 101: вакансия вставлена и зафиксирована
             v = await s.scalar(select(Vacancy).where(
@@ -956,12 +965,14 @@ class TestHirifyCrashConsistency:
             assert v is not None
             # карточка 102: надгробие «контактов нет» зафиксировано
             assert await s.get(SeenExternalId, "hirify:102") is not None
-            # карточка 103: до неё не дошли — ни вакансии, ни надгробия
+            # карточка 103: упала с неожидаемым исключением — ни вакансии,
+            # ни надгробия (1 неудача < 3, будет повторена в след. проходе)
             assert await s.scalar(select(Vacancy).where(
                 Vacancy.external_id == "hirify:103")) is None
             assert await s.get(SeenExternalId, "hirify:103") is None
 
-    async def test_survivors_not_refetched_after_crash(self, cfg, sessions):
+    async def test_survivors_not_refetched_after_crash(self, cfg, sessions,
+                                                       monkeypatch):
         """После обрыва следующий проход не дёргает детали зафиксированных
         карточек (надгробие и вакансия уже видны) — бюджет контактов
         не сжигается повторно."""
@@ -991,11 +1002,16 @@ class TestHirifyCrashConsistency:
         async def _client():
             return Fake()
 
+        async def _no_sleep(sec):
+            return None
+
+        monkeypatch.setattr("worker.main.asyncio.sleep", _no_sleep)
         w = self._worker(cfg, _client)
         async with sessions() as s:
-            with pytest.raises(RuntimeError):
-                await w.hirify_pass(s)  # умер до вставки — карточка не тронута
-            await s.rollback()
+            # v1.7 T2: падение деталей больше не роняет проход — карточка
+            # просто не обработана (счётчик неудач 1, надгробия нет)
+            await w.hirify_pass(s)
+            await s.commit()
         async with sessions() as s:
             stats = await w.hirify_pass(s)
             await s.commit()
