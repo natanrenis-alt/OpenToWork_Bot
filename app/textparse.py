@@ -373,6 +373,61 @@ def _fallback_title(lines: list[str]) -> str:
     return ""
 
 
+# v2.0 T2: нормализация строки заголовка -------------------------------------
+# Приветствие — существующий _GREETING_RE из v1.8 T1 (см. выше): здесь
+# только хвосты «… в нашу команду / в отдел продаж / для X компании» —
+# это не должность: в вакансии они болтаются рядом с заголовком.
+_TAIL_TEAM_RE = re.compile(
+    r"(?i)\s+в\s+(?:нашу\s+|нашей\s+)?(?:команду|отдел|штат|компанию|проект)"
+    r"(?:\s+\S+){0,2}$")
+_TAIL_COMPANY_RE = re.compile(
+    r"(?i)\s+(?:в|для)\s+\S+(?:\s+\S+)?\s+компани[июя]$")
+
+
+def normalize_title_line(s: str) -> str:
+    r"""v2.0 T2: убрать из строки заголовка мусор до и после должности.
+
+    Порядок: (1) ведущие небуквенные/эмодзи `^[^\w#]+`; (2) ведущие хештеги,
+    если дальше есть слово `^(?:#\S+\s+)+(?=\S)`; (3) приветствие
+    (_GREETING_RE, ≤ 3 раз); (4) вводные префиксы (_strip_title_prefixes) —
+    шаги 1–4 повторяются до трёх раз до стабилизации; (5) хвосты
+    «в нашу команду…»/«для X компании» — не резать, если останется < 5
+    символов; (6) хвостовая пунктуация `!.,:;-|` и пробелы; (7) заглавная
+    для строчной кириллицы. Пусто или < 5 символов на выходе — поведение
+    как раньше (возвращается исходная строка).
+    """
+    original = s
+    s = (s or "").strip()
+    if not s:
+        return s
+    for _pass in range(3):
+        before = s
+        s = re.sub(r"^[^\w#]+", "", s)                 # (1)
+        s = re.sub(r"^(?:#\S+\s+)+(?=\S)", "", s)      # (2)
+        for _g in range(3):                            # (3)
+            stripped = _GREETING_RE.sub("", s, count=1)
+            if stripped == s:
+                break
+            s = stripped
+        s = _strip_title_prefixes(s).strip()            # (4)
+        if s == before:
+            break
+    for rx in (_TAIL_TEAM_RE, _TAIL_COMPANY_RE):       # (5)
+        m = rx.search(s)
+        if m is None:
+            continue
+        rest = s[:m.start()].rstrip()
+        if len(rest) >= 5:
+            s = rest
+    s = re.sub(r"[!.,:;|\-\s]+$", "", s)               # (6)
+    first = s[:1]                                      # (7)
+    if first and first.islower() and 0x0400 <= ord(first) <= 0x04FF:
+        s = first.upper() + s[1:]
+    if len(s.strip()) < 5:
+        return original  # пусто/<5 — как раньше, без нормализации
+    return s
+
+
 def parse_vacancy_text(
     text: str,
     *,
@@ -399,7 +454,8 @@ def parse_vacancy_text(
                 continue
             val = m.group(1).strip()[:60]
             if key == "title" and not title:
-                title = val
+                # v2.0 T2: нормализация значения метки на всех путях заголовка
+                title = normalize_title_line(val)
             elif key == "company" and not company:
                 company = val
             elif key == "location" and not location:
@@ -412,7 +468,9 @@ def parse_vacancy_text(
         first_raw = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
         m = _MD_TITLE_RE.match(first_raw)
         if m:
-            title = (m.group("b") or m.group("h") or "").strip()[:90]
+            # v2.0 T2: нормализация и на маркдаун-пути заголовка
+            title = normalize_title_line(
+                (m.group("b") or m.group("h") or "").strip())[:90]
             rest = (m.group("rest") or "").strip()
             for i, ln in enumerate(desc_lines):
                 if ln.strip():
@@ -434,7 +492,8 @@ def parse_vacancy_text(
                 continue
             if _is_header_like(ln):
                 t, c = _split_title_company(ln)
-                title, company = t or title, c or company
+                # v2.0 T2: нормализация заголовка из первой содержательной строки
+                title, company = normalize_title_line(t) or title, c or company
                 desc_lines[i] = ""
                 if title.endswith(":"):
                     extra = list_items_after(desc_lines, i + 1)
@@ -449,12 +508,21 @@ def parse_vacancy_text(
             company = (m.group(1) or m.group(2) or "").strip().rstrip(",.")[:80]
 
     if not title:
-        title = _fallback_title(lines) or "Вакансия"
+        # v2.0 T2: нормализация и на fallback-пути; строка-источник
+        # заголовка обязана уходить из description (как на остальных путях)
+        title = normalize_title_line(_fallback_title(lines)) or "Вакансия"
         if not company:
             # v1.8 T1: «Должность at Компания» — компания из fallback-заголовка
             t, c = _split_title_company(title)
             if c:
                 title, company = t or title, c
+        src = next((ln for ln in lines
+                    if ln.strip() and not is_counter_line(ln)), "")
+        if src:
+            for i, ln in enumerate(desc_lines):
+                if ln.strip() and ln == src:
+                    desc_lines[i] = ""
+                    break
 
     grade = detect_grade(body, title)
     employment = ""
