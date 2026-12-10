@@ -53,6 +53,13 @@ class CandW(StatesGroup):
     levels_edit = State()
 
 
+class Find(StatesGroup):
+    """v1.7 T8: явный поиск вакансий по словам (/find). Состояние НЕ
+    сбрасывается после первой страницы — можно сразу вводить новый запрос."""
+
+    query = State()
+
+
 # ---------------------------------------------------------------- визард
 
 
@@ -410,6 +417,111 @@ async def vac_page(cb: CallbackQuery, ctx: Ctx, session):
     await cb.answer()
     await show_vacancies(cb.message, ctx, session, cb.from_user.id, offset,
                          anchor=anchor)
+
+
+# ---------------------------------------------------------------- поиск вакансий (/find, v1.7 T8)
+
+
+def _find_words(raw: str) -> list[str]:
+    """Слова запроса: lower, длина ≥ 2, максимум 5 (как в поиске анкет)."""
+    return [w for w in (raw or "").lower().split() if len(w) >= 2][:5]
+
+
+@router.message(Command("find"))
+@router.callback_query(F.data == "find:start")
+async def find_start(event, state: FSMContext, ctx: Ctx, session):
+    """Явный поиск вакансий по словам: доступен кандидатам и админам.
+
+    Профиля кандидата нет и пользователь не админ — подсказка пройти
+    анкету (как у ленты): без анкеты поиск доступен только богу-режиму."""
+    m = event.message if isinstance(event, CallbackQuery) else event
+    if isinstance(event, CallbackQuery):
+        await event.answer()
+    cand = await repo.get_candidate(session, event.from_user.id)
+    if cand is None and not ctx.cfg.is_admin(event.from_user.id):
+        await m.answer(texts.ROLE_CHOICE, reply_markup=role_choice_kb())
+        return
+    await state.set_state(Find.query)
+    await m.answer(texts.FIND_PROMPT)
+
+
+@router.message(Find.query, TEXT)
+async def find_run(m: Message, state: FSMContext, ctx: Ctx, session):
+    """Запрос принят: слова нормализуются, исходная строка и anchor среза
+    сохраняются в FSM, показывается первая страница. Состояние НЕ
+    сбрасываем — можно сразу ввести другой запрос."""
+    words = _find_words(m.text or "")
+    if not words:
+        await m.answer(texts.FIND_TOO_SHORT)
+        return
+    await state.update_data(find_q=(m.text or "")[:100],
+                            anchor=int(time.time()))
+    await _show_find_page(m, ctx, session, state, m.from_user.id, 0)
+
+
+@router.message(Find.query)
+async def find_query_invalid(m: Message):
+    await m.answer(texts.NEED_TEXT)
+
+
+async def _show_find_page(m: Message, ctx: Ctx, session, state: FSMContext,
+                          user_id: int, offset: int = 0,
+                          anchor: int | None = None):
+    """Страница результатов /find: карточки + add_sent(..., "browse") для
+    ещё не отправленных (как в ленте), пагинация со стабильным anchor
+    (T5): страницы одного запроса листают один срез выдачи."""
+    data = await state.get_data()
+    raw = data.get("find_q", "")
+    if not raw:
+        await m.answer(texts.FIND_EXPIRED)
+        return
+    if anchor is None:
+        anchor = data.get("anchor") or int(time.time())
+    words = _find_words(raw)
+    if not words:
+        await m.answer(texts.FIND_TOO_SHORT)
+        return
+    # наивный UTC — единый паттерн времени проекта (models.utcnow)
+    until = datetime.fromtimestamp(anchor, tz=timezone.utc).replace(tzinfo=None)
+    vacs, total = await repo.search_vacancies(
+        session, words, ttl_days=ctx.cfg.vacancy_ttl_days,
+        limit=ctx.cfg.browse_page_size, offset=offset, until=until)
+    if not vacs and offset == 0:
+        await m.answer(texts.FIND_EMPTY)
+        return
+    seen = await repo.sent_ids(session, user_id, [v.id for v in vacs])
+    for v in vacs:
+        await send_vacancy_card(ctx.bot, session, user_id, v, user_id)
+        if v.id not in seen:
+            await repo.add_sent(session, user_id, v.id, "browse")
+        await asyncio.sleep(ctx.cfg.send_delay)
+    if offset + ctx.cfg.browse_page_size < total:
+        await m.answer(
+            f"Найдено вакансий: {total}",
+            reply_markup=pager_kb("fnd", offset, ctx.cfg.browse_page_size,
+                                  total, suffix=f":{anchor}"))
+    elif offset:
+        await m.answer(f"Найдено вакансий: {total} — это всё. /find — новый поиск.")
+
+
+@router.callback_query(F.data.startswith("fnd:"))
+async def fnd_page(cb: CallbackQuery, ctx: Ctx, session, state: FSMContext):
+    """Пагинация /find: fnd:<offset>:<anchor>. Запрос берётся из FSM;
+    его нет (сброшен /start или новым диалогом) — алерт «введите заново»."""
+    parts = cb.data.split(":")
+    try:
+        offset = int(parts[1])
+        anchor = int(parts[2])
+    except (IndexError, ValueError):
+        await cb.answer()
+        return
+    data = await state.get_data()
+    if not data.get("find_q"):
+        await cb.answer(texts.FIND_EXPIRED, show_alert=True)
+        return
+    await cb.answer()
+    await _show_find_page(cb.message, ctx, session, state, cb.from_user.id,
+                          offset, anchor=anchor)
 
 
 # ---------------------------------------------------------------- дайджест

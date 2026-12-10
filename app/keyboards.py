@@ -274,6 +274,8 @@ def main_menu_kb(has_cand: bool, has_rec: bool, is_admin: bool = False) -> Inlin
     rows = []
     if has_cand:
         rows.append([cb("🔎 Вакансии за неделю", "vac:0")])
+        # v1.7 T8: явный поиск вакансий по словам — под лентой
+        rows.append([cb("🔍 Поиск вакансий", "find:start")])
     if has_rec:
         rows.append([cb("📋 Разместить вакансию", "post:start"),
                      cb("🔎 Поиск кандидатов", "search:start")])

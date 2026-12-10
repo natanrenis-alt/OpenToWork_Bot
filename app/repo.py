@@ -996,6 +996,50 @@ async def digest_vacancies(s, cand: CandidateProfile, since: datetime,
         limit=limit, offset=offset)
 
 
+# v1.7 T8: потолок выдачи явного поиска вакансий — как у поиска кандидатов
+SEARCH_VACANCIES_MAX = 100
+
+
+async def search_vacancies(s, words: list[str], *, ttl_days: int,
+                           limit: int, offset: int,
+                           until: datetime | None) -> tuple[list[Vacancy], int]:
+    """v1.7 T8: явный поиск вакансий по словам (/find).
+
+    Слова ищутся в title/company/description (lower LIKE, каждое слово —
+    во всех трёх полях через OR; % и _ экранируются ровно как в
+    _search_ids_stmt). Условия: approved, свежесть по posted_at (TTL),
+    approved_at <= until (стабильный срез страницы — как anchor ленты T5).
+    Профиль кандидата НЕ учитывается — это явный запрос. Сортировка
+    approved_at DESC, id DESC. Возвращает (страница, всего); total
+    ограничен потолком SEARCH_VACANCIES_MAX, offset+limit за потолок не
+    выходят (пустая страница вместо выхода за границу)."""
+    q = select(Vacancy).where(
+        Vacancy.status == "approved",
+        Vacancy.posted_at >= utcnow() - timedelta(days=ttl_days))
+    if until is not None:
+        q = q.where(Vacancy.approved_at <= until)
+    for w in words:
+        # B9: % и _ — служебные символы LIKE, экранируем (как в поиске анкет)
+        esc = w.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like = f"%{esc}%"
+        q = q.where(
+            func.lower(Vacancy.title).like(like, escape="\\")
+            | func.lower(Vacancy.company).like(like, escape="\\")
+            | func.lower(Vacancy.description).like(like, escape="\\"))
+    total = int(await s.scalar(
+        select(func.count()).select_from(q.subquery())) or 0)
+    total = min(total, SEARCH_VACANCIES_MAX)
+    # offset+limit не выходят за потолок выдачи
+    offset = max(0, min(offset, SEARCH_VACANCIES_MAX))
+    page_limit = max(0, min(limit, SEARCH_VACANCIES_MAX - offset))
+    if page_limit == 0:
+        return [], total
+    rows = list(await s.scalars(
+        q.order_by(Vacancy.approved_at.desc(), Vacancy.id.desc())
+        .offset(offset).limit(page_limit)))
+    return rows, total
+
+
 # T4: у asyncpg предел 32767 параметров на запрос — длинный IN(...) после
 # долгого простоя воркера падает. Четыре DELETE режем на куски по 1000 id
 _IN_CHUNK = 1000
