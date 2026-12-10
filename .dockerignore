@@ -1,0 +1,13 @@
+.git
+.github
+tests
+data
+.env
+.env.*
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+*.db
+*.sqlite3
+README.md
