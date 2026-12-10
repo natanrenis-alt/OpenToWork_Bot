@@ -629,9 +629,13 @@ async def main() -> None:
     await gate.self_check(bot)
 
     # проба пера: если админ не нажал /start у предложки, карточки модерации
-    # не дойдут — предупредить сразу, а не ждать пяти неудач насоса
+    # не дойдут — предупредить сразу, а не ждать пяти неудач насоса.
+    # v1.9 T7: вместо сообщения — chat action: каждый рестарт сервиса больше
+    # не спамит админ-чат, а доступность чата проверяется так же (Forbidden/
+    # «chat not found» ловятся теми же ветками)
     try:
-        await admin_bot.send_message(cfg.admin_chat_id, "✅ Предложка запущена")
+        await admin_bot.send_chat_action(cfg.admin_chat_id, "typing")
+        log.info("Предложка доступна")
     except TelegramForbiddenError:
         log.error("Админ-чат %s недоступен для предложки: нужно нажать /start "
                   "у @%s, иначе карточки модерации не будут доставляться",
