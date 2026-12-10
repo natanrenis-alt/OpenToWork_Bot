@@ -32,6 +32,7 @@ from aiogram.exceptions import (
     TelegramForbiddenError,
     TelegramUnauthorizedError,
 )
+from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import ErrorEvent, Update
 from sqlalchemy import select
 
@@ -89,8 +90,16 @@ def _log_admin_down() -> None:
 
 def build_dispatcher(ctx: Ctx, gate: Gate, storage=None) -> Dispatcher:
     """Диспетчер основного бота. FSM — в БД (DbStorage): незавершённые анкеты
-    переживают рестарт/деплой (тесты могут передать MemoryStorage)."""
-    dp = Dispatcher(storage=storage if storage is not None else DbStorage(ctx.sessions))
+    переживают рестарт/деплой (тесты могут передать MemoryStorage).
+
+    events_isolation: апдейты одного пользователя обрабатываются строго
+    по очереди. start_polling запускает каждый апдейт отдельной задачей,
+    и без изоляции два быстрых тапа одного человека шли параллельно —
+    два хендлера могли одновременно писать в одну FSM-анкету и в БД
+    (двойные вставки, перезапись шагов визарда)."""
+    dp = Dispatcher(
+        storage=storage if storage is not None else DbStorage(ctx.sessions),
+        events_isolation=SimpleEventIsolation())
     dp["ctx"] = ctx
     dp["gate"] = gate
     # T3: антифлуд — outer-мидлварь регистрируется ДО access_middleware:
@@ -150,8 +159,11 @@ def _detach_routers() -> None:
 def build_admin_dispatcher(ctx: Ctx) -> Dispatcher:
     """C4: FSM предложки — DbStorage (в БД): выбранные админом роли
     (mr_sel:*) переживают рестарт/деплой. MemoryStorage терял их. Ключи
-    DbStorage включают bot_id — коллизий с основным ботом нет."""
-    dp = Dispatcher(storage=DbStorage(ctx.sessions))
+    DbStorage включают bot_id — коллизий с основным ботом нет.
+    Изоляция апдейтов — как у основного бота: быстрые двойные тапы админа
+    («Одобрить» ×2) не должны выполняться параллельно."""
+    dp = Dispatcher(storage=DbStorage(ctx.sessions),
+                    events_isolation=SimpleEventIsolation())
     dp["ctx"] = ctx
     dp.include_router(adminbot_router)
     dp.errors.register(errors_handler)
