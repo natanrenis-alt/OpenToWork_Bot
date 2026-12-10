@@ -222,6 +222,13 @@ async def instant_delivery_tick(ctx: Ctx) -> int:
     вакансии идут от новых к старым, а отправка идёт по схеме «сначала
     бронь в sent_vacancies, потом карточка» — упавший коммит больше не
     даёт дублей. Возвращает число доставленных карточек.
+
+    v1.7 T1: гейт подписки проверяется ЛЕНИВО — не в цикле по кандидатам,
+    а внутри _deliver_instant_to_user и только когда у пользователя
+    реально есть что отправить. Раньше getChatMember дёргался для каждого
+    instant-кандидата каждый тик (тысячи вызовов в минуту на большой базе
+    и упор в лимиты Telegram); теперь кандидаты без подходящих/новых
+    вакансий гейт не трогают вовсе.
     """
     async with ctx.sessions() as s:
         since = utcnow() - timedelta(hours=INSTANT_WINDOW_HOURS)
@@ -245,8 +252,6 @@ async def instant_delivery_tick(ctx: Ctx) -> int:
             day_counts = await repo.instant_day_counts(
                 s, uids, utcnow() - timedelta(hours=24))
         for c in chunk:
-            if await gate_denies(ctx, c.user_id):
-                continue  # F2: отписался от канала/чата — карточки не шлём
             try:
                 sent = await _deliver_instant_to_user(
                     ctx, c, recent,
@@ -279,6 +284,11 @@ async def _deliver_instant_to_user(ctx: Ctx, cand: InstantCandidate,
     считается в _INSTANT_FAILS: после 3 подряд вакансия помечается
     via='failed' и больше не пробуется (битая разметка не блокирует
     остальные вакансии пользователя).
+
+    v1.7 T1: гейт подписки (F2) проверяется здесь — после того как стало
+    ясно, что пользователю ЕСТЬ что доставить (matched/todo непусты и
+    лимиты не всё съели). Отписавшийся по-прежнему не получает карточки,
+    но лишних getChatMember на каждом тике больше нет.
     """
     uid = cand.user_id
     matched = [v for v in recent if repo.candidate_matches(cand, v)]
@@ -287,6 +297,10 @@ async def _deliver_instant_to_user(ctx: Ctx, cand: InstantCandidate,
     todo = [v for v in matched if v.id not in already]
     day_left = max(0, ctx.cfg.instant_max_per_day - day_sent)
     todo = todo[:min(ctx.cfg.instant_max_per_tick, day_left)]
+    if not todo:
+        return 0
+    if await gate_denies(ctx, uid):
+        return 0  # F2: отписался от канала/чата — карточки не шлём
     sent = 0
     for v in todo:
         async with ctx.sessions() as s:
