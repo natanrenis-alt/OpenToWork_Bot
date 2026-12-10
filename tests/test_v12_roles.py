@@ -91,9 +91,10 @@ class TestCoverage:
 
     def test_desc_helps_partial_evidence(self):
         """Описание доводит до порога при частичном совпадении в навыках:
-        kotlin в навыках (+1) + android в описании (+2, кап) = порог."""
+        swift в навыках (+1) + android в описании (+2, кап) = порог.
+        (v1.8 T4: swift вместо kotlin — kotlin переехал в weak backend)"""
         assert "mobile" in tag_vacancy_roles(
-            "Разработчик", ["kotlin"], "проект на android")
+            "Разработчик", ["swift"], "проект на android")
 
 
 class TestRegression:

@@ -852,6 +852,31 @@ async def requeue_pending(s) -> int:
     return int(res.rowcount or 0)
 
 
+async def retag_empty_roles(s) -> tuple[int, int]:
+    """v1.8 T4: перетегировать вакансии pending/approved без ролей.
+
+    Для каждой вакансии со статусом pending/approved и пустыми roles
+    пересчитывает tag_vacancy_roles(title, skills, description) и пишет
+    результат. Возвращает (сколько получили роли, сколько всего было
+    без ролей). approved_at не меняет и доставку не запускает — роли
+    видны в карточке при следующем показе/рассылке.
+    """
+    rows = list(await s.scalars(
+        select(Vacancy).where(Vacancy.status.in_(("pending", "approved")))))
+    retagged = 0
+    total = 0
+    for v in rows:
+        if v.roles:
+            continue
+        total += 1
+        roles = tag_vacancy_roles(v.title, v.skills or [], v.description or "")
+        if roles:
+            v.roles = roles
+            retagged += 1
+    await s.flush()
+    return retagged, total
+
+
 async def mark_pushed(s, vacancy_ids: list[int]) -> None:
     if not vacancy_ids:
         return

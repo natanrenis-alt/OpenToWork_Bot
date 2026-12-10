@@ -267,19 +267,24 @@ class TestRoleTaggingV2:
 
     def test_weak_needs_combo(self):
         # seo/smm теперь strong у маркетинга (покрытие SEO-вакансий);
-        # слабый ключ в навыках сам тега не ставит — только с описанием
-        assert "mobile" not in tag_vacancy_roles("Специалист", ["kotlin"], "")
+        # слабый ключ в навыках сам тега не ставит — только с описанием.
+        # v1.8 T4: kotlin переехал из weak mobile в weak backend — комбо
+        # проверяем на swift (остался weak у mobile)
+        assert "mobile" not in tag_vacancy_roles("Специалист", ["swift"], "")
         assert "mobile" in tag_vacancy_roles(
-            "Специалист", ["kotlin"], "swift и android")
+            "Специалист", ["swift"], "swift и android")
+        assert "backend" in tag_vacancy_roles(
+            "Специалист", ["kotlin"], "бэкенд на sql")
 
     def test_desc_window_600(self):
         # описание учитывается только в первых 600 символах и само тег не
         # ставит: доводит до порога лишь частичное совпадение в навыках
+        # (v1.8 T4: swift вместо kotlin — kotlin больше не weak у mobile)
         inside = "android " + "x" * 580
-        assert "mobile" in tag_vacancy_roles("Разработчик", ["kotlin"], inside)
+        assert "mobile" in tag_vacancy_roles("Разработчик", ["swift"], inside)
         beyond = "x" * 600 + " android"
         assert "mobile" not in tag_vacancy_roles(
-            "Разработчик", ["kotlin"], beyond)
+            "Разработчик", ["swift"], beyond)
 
     def test_strong_desc_capped_never_tags(self):
         # сильный ключ в описании больше не ставит тег (раньше давал ровно

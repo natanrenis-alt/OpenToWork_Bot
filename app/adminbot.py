@@ -75,6 +75,22 @@ async def requeue_cmd(m: Message, ctx: Ctx):
     await m.answer(f"Возвращено в очередь: {n}")
 
 
+@router.message(Command("retag"))
+async def retag_cmd(m: Message, ctx: Ctx):
+    """v1.8 T4: перетегировать вакансии без ролей (обновлённый словарь).
+
+    Пересчитывает роли для pending/approved вакансий с пустыми roles;
+    approved_at и доставку не трогает.
+    """
+    if not _admin_only(ctx, m.from_user.id):
+        await m.answer("Только для администратора.")
+        return
+    async with ctx.sessions() as s:
+        n, total = await repo.retag_empty_roles(s)
+        await s.commit()
+    await m.answer(f"Перетегировано: {n} из {total} без ролей")
+
+
 async def _notify_recruiter(ctx: Ctx, v: Vacancy, approved: bool,
                             note: str = "") -> None:
     """Уведомление рекрутеру о решении модератора (C2.3): в основной бот.
