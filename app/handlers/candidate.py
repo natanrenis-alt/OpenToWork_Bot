@@ -187,7 +187,9 @@ async def w_cv(m: Message, state: FSMContext, ctx: Ctx):
         cv_file_id=doc.file_id,
         cv_file_name=(doc.file_name or "cv.pdf")[:250])
     await state.set_state(CandW.links)
-    await m.answer(texts.CAND_LINKS)
+    # v1.9 T1: текст обещает «Можно пропустить кнопкой ниже» — кнопка
+    # действительно показывается (раньше уходил только текст)
+    await m.answer(texts.CAND_LINKS, reply_markup=skip_kb("skip:cand_links"))
 
 
 @router.message(CandW.cv, TEXT_OR_SKIP)
@@ -195,7 +197,8 @@ async def w_cv_skip_msg(m: Message, state: FSMContext):
     """CV необязателен (B2.2): /skip пропускает шаг."""
     await state.update_data(cv_file_id="", cv_file_name="")
     await state.set_state(CandW.links)
-    await m.answer(texts.CAND_LINKS)
+    # v1.9 T1: кнопка «Пропустить» и здесь, и в skip_cv ниже
+    await m.answer(texts.CAND_LINKS, reply_markup=skip_kb("skip:cand_links"))
 
 
 @router.callback_query(CandW.cv, F.data == "skip:cand_cv")
@@ -204,7 +207,8 @@ async def skip_cv(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
     await state.update_data(cv_file_id="", cv_file_name="")
     await state.set_state(CandW.links)
-    await cb.message.answer(texts.CAND_LINKS)
+    await cb.message.answer(texts.CAND_LINKS,
+                            reply_markup=skip_kb("skip:cand_links"))
 
 
 @router.message(CandW.cv)
