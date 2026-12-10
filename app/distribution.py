@@ -10,7 +10,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
@@ -364,7 +365,45 @@ async def _deliver_instant_to_user(ctx: Ctx, cand: InstantCandidate,
         sent += 1
         day_sent += 1
         await asyncio.sleep(ctx.cfg.send_delay)
+    # v2.0 T5: дневной лимит достигнут и остались ещё подходящие — одна
+    # заметка в день (kv capnote:<uid>:<дата МСК>) со входом в ленту недели
+    remaining = sum(1 for v in matched if v.id not in already) - sent
+    if day_sent >= ctx.cfg.instant_max_per_day and remaining > 0:
+        await _maybe_cap_note(ctx, uid, day_sent, remaining)
     return sent
+
+
+# v2.0 T5: дата МСК в ключе заметки — как у дневных счётчиков поиска (D5)
+_MSK = ZoneInfo("Europe/Moscow")
+
+
+async def _maybe_cap_note(ctx: Ctx, uid: int, day_sent: int,
+                          remaining: int) -> None:
+    """v2.0 T5: одно сообщение в день о достигнутом дневном лимите.
+
+    Условия вызова проверены в _deliver_instant_to_user; здесь — троттлинг
+    по kv capnote:<uid>:<дата МСК>: отметились → в этот день больше не
+    пишем. Кнопка «Вакансии за неделю» — существующий callback_data
+    (vac:0, из главного меню) — новых не заводим. Ошибки отправки не
+    роняют тик — log.warning."""
+    from .keyboards import _kb, cb
+
+    key = f"capnote:{uid}:{datetime.now(_MSK).strftime('%Y-%m-%d')}"
+    async with ctx.sessions() as s:
+        if await repo.kv_get(s, key):
+            return
+        try:
+            await _send(
+                ctx.bot, uid,
+                texts.INSTANT_CAP_NOTICE.format(
+                    day_sent=day_sent, remaining=remaining),
+                _kb([[cb("🔎 Вакансии за неделю", "vac:0")]]),
+                silent=True)
+        except Exception as e:  # noqa: BLE001 — заметка не должна ронять тик
+            log.warning("v2.0 T5: заметка о лимите не дошла пользователю %s: %s",
+                        uid, e)
+        await repo.kv_set(s, key, "1")
+        await s.commit()
 
 
 # ---------------------------------------------------------------- дайджесты

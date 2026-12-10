@@ -384,7 +384,8 @@ async def run_scheduler_tick(ctx: Ctx, *,
                 s, ctx.cfg.vacancy_ttl_days, tombstone_days=ctx.cfg.tombstone_days)
             # A8: FSM-записи старше недели — мусор от брошенных анкет
             stale_fsm = await repo.delete_stale_fsm(s, days=7)
-            # v1.3: чистка kv — дневные счётчики, протухшие флаги
+            # v1.3: чистка kv — дневные счётчики (search:/rlike_n:, v2.0 T5:
+            # ещё и capnote:), протухшие флаги
             kv_removed = await repo.cleanup_kv(s)
             await s.commit()
             if removed or stale_fsm or kv_removed:

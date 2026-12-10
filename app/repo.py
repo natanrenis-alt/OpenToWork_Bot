@@ -1517,6 +1517,8 @@ async def cleanup_kv(s, today: str | None = None) -> int:
     TTL RLIKE_NOTIFY_TTL_DAYS; старые значения «1» — легаси, чистятся)
     и exp_warn:*/chan_alerted:* (вакансия/канал удалены — флаг больше
     не нужен) никогда не удалялись. today — дата МСК (для тестов).
+    v2.0 T5: к дневным счётчикам добавлен префикс capnote: (заметки о
+    дневном лимите мгновенной доставки, capnote:<uid>:<дата МСК>).
     """
     today = today or _msk_date()
     ttl_border = (datetime.strptime(today, "%Y-%m-%d")
@@ -1524,9 +1526,10 @@ async def cleanup_kv(s, today: str | None = None) -> int:
     rows = (await s.execute(select(KV.key, KV.value))).all()
     stale: list[str] = []
     for key, val in rows:
-        if key.startswith(("search:", "rlike_n:")):
+        if key.startswith(("search:", "rlike_n:", "capnote:")):
+            # v2.0 T5: capnote:<uid>:<дата> — как search:/rlike_n:, счётчик
+            # прошлого дня никогда больше не читается
             tail = key.rsplit(":", 1)[-1]
-            # счётчик прошлого дня никогда больше не читается
             if _is_iso_date(tail) and tail < today:
                 stale.append(key)
         elif key.startswith("paid:"):
