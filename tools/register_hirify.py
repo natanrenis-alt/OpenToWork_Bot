@@ -2,15 +2,25 @@
 
 Запускается на GitHub Actions (воркфлоу hirify_auth.yml): из песочницы
 разработки hirify.me недоступен, раннику Actions сеть открыта. Cookie и
-пароль НИКОГДА не попадают в логи — из скрипта уходят напрямую в секреты
-(HIRIFY_COOKIE / HIRIFY_EMAIL / HIRIFY_PASSWORD) через GitHub API.
+пароль НИКОГДА не попадают в логи — значения маскируются (::add-mask)
+до любого использования и уходят из скрипта напрямую в секреты
+(HIRIFY_COOKIE / HIRIFY_EMAIL / HIRIFY_PASSWORD) через GitHub API,
+а оттуда — переменными сервиса воркера на Railway (GraphQL variableUpsert).
+
+v1.8 T8: креды больше не пишутся в Actions Variables (открытый текст,
+виден всем с доступом к репозиторию и не маскируется в логах) —
+старые OTW_HIRIFY_* переменные удаляются best-effort в начале прогона.
+Без Railway-секретов скрипт пишет только GitHub Secrets и завершается
+кодом 1: значения нечем доставить воркеру.
 
 Порт tools/register_hirify.py из проекта А, проверка cookie — через REST
 POST /api/vacancies/{slug}/contacts: слаг telegram-источника берём из
 живого каталога, а не хардкодом.
 
 Запуск: python tools/register_hirify.py
-Секреты: PAT_TOKEN (+ опционально REG_EMAIL/REG_MAILTOKEN — ящик mail.tm).
+Секреты: PAT_TOKEN (+ опционально REG_EMAIL/REG_MAILTOKEN — ящик mail.tm;
+RAILWAY_API_TOKEN/RAILWAY_PROJECT_ID/RAILWAY_ENVIRONMENT_ID/
+RAILWAY_WORKER_SERVICE_ID — доставка переменных воркеру на Railway).
 """
 from __future__ import annotations
 
@@ -160,31 +170,92 @@ def set_gh_secret(name: str, value: str) -> None:
         print(f"  секрет {name}: HTTP {r.status}")
 
 
-def set_gh_variable(name: str, value: str) -> None:
-    """Репо-ПЕРЕМЕННАЯ (читается в UI: Settings → Secrets → Variables).
+def delete_gh_variable(name: str) -> None:
+    """v1.8 T8: best-effort удалить старую репо-переменную Actions.
 
-    Хозяин копирует отсюда значения в переменные воркера на Railway —
-    секреты GitHub нечитаемы, а аккаунт hirify одноразовый, риск низкий.
+    Креды больше не пишутся в Variables (открытый текст) — затираем
+    возможные старые значения OTW_HIRIFY_*. 404 (переменной нет) и
+    прочие ошибки не роняют регистрацию.
     """
-    token = os.environ["PAT_TOKEN"]
-    repo = os.environ["GITHUB_REPOSITORY"]
-    for http_method, url, label in (
-            ("PATCH", f"https://api.github.com/repos/{repo}/actions/variables/{name}", "обновлена"),
-            ("POST", f"https://api.github.com/repos/{repo}/actions/variables", "создана")):
-        req = urllib.request.Request(
-            url,
-            data=json.dumps({"name": name, "value": value}).encode(),
-            method=http_method,
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+    token = os.environ.get("PAT_TOKEN", "")
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    if not token or not repo:
+        print(f"  переменная {name}: PAT_TOKEN/GITHUB_REPOSITORY нет — пропуск")
+        return
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/actions/variables/{name}",
+        method="DELETE",
+        headers={"Authorization": f"Bearer {token}",
+                 "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(req) as r:
+            print(f"  старая переменная {name} удалена: HTTP {r.status}")
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            print(f"  переменная {name} не удалена (HTTP {e.code}) — не критично")
+    except Exception as e:  # noqa: BLE001 — чистка не должна ронять регистрацию
+        print(f"  переменная {name} не удалена ({e}) — не критично")
+
+
+# --------------------------------------------------------------------- railway
+
+# v1.8 T8: публичный GraphQL API Railway (docs.railway.com/integrations/
+# api/manage-variables): mutation variableUpsert($input:
+# VariableUpsertInput!) { variableUpsert(input: $input) }, где input —
+# {projectId, environmentId, serviceId, name, value}
+RAILWAY_GRAPHQL = "https://backboard.railway.com/graphql/v2"
+RAILWAY_ENV_KEYS = ("RAILWAY_API_TOKEN", "RAILWAY_PROJECT_ID",
+                    "RAILWAY_ENVIRONMENT_ID", "RAILWAY_WORKER_SERVICE_ID")
+
+
+def _railway_env() -> tuple[str, str, str, str] | None:
+    """Токен и идентификаторы Railway из env; None — чего-то не хватает."""
+    values = [os.environ.get(k, "").strip() for k in RAILWAY_ENV_KEYS]
+    if not all(values):
+        return None
+    return values[0], values[1], values[2], values[3]   # type: ignore[return-value]
+
+
+async def push_to_railway(name: str, value: str,
+                          client: httpx.AsyncClient | None = None) -> dict:
+    """v1.8 T8: записать переменную сервиса воркера на Railway.
+
+    GraphQL-мутация variableUpsert: Bearer-токен и идентификаторы
+    проекта/окружения/сервиса — из env (наличие проверяет вызывающий
+    код). Возвращает разобранный JSON-ответа Railway."""
+    token, project_id, environment_id, service_id = _railway_env() or (
+        "", "", "", "")
+    payload = {
+        "query": ("mutation variableUpsert($input: VariableUpsertInput!) "
+                  "{ variableUpsert(input: $input) }"),
+        "variables": {
+            "input": {
+                "projectId": project_id,
+                "environmentId": environment_id,
+                "serviceId": service_id,
+                "name": name,
+                "value": value,
+            },
+        },
+    }
+    own = client is None
+    if client is None:
+        client = httpx.AsyncClient(timeout=30.0)
+    try:
+        r = await client.post(
+            RAILWAY_GRAPHQL, json=payload,
+            headers={"Authorization": f"Bearer {token}",
                      "Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(req) as r:
-                print(f"  переменная {name}: {label}, HTTP {r.status}")
-                return
-        except urllib.error.HTTPError as e:
-            if e.code == 404 and http_method == "PATCH":
-                continue  # переменной ещё нет — создаём POST'ом
-            raise
+        r.raise_for_status()
+        body = r.json()
+        if body.get("errors"):
+            raise RuntimeError(
+                f"Railway variableUpsert({name}): {body['errors']}")
+        print(f"  Railway · переменная {name} сервиса воркера обновлена")
+        return body
+    finally:
+        if own:
+            await client.aclose()
 
 
 # --------------------------------------------------------------------- hirify
@@ -220,8 +291,17 @@ async def _verify_cookie(c: httpx.AsyncClient) -> bool:
 
 
 async def main() -> int:
+    # v1.8 T8: старые открытые переменные Actions затираем сразу —
+    # креды там больше не живут
+    delete_gh_variable("OTW_HIRIFY_COOKIE")
+    delete_gh_variable("OTW_HIRIFY_EMAIL")
+    delete_gh_variable("OTW_HIRIFY_PASSWORD")
+
     mail = TempMail()
     hirify_pass = _rand(18)
+    # v1.8 T8: маскируем значения до любого использования — GitHub
+    # вырежет их из логов даже при случайном выводе
+    print(f"::add-mask::{hirify_pass}")
 
     async with httpx.AsyncClient(
         headers={
@@ -245,6 +325,7 @@ async def main() -> int:
 
         section("1. ВРЕМЕННЫЙ ЯЩИК")
         await mail.ensure()
+        print(f"::add-mask::{mail.address}")   # v1.8 T8: маска в логах
 
         section("2. POST /auth/register/start")
         r = await c.post(f"{API}/auth/register/start", json={
@@ -280,22 +361,32 @@ async def main() -> int:
 
         cookie = "; ".join(f"{k}={v}" for k, v in c.cookies.items())
         print(f"  cookie: {len(cookie)} символов; ключи: {sorted(c.cookies.keys())}")
+        print(f"::add-mask::{cookie}")   # v1.8 T8: маска в логах
 
         section("5. ПРОВЕРКА: контакты доступны с этой cookie?")
         verdict_ok = await _verify_cookie(c)
         print(f"\nVERDICT_CONTACTS: "
               f"{'OK — бесплатные контакты работают' if verdict_ok else 'НЕ РАБОТАЮТ'}")
 
-        section("6. СЕКРЕТЫ И ПЕРЕМЕННЫЕ РЕПОЗИТОРИЯ")
+        section("6. СЕКРЕТЫ РЕПОЗИТОРИЯ")
         set_gh_secret("HIRIFY_COOKIE", cookie)
         set_gh_secret("HIRIFY_EMAIL", mail.address)
         set_gh_secret("HIRIFY_PASSWORD", hirify_pass)
-        # дублируем переменными — хозяин копирует их в Railway при деплое
-        set_gh_variable("OTW_HIRIFY_COOKIE", cookie)
-        set_gh_variable("OTW_HIRIFY_EMAIL", mail.address)
-        set_gh_variable("OTW_HIRIFY_PASSWORD", hirify_pass)
 
     await mail.delete()
+
+    # v1.8 T8: доставка кредов воркеру — переменными сервиса на Railway.
+    # Без токена/идентификаторов значения нечем доставить: секреты уже
+    # записаны, но выходим с ошибкой, чтобы хозяин заметил и задал их
+    if _railway_env() is None:
+        print("\nЗадайте секреты RAILWAY_API_TOKEN/RAILWAY_PROJECT_ID/"
+              "RAILWAY_ENVIRONMENT_ID/RAILWAY_WORKER_SERVICE_ID — иначе "
+              "значения нечем доставить воркеру")
+        return 1
+    async with httpx.AsyncClient(timeout=30.0) as c:
+        await push_to_railway("HIRIFY_COOKIE", cookie, client=c)
+        await push_to_railway("HIRIFY_EMAIL", mail.address, client=c)
+        await push_to_railway("HIRIFY_PASSWORD", hirify_pass, client=c)
     print("\nГОТОВО: воркер OpenToWork теперь ходит на hirify.me авторизованно.")
     return 0
 

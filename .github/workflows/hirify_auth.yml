@@ -2,12 +2,16 @@ name: hirify-auth
 
 # Регистрация аккаунта hirify.me (email-OTP) и запись сессии в секреты.
 # Запускается вручную ПОСЛЕ задания секретов PAT_TOKEN (+ REG_EMAIL/
-# REG_MAILTOKEN при необходимости). Воркер после этого получает
-# HIRIFY_EMAIL/HIRIFY_PASSWORD/HIRIFY_COOKIE автоматически.
+# REG_MAILTOKEN при необходимости). Значения идут в GitHub Secrets и
+# автоматически переменными сервиса воркера на Railway (v1.8 T8:
+# Actions Variables больше не используются — открытый текст).
 on:
   workflow_dispatch:
   schedule:
     - cron: "0 5 2 * *"   # ежемесячно 2-го числа: свежая регистрация
+
+permissions:
+  contents: read
 
 jobs:
   register:
@@ -20,9 +24,13 @@ jobs:
           python-version: "3.12"
       - name: Установка зависимостей
         run: pip install -r requirements.txt pynacl
-      - name: Регистрация аккаунта hirify.me + cookie в секреты
+      - name: Регистрация аккаунта hirify.me + cookie в секреты и Railway
         env:
           PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
           REG_EMAIL: ${{ secrets.REG_EMAIL }}
           REG_MAILTOKEN: ${{ secrets.REG_MAILTOKEN }}
+          RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+          RAILWAY_PROJECT_ID: ${{ secrets.RAILWAY_PROJECT_ID }}
+          RAILWAY_ENVIRONMENT_ID: ${{ secrets.RAILWAY_ENVIRONMENT_ID }}
+          RAILWAY_WORKER_SERVICE_ID: ${{ secrets.RAILWAY_WORKER_SERVICE_ID }}
         run: python tools/register_hirify.py
