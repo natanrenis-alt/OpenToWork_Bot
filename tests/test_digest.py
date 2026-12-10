@@ -1,6 +1,7 @@
 """P0-5: дайджесты без потерь — approved_at, NOT EXISTS до LIMIT, «Показать ещё»."""
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from dataclasses import replace
+from zoneinfo import ZoneInfo
 
 from aiogram.methods import SendMessage
 
@@ -144,38 +145,40 @@ class TestRunDigests:
 
 
 class TestSchedulerState:
-    async def test_tick_runs_when_due_and_persists_day(self, env):
-        cur_msk = (datetime.now(timezone.utc).hour + 3) % 24
-        env.ctx.cfg = replace(env.ctx.cfg, digest_hour_msk=cur_msk,
-                              send_delay=0)
+    """v2.0: детерминированное время тика. Раньше тесты считали «сегодня»
+    и текущий час по UTC, а состояние планировщика пишется по дате/часу
+    МСК: между 21:00 и 24:00 UTC даты расходятся, а «час позже текущего»
+    не существует в 23:xx. Теперь _msk_now подменяется на фиксированные
+    сутки 2026-06-15 (понедельник)."""
+
+    FIXED_DAY = "2026-06-15"
+    AT_1230 = datetime(2026, 6, 15, 12, 30, tzinfo=ZoneInfo("Europe/Moscow"))
+    AT_0830 = datetime(2026, 6, 15, 8, 30, tzinfo=ZoneInfo("Europe/Moscow"))
+
+    async def test_tick_runs_when_due_and_persists_day(self, env, monkeypatch):
+        monkeypatch.setattr("app.runner._msk_now", lambda: self.AT_1230)
+        env.ctx.cfg = replace(env.ctx.cfg, digest_hour_msk=12, send_delay=0)
         report = await run_scheduler_tick(env.ctx)
         assert report is not None  # дайджесты запущены
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         async with env.sessions() as s:
-            assert await repo.kv_get(s, "digest_last_day") == today
+            assert await repo.kv_get(s, "digest_last_day") == self.FIXED_DAY
         # второй тик в тот же день — no-op (рестарт не задваивает)
         assert await run_scheduler_tick(env.ctx) is None
 
-    async def test_missed_window_is_picked_up_later_same_day(self, env):
+    async def test_missed_window_is_picked_up_later_same_day(self, env,
+                                                            monkeypatch):
         """Бот лежал в 10:00 МСК и поднялся позже — дайджест всё равно уйдёт."""
-        cur_msk = (datetime.now(timezone.utc).hour + 3) % 24
-        if cur_msk == 0:
-            cur_msk = 1
-        env.ctx.cfg = replace(env.ctx.cfg, digest_hour_msk=cur_msk - 1,
-                              send_delay=0)
-        yesterday = (datetime.now(timezone.utc) - timedelta(days=1)
-                     ).strftime("%Y-%m-%d")
+        monkeypatch.setattr("app.runner._msk_now", lambda: self.AT_1230)
+        env.ctx.cfg = replace(env.ctx.cfg, digest_hour_msk=12, send_delay=0)
         async with env.sessions() as s:
-            await repo.kv_set(s, "digest_last_day", yesterday)
+            await repo.kv_set(s, "digest_last_day", "2026-06-14")
             await s.commit()
         report = await run_scheduler_tick(env.ctx)
         assert report is not None
 
-    async def test_tick_before_digest_hour_is_noop(self, env):
-        cur_msk = (datetime.now(timezone.utc).hour + 3) % 24
-        env.ctx.cfg = replace(env.ctx.cfg,
-                              digest_hour_msk=(cur_msk + 1) % 24,
-                              send_delay=0)
+    async def test_tick_before_digest_hour_is_noop(self, env, monkeypatch):
+        monkeypatch.setattr("app.runner._msk_now", lambda: self.AT_0830)
+        env.ctx.cfg = replace(env.ctx.cfg, digest_hour_msk=9, send_delay=0)
         assert await run_scheduler_tick(env.ctx) is None
 
     async def test_background_digests_do_not_block_tick(self, env, monkeypatch):

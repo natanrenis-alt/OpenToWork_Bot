@@ -45,7 +45,10 @@ from app.fsm_storage import DbStorage
 from app.gate import Gate
 from app.handlers.admin import router as admin_router
 from app.handlers.candidate import router as candidate_router
-from app.handlers.common import access_middleware, router as common_router
+from app.handlers.common import (
+    access_middleware, admin_stale_callback_middleware,
+    router as common_router, stale_callback_middleware,
+)
 from app.handlers.recruiter import router as recruiter_router
 from app.keyboards import moderation_kb
 from app.models import User, utcnow
@@ -115,6 +118,10 @@ def build_dispatcher(ctx: Ctx, gate: Gate, storage=None) -> Dispatcher:
     dp.include_router(admin_router)
     dp.include_router(recruiter_router)
     dp.include_router(candidate_router)
+    # v2.0 T1: устаревшие колбэки (InaccessibleMessage, 48 ч) — раньше
+    # access_middleware и любого хендлера; спека требует «после throttle,
+    # до access», но throttle-middleware в проекте нет — она первая.
+    dp.callback_query.outer_middleware(stale_callback_middleware)
     for observer in (dp.message, dp.callback_query):
         observer.outer_middleware(access_middleware)
     dp.errors.register(errors_handler)
@@ -191,6 +198,9 @@ def build_admin_dispatcher(ctx: Ctx) -> Dispatcher:
                     events_isolation=SimpleEventIsolation())
     dp["ctx"] = ctx
     dp.include_router(adminbot_router)
+    # v2.0 T1: первой внешней middleware на callback_query предложки —
+    # карточка старше 48 ч недоступна навсегда, меню не открываем
+    dp.callback_query.outer_middleware(admin_stale_callback_middleware)
     dp.errors.register(errors_handler)
     return dp
 

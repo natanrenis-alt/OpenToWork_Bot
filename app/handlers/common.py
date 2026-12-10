@@ -12,7 +12,9 @@ from aiogram import F, Router, html
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, ChatMemberUpdated, Message
+from aiogram.types import (
+    CallbackQuery, ChatMemberUpdated, InaccessibleMessage, Message,
+)
 
 from app import repo, texts
 from app.distribution import Ctx, send_candidate_card
@@ -200,6 +202,65 @@ async def access_middleware(handler, event, data):
                 raise
         finally:
             unbind_session(token)
+
+
+# v2.0 T1: устаревшие колбэки (сообщение старше 48 часов) ------------------
+
+
+def _is_stale_cb(event: CallbackQuery) -> bool:
+    """v2.0 T1: колбэк по сообщению, которое Telegram уже не отдаёт:
+    InaccessibleMessage (старше 48 ч) или сообщения нет вовсе. Редактировать
+    и отвечать на месте в нём нельзя — любые edit-хендлеры обречены."""
+    return event.message is None or isinstance(event.message, InaccessibleMessage)
+
+
+async def _answer_stale_cb(event: CallbackQuery) -> None:
+    """v2.0 T1: всплывающий алерт «сообщение устарело»; сбой не роняет апдейт."""
+    try:
+        await event.answer(texts.STALE_CALLBACK, show_alert=True)
+    except Exception as e:  # noqa: BLE001 — устаревший колбэк не должен падать
+        log.warning("v2.0 T1: алерт на устаревший колбэк не ушёл: %s", e)
+
+
+async def stale_callback_middleware(handler, event: CallbackQuery, data):
+    """v2.0 T1: внешний перехват устаревших колбэков основного бота.
+
+    Через 48 часов Telegram делает сообщение InaccessibleMessage: edit-кнопки
+    на нём падают, а хендлеры продолжают пробовать. Теперь: алерт «Это
+    сообщение устарело» + новое сообщение с меню (reply-клавиатура — та же
+    функция, что в show_main_menu); хендлер НЕ вызывается. Регламент
+    порядка: регистрируется на callback_query РАНЬШЕ access_middleware
+    (throttle-middleware в проекте нет) и отвечает до гейта/верификации —
+    устаревший колбэк не должен открывать сессию БД и гонять гейт."""
+    if _is_stale_cb(event):
+        await _answer_stale_cb(event)
+        bot = data.get("bot")
+        if bot is not None:
+            try:
+                await bot.send_message(
+                    event.from_user.id, texts.STALE_CALLBACK_MENU,
+                    reply_markup=menu_reply_kb(False))
+            except Exception as e:  # noqa: BLE001
+                log.warning("v2.0 T1: меню на устаревший колбэк не ушло: %s", e)
+        return  # без вызова обработчика
+    return await handler(event, data)
+
+
+async def admin_stale_callback_middleware(handler, event: CallbackQuery, data):
+    """v2.0 T1: вариант для бота предложки. Карточки модерации приходят
+    в чат предложки и недоступны навсегда: вместо меню — текст «дождитесь
+    следующей», без клавиатуры; хендлер не вызывается."""
+    if _is_stale_cb(event):
+        await _answer_stale_cb(event)
+        bot = data.get("bot")
+        if bot is not None:
+            try:
+                await bot.send_message(
+                    event.from_user.id, texts.STALE_CALLBACK_ADMIN)
+            except Exception as e:  # noqa: BLE001
+                log.warning("v2.0 T1: ответ предложки не ушёл: %s", e)
+        return  # без вызова обработчика
+    return await handler(event, data)
 
 
 @router.my_chat_member()
