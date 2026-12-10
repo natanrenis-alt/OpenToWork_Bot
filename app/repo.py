@@ -1188,6 +1188,71 @@ async def application_counts(s, vacancy_ids: list[int]) -> dict[int, int]:
     return {vid: int(cnt or 0) for vid, cnt in rows}
 
 
+# v1.8 T6: допустимые переходы статуса отклика — из new/viewed в
+# viewed/invited/declined; invited/declined терминальны
+_APP_STATUS_FROM = ("new", "viewed")
+_APP_STATUS_TO = ("viewed", "invited", "declined")
+
+
+async def set_application_status(s, vacancy_id: int, user_id: int,
+                                 status: str) -> bool:
+    """v1.8 T6: сменить статус отклика. True — переход применён.
+
+    Допустим только переход из new/viewed в viewed/invited/declined;
+    повторное решение (статус уже invited/declined) возвращает False.
+    Для invited/declined пишется decided_at.
+    """
+    app = await s.get(VacancyApplication, (user_id, vacancy_id))
+    if app is None:
+        return False
+    if app.status not in _APP_STATUS_FROM or status not in _APP_STATUS_TO:
+        return False
+    app.status = status
+    if status in ("invited", "declined"):
+        app.decided_at = utcnow()
+    return True
+
+
+async def vacancy_applications(s, vacancy_id: int, *, limit: int,
+                               offset: int
+                               ) -> tuple[list[CandidateProfile], dict[int, str], int]:
+    """v1.8 T6: кандидаты, откликнувшиеся на вакансию, и их статусы.
+
+    Тот же предикат видимости, что в visible_candidates (active +
+    searchable + не blocked/banned): скрывшийся кандидат не светится
+    рекрутеру. Сортировка по времени отклика (created_at DESC), total
+    считается с этим же предикатом. Возвращает (анкеты, {user_id:
+    статус}, всего)."""
+    vis = (CandidateProfile.active.is_(True),
+           CandidateProfile.searchable.is_(True),
+           User.blocked.is_(False), User.banned.is_(False))
+    rows = list(await s.scalars(
+        select(CandidateProfile)
+        .join(VacancyApplication, VacancyApplication.user_id
+              == CandidateProfile.user_id)
+        .join(User, User.id == CandidateProfile.user_id)
+        .where(VacancyApplication.vacancy_id == vacancy_id, *vis)
+        .order_by(VacancyApplication.created_at.desc())
+        .offset(max(0, offset)).limit(max(0, limit))))
+    # статусы берём вторым запросом по id страницы (первый JOIN вернул
+    # только анкеты; статус живёт в vacancy_applications)
+    statuses: dict[int, str] = {}
+    if rows:
+        st_rows = (await s.execute(
+            select(VacancyApplication.user_id, VacancyApplication.status)
+            .where(VacancyApplication.vacancy_id == vacancy_id,
+                   VacancyApplication.user_id.in_([c.user_id for c in rows]))
+        )).all()
+        statuses = {uid: st for uid, st in st_rows}
+    total = int(await s.scalar(
+        select(func.count()).select_from(VacancyApplication)
+        .join(CandidateProfile, CandidateProfile.user_id
+              == VacancyApplication.user_id)
+        .join(User, User.id == VacancyApplication.user_id)
+        .where(VacancyApplication.vacancy_id == vacancy_id, *vis)) or 0)
+    return rows, statuses, total
+
+
 # ---------------------------------------------------------------- лайки / репорты
 
 

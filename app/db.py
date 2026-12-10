@@ -128,6 +128,10 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
     # v1.4: фильтры подбора — формат работы и «только с зарплатой»
     ("candidate_profiles", "work_formats", "JSON NOT NULL DEFAULT '[]'"),
     ("candidate_profiles", "only_with_salary", "BOOLEAN NOT NULL DEFAULT FALSE"),
+    # v1.8 T6: статусы откликов — рекрутер решает по отклику кнопками
+    # (new|viewed|invited|declined); decided_at — момент решения
+    ("vacancy_applications", "status", "VARCHAR(16) NOT NULL DEFAULT 'new'"),
+    ("vacancy_applications", "decided_at", "TIMESTAMP"),
 )
 # Индексы: CREATE INDEX IF NOT EXISTS поддерживается обоими диалектами
 _MIGRATION_INDEXES: tuple[str, ...] = (

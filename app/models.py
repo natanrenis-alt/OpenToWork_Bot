@@ -195,13 +195,20 @@ class VacancyApplication(Base):
     Только для вакансий с author_user_id (у канальных/hirify контакт
     внешний, кнопки «Откликнуться» у них нет). Уникальность пары
     (user_id, vacancy_id) — на составном PK: повторный отклик отбивается
-    IntegrityError ещё до отправки, а гонка двух тапов — на уровне БД."""
+    IntegrityError ещё до отправки, а гонка двух тапов — на уровне БД.
+
+    v1.8 T6: статус отклика (new|viewed|invited|declined) и момент
+    решения — рекрутер видит отклики в «Моих вакансиях» и решает по ним
+    кнопками прямо из уведомления."""
 
     __tablename__ = "vacancy_applications"
 
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
     vacancy_id: Mapped[int] = mapped_column(ForeignKey("vacancies.id"), primary_key=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    # v1.8 T6: статус; decided_at заполняется только для invited/declined
+    status: Mapped[str] = mapped_column(String(16), default="new")
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     __table_args__ = (
         Index("ix_vacancy_applications_vacancy", "vacancy_id"),

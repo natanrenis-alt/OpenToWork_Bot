@@ -156,6 +156,15 @@ def apply_confirm_kb(vacancy_id: int) -> InlineKeyboardMarkup:
     ])
 
 
+def application_decision_kb(vacancy_id: int, user_id: int) -> InlineKeyboardMarkup:
+    """v1.8 T6: кнопки решения по отклику — в уведомлении рекрутеру и в
+    списке откликов. callback_data «appl:inv:<vid>:<uid>» ≈ 30 байт."""
+    return _kb([
+        [cb("✅ Пригласить", f"appl:inv:{vacancy_id}:{user_id}"),
+         cb("❌ Отказать", f"appl:dec:{vacancy_id}:{user_id}")],
+    ])
+
+
 def candidate_actions_kb(candidate_id: int, contact_url: str, likes: int,
                          liked: bool = False, has_cv: bool = True,
                          self_view: bool = False,

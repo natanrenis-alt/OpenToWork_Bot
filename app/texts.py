@@ -367,6 +367,25 @@ VAC_APPLY_DUP = "Вы уже откликались на эту вакансию
 VAC_APPLY_LIMIT = "Лимит откликов на сегодня исчерпан — попробуйте завтра."
 VAC_APPLY_NOTIFY = "📨 <b>Новый отклик</b> на «{title}»"
 VAC_APPLY_SENT = "✅ Отклик отправлен"
+# v1.8 T6: статусы откликов и решения рекрутера
+VAC_APPLY_INVITED = (
+    "🎉 Рекрутер заинтересовался вашим откликом на «{title}» и скоро "
+    "свяжется с вами в Telegram.")
+VAC_APPLY_DECLINED = (
+    "По вакансии «{title}» рекрутер выбрал других кандидатов. "
+    "Продолжаем присылать подходящие вакансии.")
+APP_STATUS_TITLES = {
+    "new": "🆕 Новый",
+    "viewed": "👁 Просмотрен",
+    "invited": "✅ Приглашён",
+    "declined": "❌ Отказано",
+}
+APP_NO_ACCESS = "Нет доступа"
+APP_DECIDED_ALREADY = "Решение уже принято"
+APP_INVITED_SUFFIX = "✅ Приглашён"
+APP_DECLINED_SUFFIX = "❌ Отказано"
+VAC_APPS_HEADER = "📨 <b>Отклики на «{title}»</b> (всего {total})"
+VAC_APPS_EMPTY = "На эту вакансию пока нет откликов."
 
 # --- меню ---
 MENU_CANDIDATE = (

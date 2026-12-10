@@ -7,6 +7,7 @@ import uuid
 from datetime import timedelta
 
 from aiogram import F, Router, html
+from aiogram.exceptions import TelegramForbiddenError
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -17,9 +18,9 @@ from app.cards import vacancy_card_html
 from app.distribution import Ctx, send_candidate_card, send_cv
 from app.handlers.filters import TEXT, TEXT_OR_SKIP
 from app.keyboards import (
-    REPORT_REASONS, format_kb, pager_kb, recmod_kb, report_action_kb,
-    report_reasons_kb, search_filters_kb, skip_kb, vac_level_kb, vac_mode_kb,
-    vac_preview_kb,
+    REPORT_REASONS, application_decision_kb, format_kb, pager_kb, recmod_kb,
+    report_action_kb, report_reasons_kb, search_filters_kb, skip_kb,
+    vac_level_kb, vac_mode_kb, vac_preview_kb,
 )
 from app.keyboards import _kb, cb as cbb, url as urlb
 from app.models import utcnow
@@ -717,12 +718,18 @@ async def _show_my_vacancies(m: Message, session, user_id: int,
     rows: list[list] = []
     ext_border = utcnow() - timedelta(days=MYVAC_EXTEND_AFTER_DAYS)
     for v in vacs:
+        row: list = []
         if v.status in ("pending", "approved"):
-            row = [cbb(f"🛑 {v.title[:28]}", f"myvac:close:{v.id}")]
+            row.append(cbb(f"🛑 {v.title[:28]}", f"myvac:close:{v.id}"))
             if (v.status == "approved" and v.posted_at
                     and v.posted_at <= ext_border
                     and (v.extensions or 0) < max_extensions):
                 row.append(cbb("🔄 Продлить", f"ext:{v.id}"))
+        # v1.8 T6: отклики по вакансии — список кандидатов с решениями
+        if app_counts.get(v.id, 0) > 0:
+            row.append(cbb(f"📨 Отклики ({app_counts[v.id]})",
+                           f"myvac:apps:{v.id}:0"))
+        if row:
             rows.append(row)
     nav = []
     if offset > 0:
@@ -744,7 +751,8 @@ async def my_vacancies_cmd(m: Message, session, ctx: Ctx):
 
 @router.callback_query(F.data.startswith("myvac:"))
 async def my_vacancies_cb(cb: CallbackQuery, session, ctx: Ctx):
-    """myvac:open | myvac:page:<offset> | myvac:close:<id> (C2.2)."""
+    """myvac:open | myvac:page:<offset> | myvac:close:<id> (C2.2) |
+    myvac:apps:<vid>:<offset> — отклики на вакансию (v1.8 T6)."""
     parts = cb.data.split(":")
     action = parts[1] if len(parts) > 1 else "open"
     if action == "close":
@@ -756,11 +764,117 @@ async def my_vacancies_cb(cb: CallbackQuery, session, ctx: Ctx):
         await cb.answer("Вакансия снята с публикации")
         await cb.message.answer(texts.MYVAC_CLOSED.format(title=html.quote(v.title[:60])))
         return
+    if action == "apps":
+        # v1.8 T6: список откликнувшихся с кнопками решений
+        try:
+            vid = int(parts[2]) if len(parts) > 2 else 0
+            offset = int(parts[3]) if len(parts) > 3 else 0
+        except ValueError:
+            await cb.answer()
+            return
+        await cb.answer()
+        await _show_vacancy_applications(
+            cb.message, session, ctx, cb.from_user.id, vid, offset)
+        return
     await cb.answer()
     offset = int(parts[2]) if action == "page" and len(parts) > 2 else 0
     await _show_my_vacancies(
         cb.message, session, cb.from_user.id, offset,
         max_extensions=ctx.cfg.vacancy_max_extensions)
+
+
+async def _show_vacancy_applications(m: Message, session, ctx: Ctx,
+                                     recruiter_id: int, vid: int,
+                                     offset: int) -> None:
+    """v1.8 T6: откликнувшиеся на вакансию — карточки со статусами.
+
+    Доступ — автор вакансии или админ. Показ карточки переводит статус
+    new → viewed; под карточками кнопки «Пригласить/Отказать», пока
+    решение не принято. Пагинация по SEARCH_PAGE_SIZE."""
+    v = await repo.get_vacancy(session, vid)
+    if (v is None or v.author_user_id is None
+            or (v.author_user_id != recruiter_id
+                and not ctx.cfg.is_admin(recruiter_id))):
+        await m.answer(texts.APP_NO_ACCESS)
+        return
+    cands, statuses, total = await repo.vacancy_applications(
+        session, vid, limit=ctx.cfg.search_page_size, offset=offset)
+    if not cands and offset == 0:
+        await m.answer(texts.VAC_APPS_EMPTY)
+        return
+    await m.answer(texts.VAC_APPS_HEADER.format(
+        title=html.quote((v.title or "")[:60]), total=total))
+    for c in cands:
+        status = statuses.get(c.user_id, "new")
+        if status == "new":
+            # показ карточки — рекрутер увидел отклик
+            await repo.set_application_status(session, vid, c.user_id, "viewed")
+            status = "viewed"
+        await send_candidate_card(ctx.bot, session, recruiter_id, c,
+                                  viewer_id=recruiter_id)
+        await m.answer(
+            texts.APP_STATUS_TITLES.get(status, status),
+            reply_markup=(application_decision_kb(vid, c.user_id)
+                          if status in ("new", "viewed") else None))
+        await asyncio.sleep(ctx.cfg.send_delay)
+    nav = []
+    if offset > 0:
+        nav.append(cbb("‹ Назад",
+                       f"myvac:apps:{vid}:{max(0, offset - ctx.cfg.search_page_size)}"))
+    if offset + ctx.cfg.search_page_size < total:
+        nav.append(cbb("Ещё ›",
+                       f"myvac:apps:{vid}:{offset + ctx.cfg.search_page_size}"))
+    if nav:
+        await m.answer(f"Отклики: {total}", reply_markup=_kb([nav]))
+
+
+@router.callback_query(F.data.startswith("appl:"))
+async def application_decide_cb(cb: CallbackQuery, session, ctx: Ctx):
+    """v1.8 T6: решение рекрутера по отклику — appl:inv|dec:<vid>:<uid>.
+
+    Доступ — автор вакансии или админ. Повторное решение не проходит
+    (статусы invited/declined терминальны). При успехе сообщение
+    дополняется вердиктом, кандидат получает уведомление."""
+    parts = (cb.data or "").split(":")
+    if len(parts) != 4 or parts[1] not in ("inv", "dec"):
+        await cb.answer()
+        return
+    try:
+        vid, uid = int(parts[2]), int(parts[3])
+    except ValueError:
+        await cb.answer()
+        return
+    v = await repo.get_vacancy(session, vid)
+    if (v is None or v.author_user_id is None
+            or (v.author_user_id != cb.from_user.id
+                and not ctx.cfg.is_admin(cb.from_user.id))):
+        await cb.answer(texts.APP_NO_ACCESS, show_alert=True)
+        return
+    status = "invited" if parts[1] == "inv" else "declined"
+    if not await repo.set_application_status(session, vid, uid, status):
+        await cb.answer(texts.APP_DECIDED_ALREADY, show_alert=True)
+        return
+    await cb.answer()
+    # уведомление дополняется вердиктом, кнопки снимаются
+    suffix = (texts.APP_INVITED_SUFFIX if status == "invited"
+              else texts.APP_DECLINED_SUFFIX)
+    try:
+        await cb.message.edit_text(
+            cb.message.html_text + "\n\n" + suffix,
+            parse_mode="HTML", reply_markup=None)
+    except Exception:  # noqa: BLE001 — сообщение могли удалить руками
+        pass
+    title_q = html.quote((v.title or "")[:80])
+    try:
+        template = (texts.VAC_APPLY_INVITED if status == "invited"
+                    else texts.VAC_APPLY_DECLINED)
+        await ctx.bot.send_message(uid, template.format(title=title_q),
+                                   parse_mode="HTML")
+    except TelegramForbiddenError:
+        # кандидат закрыл чат с ботом — решение сохраняется, доставки нет
+        await repo.mark_blocked(session, uid)
+        log.info("Уведомление об отклике: кандидат %s недоступен (Forbidden)",
+                 uid)
 
 
 @router.callback_query(F.data.startswith("ext:"))

@@ -20,7 +20,8 @@ from app.distribution import (
 )
 from app.handlers.filters import TEXT, TEXT_OR_SKIP
 from app.keyboards import (
-    REPORT_REASONS, apply_confirm_kb, cand_name_tg_kb, digest_more_kb, freq_kb,
+    REPORT_REASONS, apply_confirm_kb, application_decision_kb,
+    cand_name_tg_kb, digest_more_kb, freq_kb,
     pager_kb, report_action_kb, report_reasons_kb, role_choice_kb, roles_kb,
     skip_kb, vacancy_full_kb,
 )
@@ -784,7 +785,9 @@ async def apply_confirmed(cb: CallbackQuery, ctx: Ctx, session):
     try:
         await ctx.bot.send_message(
             author.id, texts.VAC_APPLY_NOTIFY.format(title=title_q),
-            parse_mode="HTML")
+            parse_mode="HTML",
+            # v1.8 T6: решение прямо из уведомления — пригласить/отказать
+            reply_markup=application_decision_kb(v.id, uid))
         await send_candidate_card(ctx.bot, session, author.id, cand,
                                   viewer_id=author.id)
     except TelegramForbiddenError:
