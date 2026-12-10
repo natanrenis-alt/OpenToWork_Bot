@@ -145,6 +145,20 @@ _MIGRATION_INDEXES: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS ix_sent_vacancies_vacancy ON sent_vacancies (vacancy_id)",
 )
 
+# v1.9 T4: поиск по подстроке (repo.search_vacancies / _search_ids_stmt)
+# ходит через lower(col) LIKE '%слово%' — на PostgreSQL это полный скан
+# таблицы. GIN-индексы pg_trgm по выражению lower(col) закрывают те же
+# запросы без их переписывания. Только PostgreSQL; каждый CREATE — в
+# savepoint с мягкой ошибкой (нет прав/расширения — предупреждение,
+# но не падение старта).
+_TRGM_INDEXES: tuple[tuple[str, str, str], ...] = (
+    ("ix_vacancies_title_trgm", "vacancies", "title"),
+    ("ix_vacancies_company_trgm", "vacancies", "company"),
+    ("ix_vacancies_description_trgm", "vacancies", "description"),
+    ("ix_candidate_profiles_title_trgm", "candidate_profiles", "title"),
+    ("ix_candidate_profiles_about_trgm", "candidate_profiles", "about"),
+)
+
 
 def _ensure_column(conn, table: str, column: str, ddl: str) -> bool:
     """ALTER TABLE … ADD COLUMN, только если колонки нет (по inspect).
@@ -211,6 +225,24 @@ def _run_migrations(conn) -> int:
     # v1.8 T5: kv.value String(128) → String(512) — пульс воркера с
     # причинами пропусков (reasons) не помещается в 128 символов
     _widen_column(conn, "kv", "value", "VARCHAR(512)", "512")
+    # v1.9 T4: trigram-индексы для LIKE-поиска — только PostgreSQL.
+    # Каждый шаг в собственном savepoint: без него упавший DDL
+    # абортит всю транзакцию инициализации на PG. Ошибки мягкие —
+    # отсутствие расширения/прав не должно блокировать старт сервиса.
+    if conn.dialect.name == "postgresql":
+        try:
+            with conn.begin_nested():
+                conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
+        except Exception as e:  # noqa: BLE001 — старт не блокируем
+            log.warning("Расширение pg_trgm не создано: %s", e)
+        for name, table, col in _TRGM_INDEXES:
+            try:
+                with conn.begin_nested():
+                    conn.execute(text(
+                        f"CREATE INDEX IF NOT EXISTS {name} ON {table} "
+                        f"USING gin (lower({col}) gin_trgm_ops)"))
+            except Exception as e:  # noqa: BLE001 — старт не блокируем
+                log.warning("Индекс %s не создан: %s", name, e)
     return added
 
 
