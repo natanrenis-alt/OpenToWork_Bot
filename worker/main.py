@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import signal
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -99,6 +100,16 @@ class Worker:
         # неожидаемым исключением; после 3 — надгробие (иначе «ядовитая»
         # карточка повторяется каждые 15 минут вечно)
         self._card_fails: dict[int, int] = {}
+        # v1.7 T6: корректная остановка по SIGTERM/SIGINT (Railway шлёт
+        # SIGTERM при деплое): текущий проход доходит до конца итерации
+        # канала/карточки (всё обработанное уже закоммичено — это штатно),
+        # затем цикл завершается
+        self._stop = asyncio.Event()
+
+    def request_stop(self) -> None:
+        """v1.7 T6: попросить воркер завершиться после текущей итерации
+        (обработанное уже закоммичено — потери данных нет)."""
+        self._stop.set()
 
     async def start(self) -> None:
         await init_db(self.engine)
@@ -106,13 +117,21 @@ class Worker:
             {"channels": 0, "hirify": 0, "skipped": 0, "errors": 0})
         log.info("Воркер запущен: интервал %d мин, TTL вакансий %d дней",
                  self.cfg.worker_interval_min, self.cfg.vacancy_ttl_days)
-        while True:
+        # v1.7 T6: вместо asyncio.sleep — wait на событии остановки:
+        # SIGTERM/SIGINT (main() регистрирует request_stop) будит паузу
+        # мгновенно, процесс не обрывается посреди прохода
+        while not self._stop.is_set():
             try:
                 await self.run_once()
             except Exception as e:  # noqa: BLE001 — воркер не умирает от прохода
                 log.exception("Проход воркера упал — продолжаю по расписанию")
                 await self._alert("воркер · run_once", tail=traceback_tail(e))
-            await asyncio.sleep(self.cfg.worker_interval_min * 60)
+            try:
+                await asyncio.wait_for(self._stop.wait(),
+                                       timeout=self.cfg.worker_interval_min * 60)
+            except asyncio.TimeoutError:
+                pass  # интервал истёк — следующий проход
+        log.info("Воркер останавливается по запросу (SIGTERM/SIGINT)")
 
     async def stop(self) -> None:
         await self.channels.close()
@@ -226,6 +245,10 @@ class Worker:
         channels = [ch for ch in all_channels if ch.enabled]
         inserted_total = skipped_total = 0
         for ch in channels:
+            # v1.7 T6: остановка по SIGTERM/SIGINT — текущий канал уже
+            # обрабатывается, следующие пропускаем (обработанное закоммичено)
+            if self._stop.is_set():
+                break
             is_first_read = not ch.last_post_id
             try:
                 posts = await self.channels.fetch_posts(
@@ -410,6 +433,10 @@ class Worker:
         inserted = skipped = 0
         fresh_border = datetime.now(timezone.utc) - timedelta(days=self.cfg.channel_fresh_days)
         for card in cards.values():
+            # v1.7 T6: остановка по SIGTERM/SIGINT — текущая карточка уже
+            # обрабатывается, остальные пропускаем (обработанное закоммичено)
+            if self._stop.is_set():
+                break
             if not worth_taking(card, langs=self.cfg.vacancy_langs):
                 skipped += 1
                 continue
@@ -566,6 +593,17 @@ async def main() -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = load_config()
     worker = Worker(cfg)
+    # v1.7 T6: Railway шлёт SIGTERM при деплое — раньше процесс обрывался
+    # посреди прохода. Теперь сигнал мягко будит паузу и завершает цикл;
+    # текущая итерация канала/карточки доходит до конца (всё обработанное
+    # уже закоммичено). NotImplementedError — Windows/эмуляторы без
+    # add_signal_handler: там остаётся поведение по умолчанию (Ctrl+C).
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, worker.request_stop)
+        except NotImplementedError:  # pragma: no cover — Windows
+            pass
     try:
         await worker.start()
     finally:
