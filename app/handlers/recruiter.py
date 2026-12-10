@@ -1345,7 +1345,9 @@ async def get_video(cb: CallbackQuery, ctx: Ctx, session):
                                ctx.cfg.search_video_cost):
         return
     await cb.answer()
-    await ctx.bot.send_video(cb.from_user.id, video=cand.video_file_id)
+    # v1.9 T3: видео кандидата — с запретом пересылки/сохранения
+    await ctx.bot.send_video(cb.from_user.id, video=cand.video_file_id,
+                             protect_content=True)
 
 
 async def _charge_media(cb: CallbackQuery, ctx: Ctx, session, kind: str,

@@ -211,17 +211,25 @@ async def toggle_candidate_searchable(s, user_id: int) -> bool | None:
 async def delete_candidate(s, user_id: int) -> bool:
     """Удалить профиль кандидата (B1.6): сам профиль, лайки на него и
     закрытие его открытых репортов. Вакансии не трогаем (их нет у
-    кандидата), User остаётся. False — профиля не было."""
+    кандидата), User остаётся. False — профиля не было.
+
+    v1.9 T3: приватность — вместе с профилем уходят и все его следы:
+    отклики на вакансии, репорты на карточку (раньше только помечались
+    resolved) и KV-флаги платных поднятий/уведомлений о лайках
+    (paid:<kind>:<rid>:<cid>, rlike_notified:<rid>:<cid>)."""
     c = await s.get(CandidateProfile, user_id)
     if c is None:
         return False
     await s.delete(c)
     await s.execute(delete(ResumeLike).where(ResumeLike.candidate_id == user_id))
-    await s.execute(
-        update(ResumeReport)
-        .where(ResumeReport.candidate_id == user_id,
-               ResumeReport.resolved.is_(False))
-        .values(resolved=True))
+    await s.execute(delete(VacancyApplication).where(
+        VacancyApplication.user_id == user_id))
+    await s.execute(delete(ResumeReport).where(
+        ResumeReport.candidate_id == user_id))
+    await s.execute(delete(KV).where(
+        KV.key.like(f"paid:%:%:{user_id}")))
+    await s.execute(delete(KV).where(
+        KV.key.like(f"rlike_notified:%:{user_id}")))
     await s.flush()
     return True
 

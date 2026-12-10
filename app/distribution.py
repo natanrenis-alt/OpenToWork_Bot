@@ -67,15 +67,19 @@ async def gate_denies(ctx: Ctx, uid: int) -> bool:
     return verdict is False
 
 
-async def _send(bot: Bot, chat_id: int, text: str, markup=None, silent: bool = False):
-    """sendMessage с ожиданием флуд-контроля (3 попытки)."""
+async def _send(bot: Bot, chat_id: int, text: str, markup=None, silent: bool = False,
+               protect: bool = False):
+    """sendMessage с ожиданием флуд-контроля (3 попытки).
+
+    v1.9 T3: protect=True — запрет пересылки/сохранения для данных,
+    уходящих рекрутерам (карточки кандидатов)."""
     last: Exception | None = None
     for attempt in range(3):
         try:
             return await bot.send_message(
                 chat_id=chat_id, text=text, parse_mode="HTML",
                 disable_web_page_preview=True, reply_markup=markup,
-                disable_notification=silent)
+                disable_notification=silent, protect_content=protect)
         except TelegramRetryAfter as e:
             last = e
             await asyncio.sleep(e.retry_after + 1)
@@ -129,11 +133,15 @@ async def send_candidate_card(bot: Bot, s: AsyncSession, chat_id: int,
     Подпись длиннее 1024 символов Telegram не принимает к медиа — тогда
     уходим медиа без подписи и текст карточки отдельным сообщением с
     клавиатурой. Видео при наличии фото — отдельной кнопкой.
-    """
+
+    v1.9 T3: выдача рекрутеру (self_view=False) уходит с запретом
+    пересылки и сохранения (protect_content); свою карточку кандидат
+    видит без ограничений."""
     likes, liked = await resume_like_state(s, c.user_id, viewer_id)
     await ensure_blobs(s, c, "photo_blob", "cv_blob")
     caption = candidate_card_caption(c, likes)
     has_cv = bool(c.cv_blob or c.cv_file_id)
+    protect = not self_view
     # B4: контакт — актуальный username из Telegram, иначе tg://user?id=…
     # (ручной http-контакт профиля сохраняется как есть)
     contact_url = repo.candidate_contact_url(c, await s.get(User, c.user_id))
@@ -145,42 +153,53 @@ async def send_candidate_card(bot: Bot, s: AsyncSession, chat_id: int,
             if c.photo_file_id:
                 return await bot.send_photo(chat_id, photo=c.photo_file_id,
                                             caption=caption, parse_mode="HTML",
-                                            reply_markup=kb)
+                                            reply_markup=kb,
+                                            protect_content=protect)
             from aiogram.types import BufferedInputFile
             photo = BufferedInputFile(c.photo_blob, filename="photo.jpg")
             msg = await bot.send_photo(chat_id, photo=photo, caption=caption,
-                                       parse_mode="HTML", reply_markup=kb)
+                                       parse_mode="HTML", reply_markup=kb,
+                                       protect_content=protect)
             c.photo_file_id = msg.photo[-1].file_id if msg.photo else ""
             return msg
         # подпись не влезает к медиа — фото отдельно, текст карточки следом
         if c.photo_file_id:
-            await bot.send_photo(chat_id, photo=c.photo_file_id)
+            await bot.send_photo(chat_id, photo=c.photo_file_id,
+                                 protect_content=protect)
         else:
             from aiogram.types import BufferedInputFile
             msg = await bot.send_photo(
-                chat_id, photo=BufferedInputFile(c.photo_blob, filename="photo.jpg"))
+                chat_id, photo=BufferedInputFile(c.photo_blob, filename="photo.jpg"),
+                protect_content=protect)
             c.photo_file_id = msg.photo[-1].file_id if msg.photo else ""
-        return await _send(bot, chat_id, caption, kb)
+        return await _send(bot, chat_id, caption, kb, protect=protect)
     if c.video_file_id:
         if too_long:
-            await bot.send_video(chat_id, video=c.video_file_id)
-            return await _send(bot, chat_id, caption, kb)
+            await bot.send_video(chat_id, video=c.video_file_id,
+                                 protect_content=protect)
+            return await _send(bot, chat_id, caption, kb, protect=protect)
         return await bot.send_video(chat_id, video=c.video_file_id,
                                     caption=caption, parse_mode="HTML",
-                                    reply_markup=kb)
-    return await _send(bot, chat_id, caption, kb)
+                                    reply_markup=kb, protect_content=protect)
+    return await _send(bot, chat_id, caption, kb, protect=protect)
 
 
-async def send_cv(bot: Bot, s: AsyncSession, chat_id: int, c: CandidateProfile):
-    """CV кандидата документом (file_id — быстро; blob — надёжный запас)."""
+async def send_cv(bot: Bot, s: AsyncSession, chat_id: int, c: CandidateProfile,
+                  *, protect: bool = True):
+    """CV кандидата документом (file_id — быстро; blob — надёжный запас).
+
+    v1.9 T3: CV уходит рекрутеру с запретом пересылки/сохранения по
+    умолчанию (protect_content)."""
     from aiogram.types import BufferedInputFile
 
     if c.cv_file_id:
-        return await bot.send_document(chat_id, document=c.cv_file_id)
+        return await bot.send_document(chat_id, document=c.cv_file_id,
+                                       protect_content=protect)
     await ensure_blobs(s, c, "cv_blob")
     if c.cv_blob:
         msg = await bot.send_document(
-            chat_id, document=BufferedInputFile(c.cv_blob, filename=c.cv_file_name or "cv.pdf"))
+            chat_id, document=BufferedInputFile(c.cv_blob, filename=c.cv_file_name or "cv.pdf"),
+            protect_content=protect)
         if msg.document:
             c.cv_file_id = msg.document.file_id or ""
         return msg

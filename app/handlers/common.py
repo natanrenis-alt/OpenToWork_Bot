@@ -605,6 +605,9 @@ async def pe_candidate(cb: CallbackQuery, state: FSMContext, session,
     if field == "delete_ok":
         await cb.answer()
         await repo.delete_candidate(session, cb.from_user.id)
+        # v1.9 T3: после удаления анкеты FSM-хвосты визарда не должны
+        # пережить профиль — состояние чистим до показа меню
+        await state.clear()
         await cb.message.answer(texts.PROFILE_DELETED_CAND)
         await show_main_menu(cb.message, state, ctx, dbuser, session,
                              greeting=False)

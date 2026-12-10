@@ -239,7 +239,8 @@ class TestProfileDeletion:
                 __import__("sqlalchemy").select(ResumeLike))).all() == []
             rep = (await s.scalars(
                 __import__("sqlalchemy").select(ResumeReport))).all()
-            assert rep and rep[0].resolved is True  # репорт закрыт, не удалён
+            # v1.9 T3: репорт удаляется вместе с анкетой (было: resolved=True)
+            assert rep == []
             assert await s.get(User, 42) is not None  # сам пользователь жив
 
     async def test_delete_recruiter_keeps_vacancies(self, env, sessions):
