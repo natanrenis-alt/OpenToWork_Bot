@@ -67,8 +67,9 @@ class CandidateProfile(Base):
     links: Mapped[str] = mapped_column(String(512), default="")   # сайт/LinkedIn
     contact: Mapped[str] = mapped_column(String(128), default="")  # @username для связи
     # медиа: байты в БД (решение владельца) + кэш file_id после первой отправки.
-    # deferred: до 15 МБ — подгружаются явно там, где нужны (карточка/CV),
-    # иначе поиск на сотню анкет тянул все CV в память
+    # deferred: до CV_MAX_MB (v1.8 T9, по умолчанию 5 МБ) — подгружаются явно
+    # там, где нужны (карточка/CV), иначе поиск на сотню анкет тянул все CV
+    # в память
     photo_blob: Mapped[bytes | None] = mapped_column(
         LargeBinary, nullable=True, deferred=True)
     photo_file_id: Mapped[str] = mapped_column(String(128), default="")

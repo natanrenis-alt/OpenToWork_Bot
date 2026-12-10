@@ -189,8 +189,9 @@ async def send_cv(bot: Bot, s: AsyncSession, chat_id: int, c: CandidateProfile):
 
 
 async def ensure_blobs(s: AsyncSession, c: CandidateProfile, *attrs: str) -> None:
-    """Подгрузить deferred-колонки явно (фото/CV до 15 МБ больше не едут
-    в память при любом запросе кандидатов — только тут, где они нужны)."""
+    """Подгрузить deferred-колонки явно (фото/CV до CV_MAX_MB — v1.8 T9
+    по умолчанию 5 МБ — больше не едут в память при любом запросе
+    кандидатов; только тут, где они нужны)."""
     missing = [a for a in attrs if a not in c.__dict__]
     if missing:
         await s.refresh(c, attribute_names=missing)

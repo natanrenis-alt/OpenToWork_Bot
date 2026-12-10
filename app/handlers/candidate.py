@@ -32,10 +32,10 @@ log = logging.getLogger("otw.candidate")
 
 router = Router(name="candidate")
 
-CV_MAX_BYTES = 15 * 1024 * 1024
-# C2: минимум «О себе» — настройка CAND_ABOUT_MIN в конфиге (по умолчанию 60)
-# допустимые расширения CV (B2.3): обычные форматы резюме
 CV_EXTENSIONS = (".pdf", ".doc", ".docx", ".rtf", ".txt", ".odt")
+# C2: минимум «О себе» — настройка CAND_ABOUT_MIN в конфиге (по умолчанию 60)
+# v1.8 T9: потолок размера CV — из конфига (CV_MAX_MB, по умолчанию 5 МБ);
+# раньше был захардкожен 15 МБ и раздувал BLOB'и в БД и бэкапы Railway
 
 
 class CandW(StatesGroup):
@@ -167,14 +167,17 @@ async def _download(bot: Bot, file_id: str) -> bytes | None:
 
 
 @router.message(CandW.cv, F.document)
-async def w_cv(m: Message, state: FSMContext):
-    """CV: только документ допустимого формата (B2.3), не больше 15 МБ.
+async def w_cv(m: Message, state: FSMContext, ctx: Ctx):
+    """CV: только документ допустимого формата (B2.3), не больше CV_MAX_MB
+    (по умолчанию 5 МБ, v1.8 T9 — настраивается).
 
     В FSM храним только file_id — байты скачаем один раз при сохранении
     профиля (A8: никаких временных файлов на диске)."""
     doc: Document = m.document
-    if (doc.file_size or 0) > CV_MAX_BYTES:
-        await m.answer("Файл больше 15 МБ — пришлите, пожалуйста, полегче.")
+    # v1.8 T9: лимит из конфига; фактическое число — в тексте ошибки
+    max_bytes = ctx.cfg.cv_max_mb * 1024 * 1024
+    if (doc.file_size or 0) > max_bytes:
+        await m.answer(texts.CAND_CV_TOO_BIG.format(mb=ctx.cfg.cv_max_mb))
         return
     name = (doc.file_name or "").lower()
     if not any(name.endswith(ext) for ext in CV_EXTENSIONS):
@@ -304,6 +307,10 @@ async def save_candidate_from_state(ctx: Ctx, session, user, data: dict,
     (app/files.py): подменённый файл (exe под именем cv.pdf) не
     сохраняется вовсе — ни блоб, ни file_id; пользователю уходит
     CAND_CV_REJECTED (ошибки отправки глотаем — сохранение важнее).
+
+    v1.8 T9: повторная проверка размера по фактическим байтам —
+    file_size в сообщении может отсутствовать/врать, а блоб едет в БД
+    (по умолчанию потолок 5 МБ, CV_MAX_MB).
     """
     from app.files import cv_bytes_match
 
@@ -312,16 +319,31 @@ async def save_candidate_from_state(ctx: Ctx, session, user, data: dict,
     photo_blob = await _download(ctx.bot, photo_file_id) if photo_file_id else None
     cv_blob = await _download(ctx.bot, cv_file_id) if cv_file_id else None
     cv_file_name = data.get("cv_file_name", "")
-    if cv_blob is not None and not cv_bytes_match(cv_file_name, cv_blob):
+
+    async def _reject_cv(text: str) -> None:
+        """Сбросить CV (блоб, file_id, имя) и уведомить пользователя;
+        ошибки отправки глотаем — сохранение профиля важнее."""
+        try:
+            await ctx.bot.send_message(user.id, text)
+        except Exception as e:  # noqa: BLE001 — чат мог закрыться
+            log.debug("уведомление о CV не дошло: %s", e)
+
+    # v1.8 T9: сначала потолок размера по факту (блоб едет в БД)
+    if cv_blob is not None and len(cv_blob) > ctx.cfg.cv_max_mb * 1024 * 1024:
+        log.warning("CV больше %d МБ (%d байт) — не сохраняю",
+                    ctx.cfg.cv_max_mb, len(cv_blob))
+        cv_blob = None
+        cv_file_id = ""
+        cv_file_name = ""
+        await _reject_cv(texts.CAND_CV_TOO_BIG.format(mb=ctx.cfg.cv_max_mb))
+    elif cv_blob is not None and not cv_bytes_match(cv_file_name, cv_blob):
         log.warning("CV не похож на %s (сигнатура не совпала) — не сохраняю",
                     cv_file_name or "заявленный формат")
         cv_blob = None
         cv_file_id = ""
         cv_file_name = ""
-        try:
-            await ctx.bot.send_message(user.id, texts.CAND_CV_REJECTED)
-        except Exception as e:  # noqa: BLE001 — чат мог закрыться
-            log.debug("CAND_CV_REJECTED не дошёл: %s", e)
+        await _reject_cv(
+            texts.CAND_CV_REJECTED.format(mb=ctx.cfg.cv_max_mb))
     # T5: согласие фиксировалось в FSM на первом шаге визарда; распарсь ISO
     raw_consent = data.get("consent_at") or ""
     try:

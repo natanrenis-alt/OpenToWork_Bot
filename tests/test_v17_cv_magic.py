@@ -5,6 +5,9 @@
 сверяются с сигнатурой заявленного формата: подменённый файл не
 записывается ни в визарде, ни при редактировании профиля; пользователю
 уходит CAND_CV_REJECTED, FSM редактирования не сбрасывается.
+
+v1.8 T9: CAND_CV_REJECTED — шаблон с {mb} (размер из конфига CV_MAX_MB,
+дефолт 5), поэтому ассерты форматируют константу с mb=5.
 """
 import pytest
 
@@ -72,7 +75,7 @@ class TestWizardSave:
         # дефолтный поток мока отдаёт байты без PDF-сигнатуры
         await run_candidate_wizard(env)
         await feed(env, upd(18, callback_query=cbq("fq:instant", 42)))
-        assert any(texts.CAND_CV_REJECTED in t
+        assert any(texts.CAND_CV_REJECTED.format(mb=5) in t
                    for t in tgmock.sent_texts(env.main_bot))
         async with sessions() as s:
             cand = await repo.get_candidate(s, 42)
@@ -87,7 +90,7 @@ class TestWizardSave:
         tgmock.download_stream(env.main_bot, b"%PDF-1.7 real cv\n")
         await run_candidate_wizard(env)
         await feed(env, upd(18, callback_query=cbq("fq:instant", 42)))
-        assert not any(texts.CAND_CV_REJECTED in t
+        assert not any(texts.CAND_CV_REJECTED.format(mb=5) in t
                        for t in tgmock.sent_texts(env.main_bot))
         async with sessions() as s:
             cand = await repo.get_candidate(s, 42)
@@ -104,7 +107,7 @@ class TestWizardSave:
         from aiogram.methods import SendMessage
 
         def boom(bot, method):
-            if texts.CAND_CV_REJECTED in (method.text or ""):
+            if texts.CAND_CV_REJECTED.format(mb=5) in (method.text or ""):
                 raise TelegramAPIError(method=method, message="forbidden")
             return bot.session._default(bot, method)
 
@@ -132,7 +135,7 @@ class TestWizardSave:
             cand = await repo.get_candidate(s, 42)
             assert cand is not None
             assert cand.cv_file_id == "doc-file"
-            assert not any(texts.CAND_CV_REJECTED in t
+            assert not any(texts.CAND_CV_REJECTED.format(mb=5) in t
                            for t in tgmock.sent_texts(env.main_bot))
 
 
@@ -149,7 +152,7 @@ class TestEditCvMagic:
         await feed(env, upd(20, callback_query=cbq("pe:c:cv", 42)))
         tgmock.download_stream(env.main_bot, EXE_AS_PDF)
         await feed(env, upd(21, message=doc_msg(42, name="virus.pdf")))
-        assert any(texts.CAND_CV_REJECTED in t
+        assert any(texts.CAND_CV_REJECTED.format(mb=5) in t
                    for t in tgmock.sent_texts(env.main_bot))
         from app.handlers.common import CandEdit
 

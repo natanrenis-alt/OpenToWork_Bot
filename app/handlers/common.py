@@ -747,7 +747,10 @@ async def cand_edit_cv(m: Message, state: FSMContext, ctx: Ctx, session):
 
     v1.7 T7: байты сверяются с сигнатурой формата (app/files.py) —
     подменённый файл не сохраняется, FSM-состояние НЕ сбрасывается
-    (пользователь может тут же прислать настоящий файл)."""
+    (пользователь может тут же прислать настоящий файл).
+
+    v1.8 T9: потолок размера — из конфига (CV_MAX_MB, по умолчанию 5 МБ):
+    проверяем и file_size, и фактические байты после скачивания."""
     from pathlib import PurePosixPath
 
     from app.files import cv_bytes_match
@@ -756,6 +759,11 @@ async def cand_edit_cv(m: Message, state: FSMContext, ctx: Ctx, session):
     data = await state.get_data()
     if data.get("edit_field") != "cv":
         await m.answer(texts.NEED_TEXT)
+        return
+    # v1.8 T9: лимит из конфига, фактическое число — в тексте ошибки
+    max_bytes = ctx.cfg.cv_max_mb * 1024 * 1024
+    if (m.document.file_size or 0) > max_bytes:
+        await m.answer(texts.CAND_CV_TOO_BIG.format(mb=ctx.cfg.cv_max_mb))
         return
     cand = await repo.get_candidate(session, m.from_user.id)
     if cand is None:
@@ -767,11 +775,16 @@ async def cand_edit_cv(m: Message, state: FSMContext, ctx: Ctx, session):
         await m.answer(texts.CAND_CV_BAD_FORMAT)
         return
     blob = await _download(ctx.bot, m.document.file_id)
+    # v1.8 T9: повторная проверка по фактическим байтам (file_size мог
+    # отсутствовать) — блоб едет в БД
+    if blob is not None and len(blob) > max_bytes:
+        await m.answer(texts.CAND_CV_TOO_BIG.format(mb=ctx.cfg.cv_max_mb))
+        return
     if blob is not None and not cv_bytes_match(
             m.document.file_name or "", blob):
         # подмена содержимого: CV не сохраняем, состояние остаётся —
         # пользователь может прислать настоящий файл тем же шагом
-        await m.answer(texts.CAND_CV_REJECTED)
+        await m.answer(texts.CAND_CV_REJECTED.format(mb=ctx.cfg.cv_max_mb))
         return
     cand.cv_blob = blob  # None при сбое скачивания — file_id всё равно есть
     cand.cv_file_id = m.document.file_id

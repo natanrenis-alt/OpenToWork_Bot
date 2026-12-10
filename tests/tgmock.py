@@ -130,12 +130,14 @@ def photo_msg(uid: int = 42, mid: int = 1) -> Message:
                          width=10, height=10)])
 
 
-def doc_msg(uid: int = 42, mid: int = 1, name: str = "cv.pdf") -> Message:
+def doc_msg(uid: int = 42, mid: int = 1, name: str = "cv.pdf",
+            size: int = 1000) -> Message:
+    """Документ-заготовка; size — file_size (v1.8 T9: проверки лимита CV)."""
     return Message(
         message_id=mid, date=_now(),
         chat=Chat(id=uid, type="private"), from_user=tg_user(uid),
         document=Document(file_id="doc-file", file_unique_id="u",
-                          file_name=name, file_size=1000))
+                          file_name=name, file_size=size))
 
 
 def cbq(data: str, uid: int = 42, message: Message | None = None) -> CallbackQuery:

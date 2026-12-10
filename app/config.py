@@ -119,6 +119,9 @@ class Config:
     # продление вакансий рекрутером (C1)
     vacancy_max_extensions: int = field(default_factory=lambda: _env_int(
         "VACANCY_MAX_EXTENSIONS", 2))
+    # v1.8 T9: потолок размера CV (МБ) — байты хранятся BLOB'ом в БД,
+    # 15 МБ раздували хранилище и бэкапы Railway; дефолт снижен до 5
+    cv_max_mb: int = field(default_factory=lambda: _env_int("CV_MAX_MB", 5))
     vacancy_expiry_warn_days: int = field(default_factory=lambda: _env_int(
         "VACANCY_EXPIRY_WARN_DAYS", 3))
 
