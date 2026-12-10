@@ -13,6 +13,7 @@ C3: в конце каждого прохода воркер оставляет 
 from __future__ import annotations
 
 import asyncio
+import collections
 import json
 import logging
 import signal
@@ -100,6 +101,10 @@ class Worker:
         # неожидаемым исключением; после 3 — надгробие (иначе «ядовитая»
         # карточка повторяется каждые 15 минут вечно)
         self._card_fails: dict[int, int] = {}
+        # v1.8 T5: причины пропуска постов каналов за последний проход —
+        # в пульс (worker_last_stats.reasons) и админ-статистику; сбрасывается
+        # в начале run_once, заполняется channels_pass
+        self._pass_reasons: dict[str, int] = {}
         # v1.7 T6: корректная остановка по SIGTERM/SIGINT (Railway шлёт
         # SIGTERM при деплое): текущий проход доходит до конца итерации
         # канала/карточки (всё обработанное уже закоммичено — это штатно),
@@ -114,7 +119,8 @@ class Worker:
     async def start(self) -> None:
         await init_db(self.engine)
         await self._write_heartbeat(
-            {"channels": 0, "hirify": 0, "skipped": 0, "errors": 0})
+            {"channels": 0, "hirify": 0, "skipped": 0, "errors": 0,
+             "reasons": {}})
         log.info("Воркер запущен: интервал %d мин, TTL вакансий %d дней",
                  self.cfg.worker_interval_min, self.cfg.vacancy_ttl_days)
         # v1.7 T6: вместо asyncio.sleep — wait на событии остановки:
@@ -157,8 +163,11 @@ class Worker:
         await alert_admin(self._alert_bot, self.cfg.admin_chat_id,
                           category, detail=detail, tail=tail)
 
-    async def _write_heartbeat(self, stats: dict[str, int]) -> None:
-        """C3: пульс воркера — KV worker_heartbeat + worker_last_stats."""
+    async def _write_heartbeat(self, stats: dict) -> None:
+        """C3: пульс воркера — KV worker_heartbeat + worker_last_stats.
+
+        v1.8 T5: в JSON добавлены причины пропуска постов (reasons),
+        поэтому kv.value расширен до 512 символов."""
         async with self.sessions() as s:
             await repo.kv_set(s, "worker_heartbeat",
                               datetime.now(timezone.utc).isoformat())
@@ -183,12 +192,18 @@ class Worker:
         (сами исключения изолированы и проход не роняют; счётчик — чтобы
         деградацию было видно в админ-статистике, а не только в логах).
 
+        v1.8 T5: в статистике и пульсе появился ключ reasons — ПОЧЕМУ
+        канальные посты отсеялись (old/not_vacancy/lang/scam/no_contact/
+        dup/error), чтобы админ мог настраивать фильтры, а не гадать,
+        куда девается контент.
+
         Замечание: channels_pass (E1) и hirify_pass (v1.4) сами коммитят
         по мере обработки (канал/карточка) — финальный commit здесь просто
         закрывает хвост.
         """
         self._pass_errors = 0
-        stats = {"channels": 0, "hirify": 0, "skipped": 0, "errors": 0}
+        self._pass_reasons = {}
+        stats: dict = {"channels": 0, "hirify": 0, "skipped": 0, "errors": 0}
         stages: list[tuple[str, object]] = [("channels_pass", self.channels_pass)]
         if self.cfg.hirify_enabled and (self.cfg.hirify_cookie or self.cfg.hirify_password):
             stages.append(("hirify_pass", self.hirify_pass))
@@ -210,6 +225,8 @@ class Worker:
                         f"воркер · {name}",
                         tail=traceback_tail(e))
         stats["errors"] = self._pass_errors
+        # v1.8 T5: причины пропусков канальных постов последнего прохода
+        stats["reasons"] = dict(self._pass_reasons)
         await self._write_heartbeat(stats)
         return stats
 
@@ -244,6 +261,10 @@ class Worker:
         channel_names = frozenset(ch.name.lower() for ch in all_channels)
         channels = [ch for ch in all_channels if ch.enabled]
         inserted_total = skipped_total = 0
+        # v1.8 T5: причины пропуска постов — в пульс и админ-статистику:
+        # админ видит, ЧТО отсекает контент (старьё/не вакансия/язык/скам/
+        # нет контакта/дубль/ошибка), и может настраивать фильтры
+        reasons: collections.Counter[str] = collections.Counter()
         for ch in channels:
             # v1.7 T6: остановка по SIGTERM/SIGINT — текущий канал уже
             # обрабатывается, следующие пропускаем (обработанное закоммичено)
@@ -321,13 +342,16 @@ class Worker:
                             created = _parse_iso(post.get("created_at", ""))
                             if created and created < fresh_border:
                                 skipped += 1  # старьё: окно свежести
+                                reasons["old"] += 1
                                 continue
                             if not looks_like_vacancy(post.get("text", "")):
                                 skipped += 1
+                                reasons["not_vacancy"] += 1
                                 continue
                             if not is_allowed_language(post.get("text", ""),
                                                        self.cfg.vacancy_langs):
                                 skipped += 1
+                                reasons["lang"] += 1
                                 continue
                             # v1.4: эвристический антискам — дропы/обнал,
                             # «предоплата», «лёгкие деньги» и т.п. в модерацию
@@ -336,6 +360,7 @@ class Worker:
                             verdict = scam_check(post.get("text", ""))
                             if self.cfg.scam_filter_enabled and verdict.score >= SCAM_BLOCK_SCORE:
                                 skipped += 1
+                                reasons["scam"] += 1
                                 log.info("Скам-фильтр: пост %s/%s пропущен (%s)",
                                          ch.name, post["id"],
                                          ", ".join(verdict.reasons))
@@ -353,6 +378,7 @@ class Worker:
                             pv.url = f"https://t.me/{ch.name}/{post['id']}"
                             if not pv.has_direct_contact:
                                 skipped += 1
+                                reasons["no_contact"] += 1
                                 continue  # прямой контакт рекрутера — обязательное требование
                             # v1.7 T3: автоодобрение не выводит из-под
                             # антискама — пост с 2–3 баллами (флаг, но не
@@ -368,11 +394,13 @@ class Worker:
                                 inserted += 1
                             else:
                                 skipped += 1
+                                reasons["dup"] += 1  # дубликат (fingerprint/dedup_key)
                     except Exception:  # noqa: BLE001 — пост не тянет канал (v1.7 T2)
                         log.exception("Канал %s: пост %s не обработан — пропускаю",
                                       ch.name, post.get("id"))
                         self._pass_errors += 1
                         skipped += 1
+                        reasons["error"] += 1
                         continue
                 inserted_total += inserted
                 skipped_total += skipped
@@ -393,6 +421,9 @@ class Worker:
                 log.info("Канал %s: +%d вакансий в модерацию", ch.name, inserted)
             if self.channel_pause:
                 await asyncio.sleep(self.channel_pause)  # пауза между каналами
+        # v1.8 T5: причины пропусков прохода — в пульс (run_once положит
+        # их в worker_last_stats.reasons)
+        self._pass_reasons = dict(reasons)
         return inserted_total, skipped_total
 
     async def hirify_pass(self, s: AsyncSession) -> tuple[int, int]:

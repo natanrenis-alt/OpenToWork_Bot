@@ -280,7 +280,9 @@ class KV(Base):
     __tablename__ = "kv"
 
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
-    value: Mapped[str] = mapped_column(String(128), default="")
+    # v1.8 T5: 512 — в пульс worker_last_stats добавлены причины пропуска
+    # постов (reasons), JSON перестал помещаться в 128 символов
+    value: Mapped[str] = mapped_column(String(512), default="")
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
 

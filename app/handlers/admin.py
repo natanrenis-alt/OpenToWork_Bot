@@ -85,6 +85,19 @@ def render_stats(stats: dict, short: bool = False) -> str:
         err_part = f", ошибок: {errors}" if errors > 0 else ""
         lines.append(f"Воркер: последний проход {worker_min} мин назад, "
                      f"+{stats.get('worker_inserted', 0)} вакансий{err_part}")
+        # v1.8 T5: причины пропуска постов — видно, ЧТО режет контент
+        # (нет контакта/не вакансия/язык/скам/дубль/старьё); показываем
+        # при наличии хотя бы одной причины, старые пульсы — без строки
+        reasons = stats.get("worker_reasons") or {}
+        if reasons:
+            lines.append(
+                "Пропуски: "
+                f"нет контакта {reasons.get('no_contact', 0)} · "
+                f"не вакансия {reasons.get('not_vacancy', 0)} · "
+                f"язык {reasons.get('lang', 0)} · "
+                f"скам {reasons.get('scam', 0)} · "
+                f"дубль {reasons.get('dup', 0)} · "
+                f"старьё {reasons.get('old', 0)}")
     else:
         lines.append("Воркер: нет данных (ещё не выходил на связь)")
     return "\n".join(lines)

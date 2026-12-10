@@ -158,6 +158,35 @@ def _ensure_column(conn, table: str, column: str, ddl: str) -> bool:
     return True
 
 
+def _widen_column(conn, table: str, column: str, ddl_type: str,
+                  marker: str) -> bool:
+    """v1.8 T5: безопасное расширение ТИПА колонки (kv.value 128→512).
+
+    Новый ALTER для уже существующей колонки: PostgreSQL расширяет
+    varchar метаданными (без rewrite) — выполняем, если тип ещё старый;
+    SQLite длину varchar не enforcing и ALTER COLUMN не поддерживает —
+    там делать нечего, пропускаем молча. В отличие от _ensure_column,
+    ошибки НЕ роняют старт: расширение косметическое для старых баз,
+    свежие создаются сразу с новым типом из модели.
+    """
+    from sqlalchemy import inspect
+
+    try:
+        if conn.dialect.name != "postgresql":
+            return False
+        col = next((c for c in inspect(conn).get_columns(table)
+                    if c["name"] == column), None)
+        if col is None or marker in str(col.get("type", "")):
+            return False
+        conn.execute(text(
+            f"ALTER TABLE {table} ALTER COLUMN {column} TYPE {ddl_type}"))
+        return True
+    except Exception:  # noqa: BLE001 — расширение типа не критично
+        log.info("Тип %s.%s не расширен до %s — не блокируем старт",
+                 table, column, ddl_type)
+        return False
+
+
 def _run_migrations(conn) -> int:
     """Колонки + индексы в одной транзакции инициализации. Возвращает
     число добавленных колонок."""
@@ -175,6 +204,9 @@ def _run_migrations(conn) -> int:
         except Exception:
             log.exception("Миграция индекса провалилась: %s", stmt)
             raise
+    # v1.8 T5: kv.value String(128) → String(512) — пульс воркера с
+    # причинами пропусков (reasons) не помещается в 128 символов
+    _widen_column(conn, "kv", "value", "VARCHAR(512)", "512")
     return added
 
 

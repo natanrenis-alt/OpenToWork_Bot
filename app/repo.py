@@ -1661,6 +1661,7 @@ async def admin_stats(s) -> dict:
     worker_min_ago: int | None = None
     worker_inserted = 0
     worker_errors = 0
+    worker_reasons: dict[str, int] = {}
     hb_raw = await kv_get(s, "worker_heartbeat")
     if hb_raw:
         try:
@@ -1680,9 +1681,17 @@ async def admin_stats(s) -> dict:
             # v1.7 T2: сколько «ядовитых» постов/карточек упало за последний
             # проход; старые пульсы без ключа errors читаем как 0
             worker_errors = int(parsed_stats.get("errors", 0) or 0)
+            # v1.8 T5: причины пропуска постов последнего прохода; старые
+            # пульсы без ключа reasons читаем как пустой словарь
+            raw_reasons = parsed_stats.get("reasons") or {}
+            if isinstance(raw_reasons, dict):
+                worker_reasons = {
+                    str(k): int(v) for k, v in raw_reasons.items()
+                    if isinstance(v, (int, float))}
         except (ValueError, TypeError):
             worker_inserted = 0
             worker_errors = 0
+            worker_reasons = {}
 
     return {
         "users": await _count(User, User.blocked.is_(False)),
@@ -1716,4 +1725,6 @@ async def admin_stats(s) -> dict:
         "worker_min_ago": worker_min_ago,
         "worker_inserted": worker_inserted,
         "worker_errors": worker_errors,
+        # v1.8 T5: причины пропуска постов последнего прохода воркера
+        "worker_reasons": worker_reasons,
     }
