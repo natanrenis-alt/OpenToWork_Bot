@@ -39,11 +39,14 @@ def _is_member(member) -> bool:
 
 class Gate:
     def __init__(self, channel: str, chat: str, cache_sec: int = 300,
-                 neg_cache_sec: int = 10) -> None:
+                 neg_cache_sec: int = 10, enabled: bool = True) -> None:
         self.channel = channel.lstrip("@")
         self.chat = chat.lstrip("@")
         self.cache_sec = cache_sec
         self.neg_cache_sec = neg_cache_sec
+        # v1.9 T5: выключенный гейт (GATE_ENABLED=false) всегда пропускает —
+        # аварийный рубильник без обращений к Telegram
+        self.enabled = enabled
         self._cache: dict[int, tuple[float, bool]] = {}
 
     async def check(self, bot: Bot, user_id: int) -> bool | None:
@@ -58,6 +61,8 @@ class Gate:
         D4: кэш ограничен — при >5000 записей перед поиском выбрасываем
         просроченные (раньше словарь рос без ограничений).
         """
+        if not self.enabled:
+            return True
         now = time.monotonic()
         if len(self._cache) > _CACHE_MAX_ENTRIES:
             self._cleanup(now)
@@ -94,6 +99,8 @@ class Gate:
     async def self_check(self, bot: Bot) -> None:
         """Бот должен быть админом в обоих чатах — иначе getChatMember не
         отдаёт статусы участников и гейт всегда отвечает «не подписан»."""
+        if not self.enabled:
+            return
         for target in (f"@{self.channel}", f"@{self.chat}"):
             try:
                 member = await bot.get_chat_member(target, bot.id)

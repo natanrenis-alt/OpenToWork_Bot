@@ -595,8 +595,10 @@ async def main() -> None:
               default=DefaultBotProperties(parse_mode="HTML"))
     admin_bot = Bot(cfg.admin_bot_token,
                     default=DefaultBotProperties(parse_mode="HTML"))
+    # v1.9 T5: GATE_ENABLED=false — аварийный рубильник, гейт всегда пропускает
     gate = Gate(cfg.gate_channel, cfg.gate_chat, cfg.gate_cache_sec,
-                neg_cache_sec=cfg.gate_neg_cache_sec)
+                neg_cache_sec=cfg.gate_neg_cache_sec,
+                enabled=cfg.gate_enabled)
     # F2: гейт в Ctx — фоновой доставке (instant, дайджесты) он перепроверяет
     # подписку перед каждой отправкой: отписавшиеся больше не получают
     # карточки в фоне (клик-пути и так гейтятся middleware)

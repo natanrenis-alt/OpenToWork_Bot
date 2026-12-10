@@ -91,6 +91,13 @@ class Config:
     # --- гейт подписки: канал + чат, без них бот не пускает ---
     gate_channel: str = field(default_factory=lambda: _env("GATE_CHANNEL", "Gambleworkvac"))
     gate_chat: str = field(default_factory=lambda: _env("GATE_CHAT", "gambleworkchat"))
+    # v1.9 T5: аварийные рубильники. GATE_ENABLED=false — Gate всегда
+    # пропускает (без обращений к Telegram); VERIFY_ENABLED=false — не
+    # спрашиваем пример «человек ли ты». Дефолты — прежнее поведение
+    gate_enabled: bool = field(default_factory=lambda: _env_bool(
+        "GATE_ENABLED", True))
+    verify_enabled: bool = field(default_factory=lambda: _env_bool(
+        "VERIFY_ENABLED", True))
 
     # --- БД: PostgreSQL на Railway (DATABASE_URL), SQLite для локали/тестов ---
     database_url: str = field(default_factory=lambda: _env_db_url(

@@ -166,7 +166,8 @@ async def access_middleware(handler, event, data):
                     # по любым CallbackQuery (проверка была только у Message
                     # с «/») — кнопки визардов открывались без верификации.
                     current = await state.get_state() if state else None
-                    if not dbuser.verified_at:
+                    # v1.9 T5: VERIFY_ENABLED=false — пример не спрашиваем
+                    if ctx.cfg.verify_enabled and not dbuser.verified_at:
                         if isinstance(event, CallbackQuery):
                             if (event.data or "") not in ("gate:check", "verify:retry"):
                                 await _ask_verify()
@@ -244,7 +245,8 @@ async def cmd_start(m: Message, state: FSMContext, ctx: Ctx, gate: Gate,
             await m.answer(texts.WELCOME, reply_markup=gate_kb(
                 ctx.cfg.gate_channel, ctx.cfg.gate_chat))
             return
-        if not dbuser.verified_at:
+        # v1.9 T5: VERIFY_ENABLED=false — пример не спрашиваем
+        if ctx.cfg.verify_enabled and not dbuser.verified_at:
             # кулдаун верификации: новых примеров до его конца не выдаём
             left = repo.verify_lock_left(dbuser)
             if left > 0:
@@ -289,7 +291,8 @@ async def gate_check(cb: CallbackQuery, ctx: Ctx, gate: Gate, dbuser, state: FSM
         await cb.answer("🔒 Ещё не подписаны", show_alert=True)
         return
     await cb.answer()
-    if not dbuser.verified_at:
+    # v1.9 T5: VERIFY_ENABLED=false — пример не спрашиваем
+    if ctx.cfg.verify_enabled and not dbuser.verified_at:
         # кулдаун верификации: новых примеров до его конца не выдаём
         left = repo.verify_lock_left(dbuser)
         if left > 0:
