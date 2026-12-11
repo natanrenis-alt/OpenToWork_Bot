@@ -1,7 +1,7 @@
 # OpenToWork — образ для Railway (сервисы bot и worker из одного образа).
 # Сервис bot:    python -m app.runner
 # Сервис worker: python -m worker.main
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
