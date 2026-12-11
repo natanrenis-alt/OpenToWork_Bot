@@ -7,11 +7,15 @@
 """
 from __future__ import annotations
 
-import random
+import secrets
 from dataclasses import dataclass
 
 MAX_ATTEMPTS = 3
 COOLDOWN_SEC = 600
+
+# v2.1 T10: криптостойкий генератор (методы те же: randint, random),
+# чтобы верификацию «человек ли ты» нельзя было предсказать
+_rng = secrets.SystemRandom()
 
 
 @dataclass(frozen=True)
@@ -22,9 +26,9 @@ class MathTask:
 
 def make_task() -> MathTask:
     """Новый пример: a+b или a−b с неотрицательным ответом."""
-    a = random.randint(11, 89)
-    b = random.randint(5, 49)
-    if random.random() < 0.5:
+    a = _rng.randint(11, 89)
+    b = _rng.randint(5, 49)
+    if _rng.random() < 0.5:
         return MathTask(f"{a} + {b}", a + b)
     if a < b:
         a, b = b, a
