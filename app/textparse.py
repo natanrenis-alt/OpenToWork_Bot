@@ -13,8 +13,8 @@ from datetime import date
 from .parsing import (
     MENTION_BLOCKLIST, MENTION_RE, TELEGRAM_LINK_RE,
     TG_RESOLVE_RE, TG_SERVICE_PATHS, TG_USER_RE, TGContact, ParsedVacancy,
-    detect_grade, detect_work_format, is_bot_username, is_counter_line,
-    list_items_after, parse_salary, _GENERIC_TAGS,
+    detect_grade, detect_location, detect_work_format, is_bot_username,
+    is_counter_line, list_items_after, parse_salary, _GENERIC_TAGS,
 )
 
 # ---------------------------------------------------------------- заголовок
@@ -524,6 +524,13 @@ def parse_vacancy_text(
                     desc_lines[i] = ""
                     break
 
+    # v2.1 T8: формат считаем один раз — он нужен и detect_location;
+    # локация из свободного текста — только если метки не было,
+    # заданную меткой не перезаписываем (обрезка до 128 символов)
+    work_format = detect_work_format(body)
+    if not location:
+        location = detect_location(body, work_format=work_format)[:128]
+
     grade = detect_grade(body, title)
     employment = ""
     for rx, canon in _EMPLOYMENT_TOKENS:
@@ -541,10 +548,10 @@ def parse_vacancy_text(
         title=title.strip()[:90],
         company=company.strip()[:80],
         salary=parse_salary(body),
-        work_format=detect_work_format(body),
+        work_format=work_format,
         employment=employment,
         grade=grade,
-        location=location[:60],
+        location=location[:128],
         description=description,
         skills=_extract_skills(body, title),
         contacts=contacts,

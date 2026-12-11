@@ -151,6 +151,123 @@ def detect_work_format(page_text: str) -> str:
     return ""
 
 
+
+# ------------------------------------------------------------------ локация
+# v2.1 T8: словарь городов/стран для detect_location. Границы
+# (?<![\wа-яё])…(?![\wа-яё]) и re.I; регулярки со склонениями и
+# латиницей. «Московская» не матчится шаблоном москв(?:а|е|у|ы|ой),
+# «грузовик» — шаблоном грузи\w* (после «груз» идёт «о», не «и»).
+def _loc_re(body: str) -> re.Pattern:
+    return re.compile(rf"(?<![\wа-яё])(?:{body})(?![\wа-яё])", re.I)
+
+
+_LOCATIONS: tuple[tuple[str, re.Pattern], ...] = (
+    ("Лимасол", _loc_re(r"лимасол\w*|limassol")),
+    ("Кипр", _loc_re(r"кипр\w*|cyprus")),
+    ("Никосия", _loc_re(r"никоси\w*|nicosia")),
+    ("Мальта", _loc_re(r"мальт\w*|malta")),
+    ("Тбилиси", _loc_re(r"тбилиси|tbilisi")),
+    ("Батуми", _loc_re(r"батуми|batumi")),
+    ("Грузия", _loc_re(r"грузи\w*|georgia")),
+    ("Дубай", _loc_re(r"дуба\w*|dubai")),
+    ("ОАЭ", _loc_re(r"оаэ|uae")),
+    ("Белград", _loc_re(r"белград\w*|belgrade")),
+    ("Сербия", _loc_re(r"серб\w*|serbia")),
+    ("Варшава", _loc_re(r"варшав\w*|warsaw")),
+    ("Польша", _loc_re(r"польш\w*|poland")),
+    ("Прага", _loc_re(r"праг\w*|prague")),
+    ("Будапешт", _loc_re(r"будапешт\w*|budapest")),
+    ("Киев", _loc_re(r"киев\w*|kyiv|kiev")),
+    ("Минск", _loc_re(r"минск\w*|minsk")),
+    ("Ереван", _loc_re(r"ереван\w*|yerevan")),
+    ("Армения", _loc_re(r"армени\w*|armenia")),
+    ("Алматы", _loc_re(r"алмат\w*|almaty")),
+    ("Астана", _loc_re(r"астан\w*|astana")),
+    ("Ташкент", _loc_re(r"ташкент\w*|tashkent")),
+    ("Баку", _loc_re(r"баку|baku")),
+    ("Стамбул", _loc_re(r"стамбул\w*|istanbul")),
+    ("Турция", _loc_re(r"турц\w*|turkey")),
+    ("Лиссабон", _loc_re(r"лиссабон\w*|lisbon")),
+    ("Барселона", _loc_re(r"барселон\w*|barcelona")),
+    ("Берлин", _loc_re(r"берлин\w*|berlin")),
+    ("Лондон", _loc_re(r"лондон\w*|london")),
+    ("Амстердам", _loc_re(r"амстердам\w*|amsterdam")),
+    ("Рига", _loc_re(r"риг\w*|riga")),
+    ("Таллин", _loc_re(r"таллин\w*|tallinn")),
+    ("Вильнюс", _loc_re(r"вильнюс\w*|vilnius")),
+    ("Бухарест", _loc_re(r"бухарест\w*|bucharest")),
+    ("Таиланд", _loc_re(r"та[ий]ланд\w*|thailand")),
+    ("Москва", _loc_re(r"москв(?:а|е|у|ы|ой)|moscow")),
+    ("Санкт-Петербург", _loc_re(
+        r"санкт-петербург\w*|(?:спб|питер\w*|saint-petersburg|st\.?\s*petersburg)")),
+)
+
+# маркер, рядом с которым (<=40 символов) вхождение «уверенное»
+_LOCATION_MARKER_RE = re.compile(
+    r"(?i)(?:офис\w*|локаци\w*|location|город\w*|г\.|"
+    r"релокац\w+\s+(?:в|на)|relocation\s+to|office\s+in|"
+    r"based\s+in|находимся\s+в)")
+
+# «уверенно» для всего текста: явная релокация в посте
+_RELOCATE_RE = re.compile(r"релокац|relocat", re.I)
+
+_MARKER_GAP = 40
+
+
+def _near_marker(text: str, pos: int) -> bool:
+    """Вхождение на позиции pos стоит в пределах 40 символов после маркера."""
+    for m in _LOCATION_MARKER_RE.finditer(text):
+        if m.end() <= pos <= m.end() + _MARKER_GAP:
+            return True
+    return False
+
+
+def _first_line_span(text: str) -> tuple[int, int]:
+    """Границы первой непустой строки в исходном тексте (start, end)."""
+    pos = 0
+    for line in text.splitlines():
+        if line.strip():
+            stripped = line.lstrip()
+            start = pos + (len(line) - len(stripped))
+            return start, start + len(stripped.rstrip())
+        pos += len(line) + 1
+    return -1, -1
+
+
+def detect_location(text: str, *, work_format: str = "") -> str:
+    """v2.1 T8: локация вакансии из свободного текста.
+
+    Vacancy.location почти всегда пуст, если в посте нет метки
+    «Локация:». Ищем вхождения словаря _LOCATIONS и оставляем
+    «уверенные»:
+      · вхождение в пределах 40 символов после маркера (офис/локация/
+        город/г./релокация в/office in/based в/находимся в), ИЛИ
+      · вхождение в первой непустой строке текста, ИЛИ
+      · формат работы Onsite/Hybrid или в тексте есть релокац/relocat.
+    Возвращаем до 2 РАЗНЫХ канонических имён в порядке появления, через
+    « / ». Нет уверенных — пустая строка (карточка не покажет «Локация»).
+    """
+    if not text:
+        return ""
+    confident_all = (work_format in ("Onsite", "Hybrid")
+                     or _RELOCATE_RE.search(text) is not None)
+    first_start, first_end = _first_line_span(text)
+    found: list[tuple[str, int]] = []
+    for canon, rx in _LOCATIONS:
+        for m in rx.finditer(text):
+            p = m.start()
+            if (confident_all or _near_marker(text, p)
+                    or first_start <= p < first_end):
+                found.append((canon, p))
+    names: list[str] = []
+    for canon, _pos in sorted(found, key=lambda x: x[1]):
+        if canon not in names:
+            names.append(canon)
+        if len(names) == 2:
+            break
+    return " / ".join(names)
+
+
 # ------------------------------------------------------------------ грейды
 
 # Порядок важен: ищем с вершины карьерной лестницы вниз. Третий элемент
