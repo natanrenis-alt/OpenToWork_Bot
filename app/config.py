@@ -99,6 +99,11 @@ class Config:
         "GATE_ENABLED", True))
     verify_enabled: bool = field(default_factory=lambda: _env_bool(
         "VERIFY_ENABLED", True))
+    # v2.2 T6: рамки верификации: recruiter — пример только перед
+    # рекрутерскими действиями (кандидатский онбординг не пугаем;
+    # рекрутеров всё равно модерирует админ), all — как раньше, у всех
+    verify_scope: str = field(default_factory=lambda: _env(
+        "VERIFY_SCOPE", "recruiter"))
 
     # --- БД: PostgreSQL на Railway (DATABASE_URL), SQLite для локали/тестов ---
     database_url: str = field(default_factory=lambda: _env_db_url(
@@ -308,6 +313,9 @@ class Config:
         if self.log_level.upper() not in _LOG_LEVELS:
             errs.append(
                 f"LOG_LEVEL={self.log_level!r}: DEBUG|INFO|WARNING|ERROR|CRITICAL")
+        # v2.2 T6: рамки верификации
+        if self.verify_scope not in ("recruiter", "all"):
+            errs.append(f"VERIFY_SCOPE={self.verify_scope!r}: recruiter|all")
         return errs
 
 

@@ -186,7 +186,9 @@ class TestGateFlow:
         assert texts.VERIFY_ASK not in joined
         assert "gate:check" in markup_datas(gate_env.main_bot)
 
-    async def test_gate_check_after_subscribe_asks_math(self, gate_env):
+    async def test_gate_check_after_subscribe_shows_menu(self, gate_env):
+        """v2.2 T6: VERIFY_SCOPE=recruiter по умолчанию — «Проверить
+        подписку» ведёт сразу в меню, пример не спрашиваем."""
         gate_env.main_bot.session.results[GetChatMember] = member_left
         await feed(gate_env, upd(1, message=msg("/start", 77)))
         # пользователь подписался — мок переключается на member
@@ -194,7 +196,8 @@ class TestGateFlow:
         await feed(gate_env, upd(2, callback_query=cbq("gate:check", 77)))
         joined = "\n".join(tgmock.sent_texts(gate_env.main_bot))
         assert texts.GATE_OK in joined
-        assert "Решите пример" in joined
+        assert texts.ROLE_CHOICE in joined
+        assert "Решите пример" not in joined
 
     async def test_api_error_message_shows_unavailable_not_fail(self, gate_env):
         """v1.4: сбой Telegram API на обычном сообщении — «проверка
@@ -228,8 +231,11 @@ class TestGateFlow:
         assert not any("Ещё не подписаны" in t for t in alerts)
 
     async def test_correct_answer_leads_to_role_choice(self, gate_env):
+        """v2.2 T6: пример вызывает выбор рекрутерской роли; верный ответ
+        возвращает к выбору роли."""
         gate_env.main_bot.session.results[GetChatMember] = member_ok
-        await feed(gate_env, upd(1, callback_query=cbq("gate:check", 77)))
+        await feed(gate_env, upd(1, callback_query=cbq("role:rec", 77)))
+        assert "Решите пример" in "\n".join(tgmock.sent_texts(gate_env.main_bot))
         answer = await _verify_answer(gate_env, 77)
         await feed(gate_env, upd(2, message=msg(answer, 77)))
         joined = "\n".join(tgmock.sent_texts(gate_env.main_bot))
@@ -242,12 +248,15 @@ class TestGateFlow:
         joined = "\n".join(tgmock.sent_texts(gate_env.main_bot))
         assert texts.GATE_FAIL in joined
 
-    async def test_unverified_non_start_event_gets_math(self, gate_env):
+    async def test_unverified_recruiter_event_gets_math(self, gate_env):
+        """v2.2 T6: неверифицированный на рекрутерском действии получает
+        пример; /help больше не спрашивает (не рекрутерское)."""
         gate_env.main_bot.session.results[GetChatMember] = member_ok
         await feed(gate_env, upd(1, message=msg("/help", 78)))
+        assert "Решите пример" not in "\n".join(tgmock.sent_texts(gate_env.main_bot))
+        await feed(gate_env, upd(2, message=msg("/favorites", 78)))
         joined = "\n".join(tgmock.sent_texts(gate_env.main_bot))
         assert "Решите пример" in joined
-        assert not any("/vacancies" in t for t in tgmock.sent_texts(gate_env.main_bot))
 
 
 # ---------------------------------------------------------------- T7.1 точный /start

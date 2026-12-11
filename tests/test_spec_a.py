@@ -161,9 +161,31 @@ class TestDedupBackfillAndMigration:
 # ---------------------------------------------------------------- A4
 
 class TestVerifyCallbackHole:
+    async def test_unverified_cand_callback_opens_wizard(self, env):
+        """v2.2 T6: VERIFY_SCOPE=recruiter — неверифицированный в
+        waiting_answer жмёт role:cand и попадает в онбординг кандидата
+        (пример математикой кандидатские действия не сторожит)."""
+        from dataclasses import replace
+
+        from app.handlers.candidate import CandW
+        env.ctx.cfg = replace(env.ctx.cfg, verify_scope="recruiter")
+        async with env.sessions() as s:
+            await repo.upsert_user(s, 55, "u55")  # без verified_at
+            await s.commit()
+        await set_state(env, 55, Verify.waiting_answer,
+                        {"vq": "2 + 2", "va": 4, "attempts": 3})
+        await feed(env, upd(1, callback_query=cbq("role:cand", 55)))
+        sent = tgmock.sent_texts(env.main_bot)
+        assert texts.CONSENT_ASK in sent  # визард кандидата начался
+        assert await get_state(env, 55) == CandW.consent.state
+
     async def test_unverified_callback_gets_task_not_wizard(self, env):
-        """Неверифицированный в waiting_answer жмёт role:cand — получает
-        новый пример, а не визард (A4)."""
+        """A4 в режиме VERIFY_SCOPE=all: неверифицированный в
+        waiting_answer жмёт role:cand — получает новый пример, а не
+        визард (прежнее поведение сохранено для all)."""
+        from dataclasses import replace
+
+        env.ctx.cfg = replace(env.ctx.cfg, verify_scope="all")
         async with env.sessions() as s:
             await repo.upsert_user(s, 55, "u55")  # без verified_at
             await s.commit()

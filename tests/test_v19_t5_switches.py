@@ -110,8 +110,13 @@ class TestVerifyDisabled:
         assert texts.GATE_OK in _texts(env)
 
     async def test_defaults_still_ask_example(self, env, sessions):
-        """Дефолт: неверифицированный получает пример (прежнее поведение)."""
+        """v2.2 T6: дефолт (VERIFY_SCOPE=recruiter) — пример только на
+        рекрутерском действии; /start неверифицированного — сразу меню."""
         await feed(env, upd(1, message=msg("/start", 55, 1)))
+        assert not any(t.startswith(texts.VERIFY_ASK.split("{")[0])
+                       for t in _texts(env))
+        assert texts.ROLE_CHOICE in _texts(env)
+        await feed(env, upd(2, message=msg("/post", 55, 2)))
         assert any(t.startswith(texts.VERIFY_ASK.split("{")[0])
                    for t in _texts(env))
         async with sessions() as s:

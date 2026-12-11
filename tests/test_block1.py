@@ -51,8 +51,10 @@ async def wrong_answers(env, uid: int, n: int = 3) -> None:
 
 class TestVerifyCooldown:
     async def test_three_wrong_answers_set_lock(self, env):
+        # v2.2 T6: пример выдаётся на рекрутерское действие (/start больше
+        # не спрашивает — дефолт VERIFY_SCOPE=recruiter)
         uid = 77
-        await feed(env, upd(1, message=msg("/start", uid)))
+        await feed(env, upd(1, message=msg("/post", uid)))
         assert await get_state(env, uid) is not None  # пример выдан
         await wrong_answers(env, uid)
         assert texts.VERIFY_EXHAUSTED in sent(env.main_bot)
@@ -64,7 +66,7 @@ class TestVerifyCooldown:
 
     async def test_retry_refused_while_locked(self, env):
         uid = 77
-        await feed(env, upd(1, message=msg("/start", uid)))
+        await feed(env, upd(1, message=msg("/post", uid)))
         await wrong_answers(env, uid)
         tgmock.sent_texts(env.main_bot).clear()
         await feed(env, upd(10, callback_query=cbq("verify:retry", uid)))
@@ -75,7 +77,7 @@ class TestVerifyCooldown:
     async def test_retry_handler_respects_lock(self, env):
         """verify:retry, пройдя мимо middleware (состояние ещё активно)."""
         uid = 77
-        await feed(env, upd(1, message=msg("/start", uid)))
+        await feed(env, upd(1, message=msg("/post", uid)))
         await wrong_answers(env, uid, n=2)  # осталась одна попытка, state жив
         async with env.sessions() as s:
             await repo.set_verify_lock(s, uid, COOLDOWN_SEC)
@@ -86,7 +88,7 @@ class TestVerifyCooldown:
 
     async def test_retry_after_cooldown_issues_new_task(self, env):
         uid = 77
-        await feed(env, upd(1, message=msg("/start", uid)))
+        await feed(env, upd(1, message=msg("/post", uid)))
         await wrong_answers(env, uid)
         # сдвигаем блокировку в прошлое
         async with env.sessions() as s:

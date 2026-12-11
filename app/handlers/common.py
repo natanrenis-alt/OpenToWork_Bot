@@ -54,6 +54,61 @@ def lock_minutes(left: int) -> int:
     return max(1, (left + 59) // 60)
 
 
+# v2.2 T6: рекрутерские действия — только перед ними спрашивается пример
+# «человек ли ты» при VERIFY_SCOPE=recruiter (кандидатский онбординг не
+# пугаем: рекрутеров всё равно модерирует админ). Префиксы колбэков —
+# обработчики app/handlers/recruiter.py (F.data в том файле);
+# role:rec/role:both живут в common.py и перечислены явно.
+RECRUITER_CB_PREFIXES: tuple[str, ...] = (
+    "post:start", "search:start",            # вход в визарды публикации/поиска
+    "skip:rec_", "skip:vac_",                 # пропуски шагов визардов рекрутера
+    "vmode:",                                  # выбор режима вакансии (текст/шаги)
+    "appl:",                                   # решения по откликам
+    "cv:", "vid:",                            # выгрузка CV/видео кандидатов
+    "ext:",                                    # продление вакансии
+    "fav:",                                    # избранное рекрутера
+    "liker:",                                  # лайки анкет
+    "myvac:",                                  # мои вакансии
+    "report:r:", "repr:",                     # репорты на анкеты
+    "sf:", "sfl:", "sfr:", "spg:",           # фильтры/пагинация поиска кандидатов
+    "vfm:", "vlv:",                           # просмотр кандидата из выдачи
+)
+# команды рекрутера и кнопки постоянной reply-клавиатуры
+RECRUITER_COMMANDS = frozenset(("/post", "/search", "/favorites",
+                                "/myvacancies"))
+RECRUITER_REPLY_BUTTONS = frozenset(("📋 Разместить", "🔎 Кандидаты"))
+# FSM-группы рекрутера (app/handlers/recruiter.py): состояние вида
+# "RecW:name" — проверяем по префиксу имени группы
+RECRUITER_STATE_PREFIXES = ("RecW", "VacW", "Search")
+
+
+def _first_word(text: str) -> str:
+    """Первое слово сообщения в нижнем регистре без @bot-хвоста."""
+    return (text or "").strip().split(maxsplit=1)[0].split("@")[0].lower() \
+        if (text or "").strip() else ""
+
+
+def is_recruiter_action(event, state: str | None) -> bool:
+    """v2.2 T6: событие — рекрутерское действие?
+
+    Колбэки role:rec/role:both, префиксы обработчиков recruiter.py,
+    команды /post /search /favorites /myvacancies, reply-кнопки
+    «📋 Разместить»/«🔎 Кандидаты» и FSM-состояния групп рекрутера."""
+    if isinstance(event, CallbackQuery):
+        data = event.data or ""
+        return (data in ("role:rec", "role:both")
+                or data.startswith(RECRUITER_CB_PREFIXES))
+    if isinstance(event, Message):
+        if event.text in RECRUITER_REPLY_BUTTONS:
+            return True
+        if _first_word(event.text or "") in RECRUITER_COMMANDS:
+            return True
+    # сообщение внутри визарда/состояния рекрутера (RecW/VacW/Search)
+    if state:
+        return state.startswith(RECRUITER_STATE_PREFIXES)
+    return False
+
+
 def is_start_command(event) -> bool:
     """Точное совпадение команды /start (T7.1).
 
@@ -168,29 +223,45 @@ async def access_middleware(handler, event, data):
                     # по любым CallbackQuery (проверка была только у Message
                     # с «/») — кнопки визардов открывались без верификации.
                     current = await state.get_state() if state else None
-                    # v1.9 T5: VERIFY_ENABLED=false — пример не спрашиваем
+                    # v1.9 T5: VERIFY_ENABLED=false — пример не спрашиваем.
+                    # v2.2 T6: VERIFY_SCOPE=recruiter — пример только перед
+                    # рекрутерскими действиями (кандидатский онбординг
+                    # проходит без него); all — как раньше, у всех
                     if ctx.cfg.verify_enabled and not dbuser.verified_at:
-                        if isinstance(event, CallbackQuery):
-                            if (event.data or "") not in ("gate:check", "verify:retry"):
-                                await _ask_verify()
-                                await session.commit()  # FSM-запись переживает выход
-                                return
-                        else:
-                            if current != Verify.waiting_answer:
-                                await _ask_verify()
-                                await session.commit()
-                                return
-                            # команды посреди верификации не уводят из проверки
-                            # (кроме /start, который сам разрулит первичный флоу;
-                            # точное совпадение — T7.1: /startfoo это просто
-                            # команда, она возвращает к примеру)
-                            if (current == Verify.waiting_answer
-                                    and isinstance(event, Message)
-                                    and (event.text or "").startswith("/")
-                                    and not is_start_command(event)):
-                                await _ask_verify()
-                                await session.commit()
-                                return
+                        needs_verify = (
+                            ctx.cfg.verify_scope == "all"
+                            or is_recruiter_action(event, current))
+                        if needs_verify:
+                            if isinstance(event, CallbackQuery):
+                                if (event.data or "") not in ("gate:check",
+                                                               "verify:retry"):
+                                    # сценарий продолжится после верного
+                                    # ответа: выбор роли покажем заново
+                                    if (event.data or "") in ("role:rec",
+                                                               "role:both") \
+                                            and state:
+                                        await state.update_data(
+                                            verify_next="role_pick")
+                                    await _ask_verify()
+                                    await session.commit()  # FSM-запись переживает выход
+                                    return
+                            else:
+                                if current != Verify.waiting_answer:
+                                    await _ask_verify()
+                                    await session.commit()
+                                    return
+                                # команды посреди верификации не уводят из
+                                # проверки (кроме /start, который сам
+                                # разрулит первичный флоу; точное совпадение
+                                # — T7.1: /startfoo это просто команда, она
+                                # возвращает к примеру)
+                                if (current == Verify.waiting_answer
+                                        and isinstance(event, Message)
+                                        and (event.text or "").startswith("/")
+                                        and not is_start_command(event)):
+                                    await _ask_verify()
+                                    await session.commit()
+                                    return
 
             data["dbuser"] = dbuser
             data["session"] = session
@@ -305,8 +376,11 @@ async def cmd_start(m: Message, state: FSMContext, ctx: Ctx, gate: Gate,
             await m.answer(texts.WELCOME, reply_markup=gate_kb(
                 ctx.cfg.gate_channel, ctx.cfg.gate_chat))
             return
-        # v1.9 T5: VERIFY_ENABLED=false — пример не спрашиваем
-        if ctx.cfg.verify_enabled and not dbuser.verified_at:
+        # v1.9 T5: VERIFY_ENABLED=false — пример не спрашиваем.
+        # v2.2 T6: и при VERIFY_SCOPE=recruiter — пример только перед
+        # рекрутерскими действиями (middleware), /start сразу ведёт в меню
+        if (ctx.cfg.verify_enabled and ctx.cfg.verify_scope == "all"
+                and not dbuser.verified_at):
             # кулдаун верификации: новых примеров до его конца не выдаём
             left = repo.verify_lock_left(dbuser)
             if left > 0:
@@ -351,8 +425,10 @@ async def gate_check(cb: CallbackQuery, ctx: Ctx, gate: Gate, dbuser, state: FSM
         await cb.answer("🔒 Ещё не подписаны", show_alert=True)
         return
     await cb.answer()
-    # v1.9 T5: VERIFY_ENABLED=false — пример не спрашиваем
-    if ctx.cfg.verify_enabled and not dbuser.verified_at:
+    # v1.9 T5: VERIFY_ENABLED=false — пример не спрашиваем.
+    # v2.2 T6: VERIFY_SCOPE=recruiter — то же самое: сразу меню
+    if (ctx.cfg.verify_enabled and ctx.cfg.verify_scope == "all"
+            and not dbuser.verified_at):
         # кулдаун верификации: новых примеров до его конца не выдаём
         left = repo.verify_lock_left(dbuser)
         if left > 0:
@@ -485,8 +561,15 @@ async def verify_answer(m: Message, state: FSMContext, ctx: Ctx, session):
     attempts = int(data.get("attempts", MAX_ATTEMPTS))
     if check_answer(task, m.text):
         await repo.set_verified(session, m.from_user.id)
+        data = await state.get_data()
+        next_action = data.get("verify_next")
         await state.clear()
         await m.answer(texts.VERIFY_OK)
+        # v2.2 T6: верификацию вызвал выбор рекрутерской роли — продолжаем
+        # сценарий: снова показываем выбор роли
+        if next_action == "role_pick":
+            await m.answer(texts.ROLE_CHOICE, reply_markup=role_choice_kb())
+            return
         dbuser = await repo.get_user(session, m.from_user.id)
         await show_main_menu(m, state, ctx, dbuser, session)
         return
