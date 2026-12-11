@@ -47,7 +47,7 @@ class User(Base):
     # входящем апдейте / my_chat_member (P0-4). banned — настоящий бан админом.
     blocked: Mapped[bool] = mapped_column(Boolean, default=False)
     banned: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, server_default=func.now())
     last_seen: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
     candidate: Mapped["CandidateProfile"] = relationship(back_populates="user", cascade="all, delete-orphan")
