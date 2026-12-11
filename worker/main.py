@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import repo
-from app.config import Config, load_config
+from app.config import Config, load_config, setup_logging
 from app.db import init_db, make_engine, make_session_factory
 from app.obs import alert_admin, traceback_tail
 from app.parsing import is_allowed_language
@@ -681,10 +681,10 @@ class Worker:
 
 
 async def main() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = load_config()
+    # v2.1 T2: уровень логов — из LOG_LEVEL (раньше basicConfig(level=INFO)
+    # игнорировал его); формат ставится только если у root нет handlers
+    setup_logging(cfg.log_level)
     worker = Worker(cfg)
     # v1.7 T6: Railway шлёт SIGTERM при деплое — раньше процесс обрывался
     # посреди прохода. Теперь сигнал мягко будит паузу и завершает цикл;

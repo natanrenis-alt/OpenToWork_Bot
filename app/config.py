@@ -6,6 +6,7 @@ SQLite в ./data, без токенов (тесты ходят в моки, а �
 """
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -247,6 +248,33 @@ class Config:
 
     def is_admin(self, user_id: int) -> bool:
         return user_id in self.admin_ids
+
+
+# v2.1 T2: допустимые имена уровней логирования (setup_logging, Config.validate)
+_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
+
+log = logging.getLogger("otw.config")
+
+
+def setup_logging(level_name: str) -> None:
+    """v2.1 T2: применить LOG_LEVEL к корневому логгеру.
+
+    Раньше обе точки входа (app.runner и worker.main) звали
+    basicConfig(level=INFO): переменная LOG_LEVEL читалась в конфиг,
+    но на уровень логов не влияла. Здесь — единая настройка для обоих
+    сервисов: формат ставим basicConfig'ом только если у root ещё нет
+    handlers, уровень — всегда setLevel. force=True не используем: он
+    срывает handler, добавленный pytest'ом, и ломает caplog.
+    """
+    level = getattr(logging, (level_name or "").upper(), None)
+    if not isinstance(level, int):
+        level = logging.INFO
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger().setLevel(level)
+    if (level_name or "").upper() not in _LOG_LEVELS:
+        log.warning("Неизвестный LOG_LEVEL=%r — использую INFO", level_name)
 
 
 def load_config() -> Config:

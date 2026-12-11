@@ -223,6 +223,7 @@ Railway-секретов скрипт записывает только Secrets 
 | `BROWSE_PAGE_SIZE` / `SEARCH_PAGE_SIZE` | `5` / `4` | размер страниц ленты/поиска |
 | `MODERATION_ENABLED` | `true` | насос карточек в предложку (для smoke-прогонов можно выключить) |
 | `SEND_DELAY` / `BROADCAST_DELAY` | `0.05` / `0.06` | паузы между сообщениями (флуд-контроль) |
+| `LOG_LEVEL` | `INFO` | уровень логов обоих сервисов (v2.1 T2: `DEBUG`/`WARNING`/`ERROR`/`CRITICAL`; неизвестное значение — `INFO` с предупреждением) |
 | `GATE_CHANNEL` / `GATE_CHAT` | `Gambleworkvac` / `gambleworkchat` | гейт подписки |
 | `GATE_ENABLED` | `true` | `false` — аварийный рубильник: гейт подписки всегда пропускает, без обращений к Telegram (v1.9) |
 | `VERIFY_ENABLED` | `true` | `false` — не спрашивать пример «человек ли ты» при верификации (v1.9) |

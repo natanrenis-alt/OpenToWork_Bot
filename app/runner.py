@@ -38,7 +38,7 @@ from sqlalchemy import select
 
 from app import repo, texts
 from app.adminbot import render_moderation_card, router as adminbot_router
-from app.config import load_config
+from app.config import load_config, setup_logging
 from app.db import init_db, make_engine, make_session_factory
 from app.distribution import Ctx, instant_delivery_tick, run_digests
 from app.fsm_storage import DbStorage
@@ -590,10 +590,10 @@ async def instant_loop(ctx: Ctx) -> None:
 
 
 async def main() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = load_config()
+    # v2.1 T2: уровень логов — из LOG_LEVEL (раньше basicConfig(level=INFO)
+    # игнорировал его); формат ставится только если у root нет handlers
+    setup_logging(cfg.log_level)
     if not cfg.bot_token or not cfg.admin_bot_token:
         raise SystemExit("Нужны BOT_TOKEN и ADMIN_BOT_TOKEN (см. .env.example)")
     if not cfg.admin_ids:
