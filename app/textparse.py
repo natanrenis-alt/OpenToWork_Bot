@@ -150,6 +150,31 @@ def _channel_names_in_text(text: str) -> set[str]:
     return names
 
 
+# v2.3: футер «Больше вакансий в канале: @xxx» — подпись канала, а не контакт
+# рекрутера. Строка с признаком футера и БЕЗ признака контакта
+# («писать», «контакт», «резюме», «apply», «dm» …) контактов не даёт.
+_FOOTER_CUE_RE = re.compile(
+    r"(?i)(?:наш\w*\s+(?:канал|чат)|подпи[сш]\w+|больше\s+вакансий|ещ[её]\s+вакансии"
+    r"|вакансии\s+(?:тут|здесь|в\s+канале)|канал|(?<![\wа-яё])чат(?![\wа-яё])"
+    r"|channel|subscribe|join\s+us|more\s+(?:jobs|vacancies)|our\s+(?:channel|chat))")
+_CONTACT_CUE_RE = re.compile(
+    r"(?i)(?:(?<![\wа-яё])(?:писа\w+|пиши\w*|контакт\w*|резюме|отклик\w*|связ\w+|рекрутер\w*)"
+    r"|(?<![\wа-яё])hr(?![\wа-яё])|contact|apply|(?<![\w])dm(?![\w])|(?<![\w])cv(?![\w])"
+    r"|resume|recruiter|telegram|(?<![\wа-яё])(?:тг|tg|тлг)(?![\wа-яё]))")
+
+
+def _footer_spans(text: str) -> list[tuple[int, int]]:
+    """Диапазоны символов строк-футеров (подпись канала без контакта)."""
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    for ln in (text or "").split("\n"):
+        end = pos + len(ln)
+        if _FOOTER_CUE_RE.search(ln) and not _CONTACT_CUE_RE.search(ln):
+            spans.append((pos, end))
+        pos = end + 1
+    return spans
+
+
 def collect_contacts(text: str, *, blocklist: frozenset[str] = frozenset()) -> list[TGContact]:
     """TG-контакты из текста: t.me/ссылки, tg://…, @упоминания (приоритет: ссылки).
 
@@ -162,6 +187,10 @@ def collect_contacts(text: str, *, blocklist: frozenset[str] = frozenset()) -> l
     contacts: list[TGContact] = []
     seen: set[str] = set()
     channelish = _channel_names_in_text(text)
+    footers = _footer_spans(text)
+
+    def _in_footer(pos: int) -> bool:
+        return any(a <= pos <= b for a, b in footers)
 
     def _add(c: TGContact) -> None:
         key = f"{c.kind}:{c.value.lower()}"
@@ -172,6 +201,8 @@ def collect_contacts(text: str, *, blocklist: frozenset[str] = frozenset()) -> l
 
     for m in TG_RESOLVE_RE.finditer(text):
         u = m.group(1).strip().lstrip("@")
+        if _in_footer(m.start()):
+            continue
         if (u.lower() in MENTION_BLOCKLIST or u.lower() in blocklist
                 or is_bot_username(u) or u.lower() in channelish):
             continue
@@ -189,6 +220,8 @@ def collect_contacts(text: str, *, blocklist: frozenset[str] = frozenset()) -> l
             continue
         if username.startswith("+"):
             continue
+        if not rest and _in_footer(m.start()):
+            continue
         if rest:  # t.me/channel/123 — пост в канале
             _add(TGContact("channel", username + rest, f"{username}{rest}",
                            f"https://t.me/{username}{rest}", "body"))
@@ -200,6 +233,8 @@ def collect_contacts(text: str, *, blocklist: frozenset[str] = frozenset()) -> l
     for m in MENTION_RE.finditer(text):
         u = m.group(1).strip().lstrip("@")
         low = u.lower()
+        if _in_footer(m.start()):
+            continue
         if (low in MENTION_BLOCKLIST or low in TG_SERVICE_PATHS or low in blocklist
                 or len(u) < 4 or is_bot_username(u) or low in channelish):
             continue

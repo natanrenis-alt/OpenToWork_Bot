@@ -600,10 +600,13 @@ class TestRunOnceIsolation:
 
 class TestChannelSignature:
     def test_extra_blocklist_excludes_username(self):
+        # v2.3 T4: строка-подписка («Подписывайтесь @x») — футер и без
+        # блоклиста контактом не считается, поэтому блоклист проверяем на
+        # обычном упоминании с признаком контакта
         text = ("Senior Python Developer\nУдалённо, 3000$.\n"
-                "Опыт от 3 лет.\nПодписывайтесь @my_channel")
+                "Опыт от 3 лет.\nПисать: @my_channel")
         pv_free = parse_vacancy_text(text, source="x", external_id="x:1")
-        assert pv_free.has_direct_contact  # без блоклиста подпись — «контакт»
+        assert pv_free.has_direct_contact  # без блоклиста упоминание — «контакт»
         pv_blocked = parse_vacancy_text(text, source="x", external_id="x:2",
                                         extra_blocklist=frozenset({"my_channel"}))
         assert not pv_blocked.has_direct_contact
