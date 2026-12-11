@@ -278,7 +278,7 @@ Railway-секретов скрипт записывает только Secrets 
 ## Стек
 
 Python 3.12 · aiogram 3.31+ · SQLAlchemy 2 (async, PostgreSQL/SQLite) ·
-httpx + curl_cffi (имперсонация Chrome для t.me и hirify) · pytest (1373
+httpx + curl_cffi (имперсонация Chrome для t.me и hirify) · pytest (1383
 тестов, включая хендлеры через `Dispatcher.feed_update`; SQLite и PostgreSQL;
 4 диалект-зависимых — pg_trgm-миграция и advisory-лок лидера планировщиков,
 на SQLite пропускаются) · ruff · Docker · Railway.
