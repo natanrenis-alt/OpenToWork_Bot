@@ -37,7 +37,7 @@ from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import ErrorEvent, Update
 from sqlalchemy import select
 
-from app import repo, texts
+from app import health, repo, texts
 from app.adminbot import render_moderation_card, router as adminbot_router
 from app.config import load_config, setup_logging
 from app.db import init_db, make_engine, make_session_factory
@@ -67,19 +67,17 @@ MSK = ZoneInfo("Europe/Moscow")
 POLLING_WAIT_SEC = 2          # пауза между попытками забрать polling-lock
 POLLING_WAIT_LOG_SEC = 30     # лог «жду polling-lock» — не чаще раза в 30 с
 POLLING_WATCHDOG_SEC = 10     # период проверки, что polling-lock ещё наш
-# v2.2 T4: health-эндпоинт — петля старше LOOP_STALE_SEC = 503
-LOOP_STALE_SEC = 300
+# v2.2 T4: health-эндпоинт — петля старше LOOP_STALE_SEC = 503.
+# v2.4 T1: механика (пульсы, /health, сервер на PORT) — в app/health.py,
+# общий модуль с воркером; здесь — привязка к петлям бота (pump/tick/instant).
+# LOOP_STALE_SEC/_LOOP_BEAT/_beat — те же объекты, что в app/health
+# (тесты v2.2 ходят к ним через runner).
+LOOP_STALE_SEC = health.LOOP_STALE_SEC
+_LOOP_BEAT = health._LOOP_BEAT
+_beat = health.beat
+health_payload_for = health.payload
 
-# v2.2 T4: «пульс» фоновых петель — time.monotonic() начала каждой
-# итерации (в том числе когда не лидер). GET /health отвечает, сколько
-# секунд прошло с последней итерации каждой петли; петля старше
-# LOOP_STALE_SEC — сервис считается нездоровым (503).
-_LOOP_BEAT: dict[str, float] = {}
-
-
-def _beat(name: str) -> None:
-    """v2.2 T4: отметить начало итерации петли name (pump/tick/instant)."""
-    _LOOP_BEAT[name] = time.monotonic()
+BOT_LOOPS = ("pump", "tick", "instant")
 
 # счётчик неудач отправки по вакансии: после PUMP_MAX_FAILS снимаем с очереди
 _PUMP_FAILS: dict[int, int] = {}
@@ -636,21 +634,14 @@ async def instant_loop(ctx: Ctx) -> None:
 
 
 def health_payload(now: float | None = None) -> tuple[int, dict]:
-    """v2.2 T4: тело и статус ответа /health.
+    """v2.2 T4: тело и статус ответа /health (петли бота pump/tick/instant).
 
-    Возвращает (HTTP-статус, JSON-тело): возраст каждой петли (pump/tick/
-    instant) в секундах с последней итерации. Любая петля старше
-    LOOP_STALE_SEC (или ни разу не билась) — 503, иначе 200 со статусом ok.
+    Возвращает (HTTP-статус, JSON-тело): возраст каждой петли в секундах
+    с последней итерации. Любая петля старше LOOP_STALE_SEC (или ни разу
+    не билась) — 503, иначе 200 со статусом ok. v2.4 T1: считает
+    app/health.py — общий модуль с воркером.
     """
-    now = time.monotonic() if now is None else now
-    loops: dict[str, float | None] = {}
-    for name in ("pump", "tick", "instant"):
-        beat = _LOOP_BEAT.get(name)
-        loops[name] = None if beat is None else round(now - beat, 1)
-    stale = any(age is None or age > LOOP_STALE_SEC for age in loops.values())
-    if stale:
-        return 503, {"status": "stale", "loops": loops}
-    return 200, {"status": "ok", "loops": loops}
+    return health_payload_for(BOT_LOOPS, now=now)
 
 
 def _health_app():
@@ -675,22 +666,7 @@ async def start_health_server():
     healthcheck должен видеть живой процесс, пока тот ждёт своей очереди
     поллить Telegram. Возвращает AppRunner (для cleanup при остановке).
     """
-    from aiohttp import web
-
-    port_raw = (os.getenv("PORT") or "").strip()
-    if not port_raw:
-        return None
-    try:
-        port = int(port_raw)
-    except ValueError:
-        log.warning("PORT=%r не число — health-сервер не поднят", port_raw)
-        return None
-    web_runner = web.AppRunner(_health_app())
-    await web_runner.setup()
-    site = web.TCPSite(web_runner, "0.0.0.0", port)
-    await site.start()
-    log.info("Health-сервер: GET /health на порту %d", port)
-    return web_runner
+    return await health.start_server(BOT_LOOPS)
 
 
 async def acquire_polling_lock(leader: Leader,
