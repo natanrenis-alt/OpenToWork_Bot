@@ -52,7 +52,7 @@ from app.handlers.common import (
 )
 from app.handlers.recruiter import router as recruiter_router
 from app.keyboards import moderation_kb
-from app.leader import Leader
+from app.leader import POLLING_LOCK_KEY, Leader
 from app.models import User, utcnow
 from app.throttle import ThrottleMiddleware
 
@@ -63,6 +63,10 @@ TICK_SEC = 60
 PUMP_MAX_FAILS = 5
 ADMIN_DOWN_LOG_SEC = 600  # «предложка недоступна» — не чаще раза в 10 минут
 MSK = ZoneInfo("Europe/Moscow")
+# v2.2 T3: ожидание polling-lock и сторож поллинга
+POLLING_WAIT_SEC = 2          # пауза между попытками забрать polling-lock
+POLLING_WAIT_LOG_SEC = 30     # лог «жду polling-lock» — не чаще раза в 30 с
+POLLING_WATCHDOG_SEC = 10     # период проверки, что polling-lock ещё наш
 
 # счётчик неудач отправки по вакансии: после PUMP_MAX_FAILS снимаем с очереди
 _PUMP_FAILS: dict[int, int] = {}
@@ -614,6 +618,49 @@ async def instant_loop(ctx: Ctx) -> None:
         await asyncio.sleep(ctx.cfg.instant_tick_sec)
 
 
+async def acquire_polling_lock(leader: Leader,
+                               stop_event: asyncio.Event) -> bool:
+    """v2.2 T3: дождаться polling-lock (advisory lock 727003).
+
+    При деплое на Railway старый и новый контейнеры одновременно делают
+    getUpdates для обоих ботов — конфликт 409, шум в логах, потеря
+    апдейтов. Поллинг стартует только после захвата лока: пока старый
+    экземпляр держит его, ждём (пауза POLLING_WAIT_SEC, лог «жду» — не
+    чаще раза в 30 с). SIGTERM/SIGINT прерывают ожидание — возвращаем
+    False, main завершается штатно. На SQLite is_leader() всегда True.
+    """
+    last_log: float | None = None
+    while not stop_event.is_set():
+        if await leader.is_leader():
+            log.info("Polling-lock получен — запускаю поллинг")
+            return True
+        now = time.monotonic()
+        if last_log is None or now - last_log >= POLLING_WAIT_LOG_SEC:
+            log.info("Жду, пока предыдущий экземпляр отпустит polling-lock")
+            last_log = now
+        await asyncio.sleep(POLLING_WAIT_SEC)
+    return False
+
+
+async def polling_watchdog(leader: Leader) -> None:
+    """v2.2 T3: сторож polling-lock — лок потерян, сервис должен упасть.
+
+    Раз в POLLING_WATCHDOG_SEC проверяет, что advisory lock 727003 ещё
+    наш. Если лок забрали (другой экземпляр забрал через сбой нашего
+    соединения), продолжать поллить нельзя — getUpdates двух процессов
+    конфликтует. Возвращаемся: задача завершается, wait_services видит
+    упавшую сервисную задачу и завершает main с кодом 1 — Railway
+    перезапускает контейнер.
+    """
+    while True:
+        await asyncio.sleep(POLLING_WATCHDOG_SEC)
+        if not await leader.is_leader():
+            log.error(
+                "Polling-lock потерян (забрал другой экземпляр) — "
+                "останавливаю сервис, чтобы не конфликтовать getUpdates")
+            return
+
+
 async def main() -> None:
     # v2.2 T1: тесты и код рассчитаны на Python 3.12 (на 3.11 pytest не
     # стартует) — падаем сразу с понятным сообщением, а не посреди бою
@@ -647,6 +694,9 @@ async def main() -> None:
     sessions = make_session_factory(engine)
     # v2.1 T7: лидер планировщиков (advisory lock); на SQLite — всегда True
     leader = Leader(engine)
+    # v2.2 T3: отдельный лок поллинга (727003) — ровно один контейнер
+    # делает getUpdates; планировщики живут под своим Leader (727002)
+    polling_leader = Leader(engine, key=POLLING_LOCK_KEY)
 
     bot = Bot(cfg.bot_token,
               default=DefaultBotProperties(parse_mode="HTML"))
@@ -706,28 +756,44 @@ async def main() -> None:
     await admin_bot.set_my_commands(
         [BotCommand(command="start", description="Очередь модерации")])
 
-    pump = asyncio.create_task(pump_moderation(ctx))
-    tick = asyncio.create_task(schedulers_tick(ctx))
-    instant = asyncio.create_task(instant_loop(ctx))
-
-    # Сигналы обрабатываем сами: у двух start_polling свои обработчики
-    # затирают друг друга (выживает только последний) — из-за этого
-    # первый бот не останавливался и процесс ловил SIGKILL.
-    pollings = [
-        asyncio.create_task(dp.start_polling(bot, handle_signals=False)),
-        asyncio.create_task(adp.start_polling(admin_bot, handle_signals=False)),
-    ]
+    # v2.2 T3: событие остановки и обработчики сигналов — ДО ожидания
+    # polling-lock и старта планировщиков: SIGTERM во время ожидания
+    # чужого лока должен прерывать процесс, а не ждать вечно. Сигналы
+    # обрабатываем сами: у двух start_polling свои обработчики затирают
+    # друг друга (выживает только последний).
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop.set)
-    stop_task = asyncio.create_task(stop.wait())
+
+    # v2.2 T3: планировщики стартуют ДО получения polling-lock — они
+    # ходят под своим Leader (727002): не-лидер ждёт, победитель работает
+    pump = asyncio.create_task(pump_moderation(ctx))
+    tick = asyncio.create_task(schedulers_tick(ctx))
+    instant = asyncio.create_task(instant_loop(ctx))
+
+    pollings: list[asyncio.Task] = []
+    watchdog: asyncio.Task | None = None
+    stop_task: asyncio.Task | None = None
     exited = False
     try:
-        # умер один из поллингов (например, отозван токен) — процесс должен
-        # упасть, чтобы Railway перезапустил контейнер, а не молчал часами
-        exited = await wait_services([*pollings, pump, tick, instant], stop_task)
+        # v2.2 T3: поллинг — только под polling-lock (727003): ждём, пока
+        # старый контейнер отпустит лок; остановка без лока — штатный выход
+        if not await acquire_polling_lock(polling_leader, stop):
+            log.info("Остановка до получения polling-lock — выходим без поллинга")
+            return
+        watchdog = asyncio.create_task(polling_watchdog(polling_leader))
+        pollings = [
+            asyncio.create_task(dp.start_polling(bot, handle_signals=False)),
+            asyncio.create_task(adp.start_polling(admin_bot, handle_signals=False)),
+        ]
+        stop_task = asyncio.create_task(stop.wait())
+        # умер один из поллингов (например, отозван токен) или сторож
+        # потерял polling-lock — процесс должен упасть, чтобы Railway
+        # перезапустил контейнер, а не молчал часами
+        exited = await wait_services(
+            [*pollings, pump, tick, instant, watchdog], stop_task)
     finally:
         for p in pollings:
             p.cancel()
@@ -736,20 +802,30 @@ async def main() -> None:
         pump.cancel()
         tick.cancel()
         instant.cancel()
-        stop_task.cancel()
+        if watchdog is not None:
+            watchdog.cancel()
+        if stop_task is not None:
+            stop_task.cancel()
         # фоновая рассылка дайджестов тоже должна остановиться, иначе она
         # ударится в закрытые сессии ботов во время выключения
         if _DIGEST_TASK is not None and not _DIGEST_TASK.done():
             _DIGEST_TASK.cancel()
         for t in (*pollings, pump, tick, instant, stop_task):
+            if t is not None:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await t
+        if watchdog is not None:
             with contextlib.suppress(asyncio.CancelledError):
-                await t
+                await watchdog
         if _DIGEST_TASK is not None:
             with contextlib.suppress(asyncio.CancelledError):
                 await _DIGEST_TASK
         # v2.1 T7: отпустить advisory lock (unlock + invalidate), пока
         # движок жив — соединение не возвращается в пул с локом
         await ctx.leader.close()
+        # v2.2 T3: polling-lock отпускаем тоже — до dispose движка:
+        # старый контейнер отдал лок, новый сразу заберёт и начнёт поллить
+        await polling_leader.close()
         await bot.session.close()
         await admin_bot.session.close()
         await engine.dispose()
