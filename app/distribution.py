@@ -14,7 +14,10 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
+from aiogram.exceptions import (
+    TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter,
+    TelegramServerError,
+)
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -225,6 +228,12 @@ INSTANT_WINDOW_HOURS = 48  # окно «свежих» одобренных ва
 # помечается via='failed' и больше не пробуется (B1)
 _INSTANT_FAILS: dict[tuple[int, int], int] = {}
 _INSTANT_MAX_FAILS = 3
+# v2.1 T1: временные сбои Telegram — НЕ считаются неудачей отправки.
+# Флуд-контроль (RetryAfter после 3 попыток в _send), обрывы сети, 5xx
+# и таймауты проходят сами: три минуты такого сбоя не должны навсегда
+# терять вакансию (раньше после 3 подряд писалось via='failed')
+_TRANSIENT = (TelegramRetryAfter, TelegramNetworkError, TelegramServerError,
+              asyncio.TimeoutError)
 # батч-запросы лимитируем: не больше 500 user_id в IN (B1)
 _USER_BATCH = 500
 
@@ -282,6 +291,20 @@ async def instant_delivery_tick(ctx: Ctx) -> int:
                 async with ctx.sessions() as s:
                     await repo.mark_blocked(s, c.user_id)
                     await s.commit()
+                continue
+            except TelegramRetryAfter as e:
+                # v2.1 T1: флуд-контроль не отпустил — подождать и завершить
+                # тик целиком (выход из цикла кандидатов и цикла чанков)
+                log.warning("Инстант-доставка: флуд-контроль Telegram "
+                            "(retry_after=%s c) — тик завершён", e.retry_after)
+                await asyncio.sleep(min(e.retry_after + 1, 30))
+                return sent_total
+            except (TelegramNetworkError, TelegramServerError,
+                    asyncio.TimeoutError) as e:
+                # v2.1 T1: временный сбой сети/сервера — чат пропускается,
+                # вакансия не теряется и доедет следующим тиком
+                log.warning("Инстант-доставка: чат %s пропущен "
+                            "(временный сбой): %s", c.user_id, e)
                 continue
             except Exception as e:  # noqa: BLE001 — один чат не роняет тик
                 log.warning("Инстант-доставка: чат %s пропущен: %s", c.user_id, e)
@@ -347,6 +370,12 @@ async def _deliver_instant_to_user(ctx: Ctx, cand: InstantCandidate,
             try:
                 await send_vacancy_card(ctx.bot, s, uid, fresh, uid)
             except TelegramForbiddenError:
+                await s.rollback()
+                raise
+            except _TRANSIENT:
+                # v2.1 T1: временный сбой (флуд-контроль/сеть/5xx/таймаут) —
+                # бронь откатывается, _INSTANT_FAILS не меняется: вакансия
+                # будет доставлена следующим тиком, а не помечена failed
                 await s.rollback()
                 raise
             except Exception as e:  # noqa: BLE001 — карточка не роняет тик
