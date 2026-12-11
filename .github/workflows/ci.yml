@@ -62,3 +62,29 @@ jobs:
         run: ruff check .
       - name: Pytest (PostgreSQL)
         run: python -m pytest -q
+
+  # v2.1 T9: образ Docker собирается в каждом PR — деплой строит тот же
+  # Dockerfile, сломанная сборка должна ловиться до main
+  docker-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Docker build
+        run: docker build -t otw:ci .
+
+  # v2.1 T9: аудит уязвимостей requirements.txt. continue-on-error —
+  # отчёт о CVE не должен ломать сборку: версии в requirements.txt
+  # фиксируются и поднимаются только вручную
+  audit:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: pip-audit
+        run: |
+          pip install pip-audit
+          pip-audit -r requirements.txt

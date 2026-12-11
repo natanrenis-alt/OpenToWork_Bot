@@ -1,0 +1,20 @@
+# v2.1 T9: еженедельные обновления зависимостей. Не более 5 открытых PR
+# на экосистему; мажорные обновления aiogram/sqlalchemy в requirements.txt
+# применяются только вручную (см. комментарий в requirements.txt).
+version: 2
+updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
