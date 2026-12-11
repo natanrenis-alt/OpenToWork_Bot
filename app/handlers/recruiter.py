@@ -151,6 +151,11 @@ async def rec_contact(m: Message, state: FSMContext, ctx: Ctx, session):
         active=(existed.active if existed else bool(is_admin)))
     await state.clear()
     await session.commit()
+    # v2.2 T5: роль «оба» — визард рекрутера закончен; если анкета
+    # кандидата осталась пустой (быстрый старт), сейчас самое время
+    # предложить её заполнить (вакансии + предложение)
+    from app.handlers.candidate import maybe_offer_candidate_extra
+    await maybe_offer_candidate_extra(m, ctx, session, m.from_user.id)
     if existed is not None or is_admin:
         await m.answer(texts.REC_DONE)
         return

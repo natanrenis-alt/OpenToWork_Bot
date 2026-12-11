@@ -48,11 +48,17 @@ class TestAboutMinFromConfig:
         """Минимум один и тот же в визарде и редактировании — константы
         больше нет, только cfg.cand_about_min."""
         env.ctx.cfg = type(cfg)(**{**cfg.__dict__, "cand_about_min": 20})
+        # v2.2 T5: «о себе» спрашивает дополнение анкеты
         await feed(env, upd(1, callback_query=cbq("role:cand", 42)))
         await feed(env, upd(2, callback_query=cbq("cand_consent:yes", 42)))
-        await feed(env, upd(3, message=msg("Анна Ковалёва", 42)))
-        await feed(env, upd(4, message=msg("Python Developer", 42)))
-        await feed(env, upd(5, message=msg(ABOUT_SHORT_10, 42)))
+        await feed(env, upd(3, callback_query=cbq("cr:python:0", 42)))
+        await feed(env, upd(4, callback_query=cbq("crdone", 42)))
+        await feed(env, upd(5, callback_query=cbq("lv:middle", 42)))
+        await feed(env, upd(6, callback_query=cbq("lvdone", 42)))
+        await feed(env, upd(7, callback_query=cbq("fq:daily", 42)))
+        await feed(env, upd(8, callback_query=cbq("cand_extra:start", 42)))
+        await feed(env, upd(9, callback_query=cbq("skip:cand_title", 42)))
+        await feed(env, upd(10, message=msg(ABOUT_SHORT_10, 42)))
         assert any("из 20" in t for t in tgmock.sent_texts(env.main_bot))
         env.main_bot.session.calls.clear()  # дальше смотрим только новые ответы
         await feed(env, upd(6, message=msg(ABOUT_OK_25, 42)))

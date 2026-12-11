@@ -14,7 +14,7 @@ from app.distribution import ensure_blobs
 from tests import tgmock
 from tests.conftest import feed, get_state
 from tests.tgmock import cbq, doc_msg, msg, upd
-from tests.test_block_a import ABOUT, run_candidate_wizard
+from tests.test_block_a import run_candidate_wizard
 
 MB = 1024 * 1024
 SIX_MB = 6 * MB
@@ -23,12 +23,10 @@ BIG_PDF = b"%PDF-1.4\n" + b"x" * SIX_MB
 
 
 async def _to_cv_step(env, uid=42):
-    """Визард до шага CV включительно (состояние CandW.cv)."""
-    await feed(env, upd(1, callback_query=cbq("role:cand", uid)))
-    await feed(env, upd(2, callback_query=cbq("cand_consent:yes", uid)))
-    await feed(env, upd(3, message=msg("Анна", uid, 3)))
-    await feed(env, upd(4, message=msg("Python Developer", uid, 4)))
-    await feed(env, upd(5, message=msg(ABOUT, uid, 5)))
+    """Быстрый старт + дополнение анкеты до шага CV (v2.2 T5):
+    состояние CandW.cv, должность и «о себе» введены."""
+    from tests.test_block_a import start_cand_extra
+    await start_cand_extra(env, uid=uid)
 
 
 def _texts(env) -> list[str]:
@@ -58,7 +56,7 @@ class TestWizardFileSize:
         assert any(texts.CAND_CV_TOO_BIG.format(mb=5) in t
                    for t in _texts(env))
         # шаг не пройден — приглашение к ссылкам не пришло
-        assert not any("Шаг 5" in t for t in _texts(env))
+        assert not any("Анкета 4/6" in t for t in _texts(env))
         from app.handlers.candidate import CandW
 
         assert await get_state(env, 42) == CandW.cv.state
@@ -68,7 +66,7 @@ class TestWizardFileSize:
         await _to_cv_step(env)
         await feed(env, upd(6, message=doc_msg(42, 6, size=SIX_MB)))
         assert not any("Файл больше" in t for t in _texts(env))
-        assert any("Шаг 5" in t for t in _texts(env))   # шаг пройден
+        assert any("Анкета 4/6" in t for t in _texts(env))   # шаг пройден
 
     async def test_error_text_has_actual_number(self, env):
         env.ctx.cfg = replace(env.ctx.cfg, cv_max_mb=10)
@@ -87,12 +85,8 @@ class TestWizardBytesRecheck:
         await feed(env, upd(6, message=doc_msg(42, 6, size=1000)))
         await feed(env, upd(10, callback_query=cbq("skip:cand_links", 42)))
         await feed(env, upd(11, callback_query=cbq("skip:cand_photo", 42)))
-        await feed(env, upd(12, callback_query=cbq("cr:python:0", 42)))
-        await feed(env, upd(13, callback_query=cbq("crdone", 42)))
-        await feed(env, upd(14, callback_query=cbq("lv:middle", 42)))
-        await feed(env, upd(15, callback_query=cbq("lvdone", 42)))
+        # страна — последний шаг дополнения анкеты: сохранение здесь (v2.2 T5)
         await feed(env, upd(16, message=msg("Россия", 42, 16)))
-        await feed(env, upd(17, callback_query=cbq("fq:instant", 42)))
         async with sessions() as s:
             cand = await repo.get_candidate(s, 42)
             assert cand is not None            # профиль жив
@@ -110,12 +104,8 @@ class TestWizardBytesRecheck:
         await feed(env, upd(6, message=doc_msg(42, 6, size=1000)))
         await feed(env, upd(10, callback_query=cbq("skip:cand_links", 42)))
         await feed(env, upd(11, callback_query=cbq("skip:cand_photo", 42)))
-        await feed(env, upd(12, callback_query=cbq("cr:python:0", 42)))
-        await feed(env, upd(13, callback_query=cbq("crdone", 42)))
-        await feed(env, upd(14, callback_query=cbq("lv:middle", 42)))
-        await feed(env, upd(15, callback_query=cbq("lvdone", 42)))
+        # страна — последний шаг дополнения анкеты: сохранение здесь (v2.2 T5)
         await feed(env, upd(16, message=msg("Россия", 42, 16)))
-        await feed(env, upd(17, callback_query=cbq("fq:instant", 42)))
         async with sessions() as s:
             cand = await repo.get_candidate(s, 42)
             await ensure_blobs(s, cand, "cv_blob")

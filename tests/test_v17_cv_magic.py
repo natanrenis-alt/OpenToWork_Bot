@@ -18,7 +18,8 @@ from app.handlers.candidate import save_candidate_from_state
 from tests import tgmock
 from tests.conftest import feed
 from tests.tgmock import cbq, doc_msg, upd
-from tests.test_block_a import ABOUT, run_candidate_wizard
+from tests.test_block_a import ABOUT, run_candidate_wizard, \
+    run_cand_extra_full
 
 # сигнатуры: (имя, валидные байты, подменённые байты — «exe»)
 FORMATS = [
@@ -73,8 +74,7 @@ class TestWizardSave:
         """Wizard-сохранение с «фейковым» PDF: ни cv_blob, ни cv_file_id,
         пользователю уходит CAND_CV_REJECTED, профиль создаётся."""
         # дефолтный поток мока отдаёт байты без PDF-сигнатуры
-        await run_candidate_wizard(env)
-        await feed(env, upd(18, callback_query=cbq("fq:instant", 42)))
+        await run_cand_extra_full(env)
         assert any(texts.CAND_CV_REJECTED.format(mb=5) in t
                    for t in tgmock.sent_texts(env.main_bot))
         async with sessions() as s:
@@ -88,8 +88,7 @@ class TestWizardSave:
     async def test_real_pdf_saved(self, env, sessions):
         """Настоящий PDF записывается: и блоб, и file_id."""
         tgmock.download_stream(env.main_bot, b"%PDF-1.7 real cv\n")
-        await run_candidate_wizard(env)
-        await feed(env, upd(18, callback_query=cbq("fq:instant", 42)))
+        await run_cand_extra_full(env)
         assert not any(texts.CAND_CV_REJECTED.format(mb=5) in t
                        for t in tgmock.sent_texts(env.main_bot))
         async with sessions() as s:
@@ -112,8 +111,7 @@ class TestWizardSave:
             return bot.session._default(bot, method)
 
         env.main_bot.session.results[SendMessage] = boom
-        await run_candidate_wizard(env)
-        await feed(env, upd(18, callback_query=cbq("fq:instant", 42)))
+        await run_cand_extra_full(env)
         async with sessions() as s:
             cand = await repo.get_candidate(s, 42)
             assert cand is not None  # профиль жив, CV отклонён молча
@@ -129,8 +127,7 @@ class TestWizardSave:
 
         monkeypatch.setattr(
             "app.handlers.candidate._download", _none)
-        await run_candidate_wizard(env)
-        await feed(env, upd(18, callback_query=cbq("fq:instant", 42)))
+        await run_cand_extra_full(env)
         async with sessions() as s:
             cand = await repo.get_candidate(s, 42)
             assert cand is not None

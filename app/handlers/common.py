@@ -588,7 +588,9 @@ async def show_profile(m_or_cb, ctx: Ctx, session, state: FSMContext,
     """Карточки профилей + меню редактирования (B1.1: /profile и profile:view).
 
     Кандидату без контакта — предупреждение (B4): рекрутеры смогут только
-    поставить лайк.
+    поставить лайк. v2.2 T5: быстрый старт мог оставить анкету пустой
+    (нет должности и «о себе») — предупреждаем «рекрутеры вас не видят»
+    и даём кнопку «Заполнить анкету» в дополнение к обычным полям.
     """
     m = m_or_cb.message if isinstance(m_or_cb, CallbackQuery) else m_or_cb
     cand = await repo.get_candidate(session, user.id)
@@ -599,6 +601,10 @@ async def show_profile(m_or_cb, ctx: Ctx, session, state: FSMContext,
     if cand:
         await send_candidate_card(ctx.bot, session, user.id, cand,
                                   user.id, self_view=True)
+        needs_fill = (not (cand.title or "").strip()
+                      and not (cand.about or "").strip())
+        if needs_fill:
+            await m.answer(texts.CAND_PROFILE_EMPTY_WARN)
         if not (cand.contact or "").strip():
             await m.answer(texts.PROFILE_NO_CONTACT_WARN)
     if rec:
@@ -614,7 +620,9 @@ async def show_profile(m_or_cb, ctx: Ctx, session, state: FSMContext,
         texts.PROFILE_TITLE,
         reply_markup=profile_edit_kb(
             has_cand=bool(cand), has_rec=bool(rec),
-            has_contact=bool(cand and (cand.contact or "").strip())))
+            has_contact=bool(cand and (cand.contact or "").strip()),
+            cand_needs_fill=bool(cand and not (cand.title or "").strip()
+                                 and not (cand.about or "").strip())))
 
 
 @router.message(Command("profile"))
@@ -1195,9 +1203,12 @@ async def cand_level_done(cb: CallbackQuery, state: FSMContext, session):
             await cb.message.answer("✅ Роли и уровень обновлены.")
         await state.clear()
         return
-    # обычный визард: после уровней — страна
-    await state.set_state(CandW.country)
-    await cb.message.answer(texts.CAND_COUNTRY)
+    # v2.2 T5: быстрый старт — после уровней сразу периодичность (Шаг 3/3);
+    # страна спрашивается позже, в дополнении анкеты (по желанию)
+    await state.set_state(CandW.freq)
+    if not cb.from_user.username:
+        await cb.message.answer(texts.CAND_NO_USERNAME)
+    await cb.message.answer(texts.CAND_FREQ, reply_markup=freq_kb())
 
 
 @router.callback_query(F.data.startswith("fq:"))
@@ -1208,11 +1219,11 @@ async def freq_pick(cb: CallbackQuery, state: FSMContext, ctx: Ctx, session):
     await cb.answer()
     current = await state.get_state()
     if current == CandW.freq.state:
-        # завершение визарда: профиль пишется здесь, а не на шаге «страна» —
-        # недозаполненные анкеты больше не попадают в рассылку
+        # завершение быстрого старта (v2.2 T5): минимальный профиль —
+        # display_name, контакт, роли, уровни, периодичность, согласие;
+        # остальные поля пустые — их заполнит дополнение анкеты
         data = await state.get_data()
         await save_candidate_from_state(ctx, session, cb.from_user, data, mode)
-        await cb.message.answer(texts.CAND_DONE)
         await finish_candidate_wizard(cb, state, ctx, session)
         return
     # смена периодичности из настроек
@@ -1226,19 +1237,19 @@ async def freq_pick(cb: CallbackQuery, state: FSMContext, ctx: Ctx, session):
 
 async def finish_candidate_wizard(cb: CallbackQuery, state: FSMContext, ctx: Ctx,
                                   session):
-    """Профиль создан: показать карточку и меню; role:both → визард рекрутера.
+    """v2.2 T5: быстрый старт завершён — «сначала ценность».
 
-    B2.4: после завершения визарда сразу показываем «первую подборку» —
-    вакансии за неделю под профиль (если пусто — обещаем прислать)."""
-    from app.handlers.candidate import show_vacancies
+    Минимальный профиль уже сохранён: показываем первые вакансии и
+    предложение дополнить анкету для рекрутеров (должность, о себе, CV,
+    фото, страна — она влияет только на видимость в поиске). Итоговую
+    карточку показываем не здесь (она почти пустая), а после заполнения
+    анкеты. role:both: после быстрого старта сразу визард рекрутера, а
+    предложение анкеты покажет его финал (rec_finish)."""
+    from app.handlers.candidate import maybe_offer_candidate_extra
 
     data = await state.get_data()
     both_pending = bool(data.get("both_pending"))
     await state.clear()
-    cand = await repo.get_candidate(session, cb.from_user.id)
-    if cand:
-        await send_candidate_card(ctx.bot, session, cb.from_user.id, cand,
-                                  cb.from_user.id, self_view=True)
     dbuser = await repo.get_user(session, cb.from_user.id)
     rec = await repo.get_recruiter(session, cb.from_user.id)
     if both_pending and not rec:
@@ -1251,13 +1262,12 @@ async def finish_candidate_wizard(cb: CallbackQuery, state: FSMContext, ctx: Ctx
             "сможете и вакансии публиковать, и людей искать.\n\n"
             + texts.REC_NAME)
         return
-    if not rec:
-        await cb.message.answer(
-            "💡 Если вы также ищете кандидатов — можно завести профиль "
-            "рекрутера: /start → «Сменить роль».",
-            reply_markup=menu_reply_kb(False))  # F1.1: постоянная клавиатура
-    else:
+    if rec:
         await show_main_menu(cb.message, state, ctx, dbuser, session)
-    # первая подборка: что уже одобрено под профиль кандидата
-    await show_vacancies(cb.message, ctx, session, cb.from_user.id,
-                         empty_text=texts.FIRST_MATCH_EMPTY)
+    else:
+        await cb.message.answer(
+            texts.CAND_FAST_DONE, reply_markup=menu_reply_kb(False))
+    # v2.2 T5: первая подборка сразу — вакансии до заполнения анкеты;
+    # следом предложение дополнить анкету (пока она пустая)
+    await maybe_offer_candidate_extra(cb.message, ctx, session,
+                                       cb.from_user.id)

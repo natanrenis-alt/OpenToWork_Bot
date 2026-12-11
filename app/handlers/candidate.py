@@ -21,9 +21,9 @@ from app.distribution import (
 from app.handlers.filters import TEXT, TEXT_OR_SKIP
 from app.keyboards import (
     REPORT_REASONS, apply_confirm_kb, application_decision_kb,
-    cand_cv_step_kb, cand_name_tg_kb, digest_more_kb, freq_kb,
-    pager_kb, report_action_kb, report_reasons_kb, role_choice_kb, roles_kb,
-    skip_kb, vacancy_full_kb,
+    cand_extra_offer_kb, cand_extra_step_kb, digest_more_kb, pager_kb,
+    report_action_kb, report_reasons_kb, role_choice_kb, roles_kb,
+    vacancy_full_kb,
 )
 
 from app.models import utcnow
@@ -70,13 +70,19 @@ class Find(StatesGroup):
 @router.callback_query(CandW.consent, F.data == "cand_consent:yes")
 async def w_consent_yes(cb: CallbackQuery, state: FSMContext):
     """Согласие дано: фиксируем момент в FSM — он попадёт в профиль при
-    сохранении (consent_at). Дальше — обычный шаг имени."""
+    сохранении (consent_at).
+
+    v2.2 T5: быстрый старт «сначала ценность» — имя берём из Telegram
+    (first_name, до 120 символов), шаг CandW.name пропускается; сразу
+    выбор ролей (Шаг 1/3). Анкета для рекрутеров (должность, о себе, CV,
+    фото, страна) заполняется позже, по желанию — на подбор вакансий она
+    не влияет."""
     await cb.answer()
-    await state.update_data(consent_at=utcnow().isoformat())
-    await state.set_state(CandW.name)
-    await cb.message.answer(
-        texts.CAND_NAME,
-        reply_markup=cand_name_tg_kb(cb.from_user.first_name))
+    name = (cb.from_user.first_name or "").strip()[:120]
+    await state.update_data(consent_at=utcnow().isoformat(), name=name)
+    await state.set_state(CandW.roles)
+    await state.update_data(sel_roles=[], sel_levels=[], page=0)
+    await cb.message.answer(texts.CAND_ROLES, reply_markup=roles_kb(0, set()))
 
 
 @router.callback_query(CandW.consent, F.data == "cand_consent:no")
@@ -121,11 +127,28 @@ async def w_name_invalid(m: Message):
     await m.answer(texts.NEED_TEXT)
 
 
-@router.message(CandW.title, TEXT)
+@router.message(CandW.title, TEXT_OR_SKIP)
 async def w_title(m: Message, state: FSMContext):
-    await state.update_data(title=m.text.strip()[:120])
+    """Должность — шаг 1/6 дополнения анкеты (v2.2 T5).
+
+    Необязательный: /skip и кнопка «Пропустить» оставляют поле пустым —
+    оно не затирает существующее значение при сохранении."""
+    text = (m.text or "").strip()
+    await state.update_data(title="" if text.startswith("/skip")
+                            else text[:120])
     await state.set_state(CandW.about)
-    await m.answer(texts.CAND_ABOUT)
+    await m.answer(texts.CAND_ABOUT,
+                   reply_markup=cand_extra_step_kb("skip:cand_about"))
+
+
+@router.callback_query(CandW.title, F.data == "skip:cand_title")
+async def skip_title(cb: CallbackQuery, state: FSMContext):
+    """v2.2 T5: кнопка «Пропустить» на шаге должности."""
+    await cb.answer()
+    await state.update_data(title="")
+    await state.set_state(CandW.about)
+    await cb.message.answer(
+        texts.CAND_ABOUT, reply_markup=cand_extra_step_kb("skip:cand_about"))
 
 
 @router.message(CandW.title)
@@ -133,20 +156,41 @@ async def w_title_invalid(m: Message):
     await m.answer(texts.NEED_TEXT)
 
 
-@router.message(CandW.about, TEXT)
+@router.message(CandW.about, TEXT_OR_SKIP)
 async def w_about(m: Message, state: FSMContext, ctx: Ctx):
-    """C2: минимум «О себе» — настройка CAND_ABOUT_MIN (60 символов)."""
-    min_chars = ctx.cfg.cand_about_min
-    if len(m.text.strip()) < min_chars:
-        await m.answer(
-            f"Слишком коротко: {len(m.text.strip())} символов из {min_chars}. "
-            "Расскажите чуть подробнее — опыт, стек, чего хотите.")
-        return
-    await state.update_data(about=m.text.strip()[:4000])
+    """C2: минимум «О себе» — настройка CAND_ABOUT_MIN (60 символов).
+
+    v2.2 T5: шаг необязательный — /skip и кнопка «Пропустить» работают
+    (текст короче минимума по-прежнему не принимается)."""
+    text = (m.text or "").strip()
+    if not text.startswith("/skip"):
+        min_chars = ctx.cfg.cand_about_min
+        if len(text) < min_chars:
+            await m.answer(
+                f"Слишком коротко: {len(text)} символов из {min_chars}. "
+                "Расскажите чуть подробнее — опыт, стек, чего хотите.")
+            return
+        await state.update_data(about=text[:4000])
+    else:
+        await state.update_data(about="")
     await state.set_state(CandW.cv)
-    # B2.2: CV необязателен — кнопка «Пропустить» на шаге; v1.9 T6: рядом
-    # быстрый путь «Пропустить CV, ссылки и фото» — сразу к выбору ролей
-    await m.answer(texts.CAND_CV, reply_markup=cand_cv_step_kb())
+    # v2.2 T5: шаг 3/6 дополнения анкеты; быстрый путь «Пропустить CV,
+    # ссылки и фото» ведёт сразу к стране (последний шаг)
+    await m.answer(texts.CAND_CV,
+                   reply_markup=cand_extra_step_kb(
+                       "skip:cand_cv", second_skip="skip:cand_optional"))
+
+
+@router.callback_query(CandW.about, F.data == "skip:cand_about")
+async def skip_about(cb: CallbackQuery, state: FSMContext):
+    """v2.2 T5: кнопка «Пропустить» на шаге «О себе»."""
+    await cb.answer()
+    await state.update_data(about="")
+    await state.set_state(CandW.cv)
+    await cb.message.answer(
+        texts.CAND_CV,
+        reply_markup=cand_extra_step_kb(
+            "skip:cand_cv", second_skip="skip:cand_optional"))
 
 
 @router.message(CandW.about)
@@ -189,8 +233,10 @@ async def w_cv(m: Message, state: FSMContext, ctx: Ctx):
         cv_file_name=(doc.file_name or "cv.pdf")[:250])
     await state.set_state(CandW.links)
     # v1.9 T1: текст обещает «Можно пропустить кнопкой ниже» — кнопка
-    # действительно показывается (раньше уходил только текст)
-    await m.answer(texts.CAND_LINKS, reply_markup=skip_kb("skip:cand_links"))
+    # действительно показывается (раньше уходил только текст);
+    # v2.2 T5: + «Завершить позже» (шаг 4/6 дополнения анкеты)
+    await m.answer(texts.CAND_LINKS,
+                   reply_markup=cand_extra_step_kb("skip:cand_links"))
 
 
 @router.message(CandW.cv, TEXT_OR_SKIP)
@@ -198,8 +244,8 @@ async def w_cv_skip_msg(m: Message, state: FSMContext):
     """CV необязателен (B2.2): /skip пропускает шаг."""
     await state.update_data(cv_file_id="", cv_file_name="")
     await state.set_state(CandW.links)
-    # v1.9 T1: кнопка «Пропустить» и здесь, и в skip_cv ниже
-    await m.answer(texts.CAND_LINKS, reply_markup=skip_kb("skip:cand_links"))
+    await m.answer(texts.CAND_LINKS,
+                   reply_markup=cand_extra_step_kb("skip:cand_links"))
 
 
 @router.callback_query(CandW.cv, F.data == "skip:cand_cv")
@@ -209,15 +255,17 @@ async def skip_cv(cb: CallbackQuery, state: FSMContext):
     await state.update_data(cv_file_id="", cv_file_name="")
     await state.set_state(CandW.links)
     await cb.message.answer(texts.CAND_LINKS,
-                            reply_markup=skip_kb("skip:cand_links"))
+                            reply_markup=cand_extra_step_kb("skip:cand_links"))
 
 
 @router.callback_query(CandW.cv, F.data == "skip:cand_optional")
 async def skip_optional(cb: CallbackQuery, state: FSMContext):
-    """v1.9 T6: быстрый путь — пропустить CV, ссылки и фото разом.
+    """v1.9 T6 + v2.2 T5: быстрый путь — пропустить CV, ссылки и фото разом.
 
-    Кто не хочет возиться с файлами, попадает сразу к выбору ролей;
-    поля остаются пустыми (CV сброшен явно, links/foto и так пусты)."""
+    Кто не хочет возиться с файлами, попадает сразу к последнему шагу
+    анкеты (страна); поля остаются пустыми (CV сброшен явно, links/foto
+    и так пусты) — при сохранении пустые значения существующие данные
+    не затирают."""
     await cb.answer()
     await state.update_data(cv_file_id="", cv_file_name="")
     await _after_photo_cb(cb, state)
@@ -245,12 +293,14 @@ async def skip_links(cb: CallbackQuery, state: FSMContext):
 
 async def _go_photo(m: Message, state: FSMContext):
     await state.set_state(CandW.photo)
-    await m.answer(texts.CAND_PHOTO, reply_markup=skip_kb("skip:cand_photo"))
+    await m.answer(texts.CAND_PHOTO,
+                   reply_markup=cand_extra_step_kb("skip:cand_photo"))
 
 
 async def _go_photo_cb(cb: CallbackQuery, state: FSMContext):
     await state.set_state(CandW.photo)
-    await cb.message.answer(texts.CAND_PHOTO, reply_markup=skip_kb("skip:cand_photo"))
+    await cb.message.answer(
+        texts.CAND_PHOTO, reply_markup=cand_extra_step_kb("skip:cand_photo"))
 
 
 @router.message(CandW.photo, F.photo)
@@ -283,26 +333,41 @@ async def w_photo_invalid(m: Message):
 
 
 async def _after_photo(m: Message, state: FSMContext):
-    await state.set_state(CandW.roles)
-    await state.update_data(sel_roles=[], sel_levels=[], page=0)
-    await m.answer(texts.CAND_ROLES, reply_markup=roles_kb(0, set()))
+    """Фото/видео пройдены — последний шаг анкеты: страна (v2.2 T5).
+
+    Роли и уровни выбираются раньше, в быстром старте (Шаг 1/3 и 2/3)."""
+    await state.set_state(CandW.country)
+    await m.answer(texts.CAND_COUNTRY,
+                   reply_markup=cand_extra_step_kb("skip:cand_country"))
 
 
 async def _after_photo_cb(cb: CallbackQuery, state: FSMContext):
-    await state.set_state(CandW.roles)
-    await state.update_data(sel_roles=[], sel_levels=[], page=0)
-    await cb.message.answer(texts.CAND_ROLES, reply_markup=roles_kb(0, set()))
+    await state.set_state(CandW.country)
+    await cb.message.answer(
+        texts.CAND_COUNTRY,
+        reply_markup=cand_extra_step_kb("skip:cand_country"))
 
 
-@router.message(CandW.country, TEXT)
-async def w_country(m: Message, state: FSMContext):
-    """Страна — в FSM. Профиль пишется в БД только после выбора периодичности,
-    иначе недозаполненные анкеты с active=True уже попадали в рассылку."""
-    await state.update_data(country=(m.text or "").strip()[:60])
-    await state.set_state(CandW.freq)
-    if not m.from_user.username:
-        await m.answer(texts.CAND_NO_USERNAME)
-    await m.answer(texts.CAND_FREQ, reply_markup=freq_kb())
+@router.message(CandW.country, TEXT_OR_SKIP)
+async def w_country(m: Message, state: FSMContext, ctx: Ctx, session):
+    """Страна — последний шаг (6/6) дополнения анкеты (v2.2 T5).
+
+    Анкета сохраняется здесь: заполненные поля дописываются в профиль,
+    пустые — не затирают существующие; роли/уровни/периодичность не
+    трогаем (они из быстрого старта). После — итоговая карточка."""
+    text = (m.text or "").strip()
+    await state.update_data(country="" if text.startswith("/skip")
+                            else text[:60])
+    await _finish_cand_extra(m, state, ctx, session)
+
+
+@router.callback_query(CandW.country, F.data == "skip:cand_country")
+async def skip_country(cb: CallbackQuery, state: FSMContext, ctx: Ctx,
+                        session):
+    """v2.2 T5: кнопка «Пропустить» на шаге страны — сохранить как есть."""
+    await cb.answer()
+    await state.update_data(country="")
+    await _finish_cand_extra(cb.message, state, ctx, session)
 
 
 @router.message(CandW.country)
@@ -386,6 +451,140 @@ async def save_candidate_from_state(ctx: Ctx, session, user, data: dict,
         consent_at=consent_at,
     )
     return cand
+
+
+# ---------------------------------------------------------------- дополнение анкеты (v2.2 T5)
+
+
+_EXTRA_STATES = frozenset(s.state for s in (
+    CandW.title, CandW.about, CandW.cv, CandW.links, CandW.photo,
+    CandW.country))
+
+
+async def _save_cand_extra(ctx: Ctx, session, user, data: dict) -> None:
+    """Сохранить дополненные поля анкеты в существующий профиль.
+
+    В repo.set_candidate уходят ТОЛЬКО заполненные поля (пустые значения
+    там не затирают данные); roles/levels/frequency и уже существующие
+    файлы не передаём вовсе. Байты CV/фото скачиваются здесь, один раз,
+    с проверкой размера и сигнатуры — как в save_candidate_from_state."""
+    from app.files import cv_bytes_match
+
+    fields: dict = {}
+    for key, limit in (("title", 120), ("about", 4000),
+                       ("links", 500), ("country", 60)):
+        value = (data.get(key) or "").strip()
+        if value:
+            fields[key] = value[:limit]
+
+    cv_file_id = data.get("cv_file_id", "")
+    if cv_file_id:
+        cv_file_name = data.get("cv_file_name", "")
+        blob = await _download(ctx.bot, cv_file_id)
+        if blob is not None and len(blob) > ctx.cfg.cv_max_mb * 1024 * 1024:
+            log.warning("CV больше %d МБ — не сохраняю", ctx.cfg.cv_max_mb)
+            try:
+                await ctx.bot.send_message(
+                    user.id, texts.CAND_CV_TOO_BIG.format(mb=ctx.cfg.cv_max_mb))
+            except Exception as e:  # noqa: BLE001 — сохранение важнее
+                log.debug("уведомление о CV не дошло: %s", e)
+        elif blob is not None and not cv_bytes_match(cv_file_name, blob):
+            log.warning("CV не похож на заявленный формат — не сохраняю")
+            try:
+                await ctx.bot.send_message(
+                    user.id,
+                    texts.CAND_CV_REJECTED.format(mb=ctx.cfg.cv_max_mb))
+            except Exception as e:  # noqa: BLE001
+                log.debug("уведомление о CV не дошло: %s", e)
+        else:
+            fields["cv_blob"] = blob
+            fields["cv_file_id"] = cv_file_id
+            fields["cv_file_name"] = cv_file_name
+
+    photo_file_id = data.get("photo_file_id", "")
+    if photo_file_id:
+        fields["photo_blob"] = await _download(ctx.bot, photo_file_id)
+        fields["photo_file_id"] = photo_file_id
+    if data.get("video_file_id"):
+        fields["video_file_id"] = data["video_file_id"]
+
+    await repo.set_candidate(session, user.id, **fields)
+
+
+async def _finish_cand_extra(m: Message, state: FSMContext, ctx: Ctx,
+                             session) -> None:
+    """Финал дополнения анкеты: сохранить заполненное и показать карточку."""
+    data = await state.get_data()
+    await _save_cand_extra(ctx, session, m.from_user, data)
+    await state.clear()
+    await m.answer(texts.CAND_EXTRA_DONE)
+    cand = await repo.get_candidate(session, m.from_user.id)
+    if cand:
+        await send_candidate_card(ctx.bot, session, m.from_user.id, cand,
+                                  m.from_user.id, self_view=True)
+
+
+@router.callback_query(F.data == "cand_extra:start")
+async def cand_extra_start(cb: CallbackQuery, state: FSMContext, session):
+    """v2.2 T5: дополнение анкеты — с кнопки-предложения после первой
+    подборки или с экрана профиля (пока анкета пустая).
+
+    Шаги: должность → о себе → CV → ссылки → фото/видео → страна;
+    каждый можно пропустить или «Завершить позже»."""
+    await cb.answer()
+    cand = await repo.get_candidate(session, cb.from_user.id)
+    if cand is None:
+        await cb.message.answer(
+            "Сначала пройдите быстрый старт: /start → «Кандидат».")
+        return
+    await state.set_state(CandW.title)
+    # накопленные в прошлый раз незавершённые поля не тащим
+    await state.update_data(title="", about="", country="", links="",
+                            cv_file_id="", cv_file_name="",
+                            photo_file_id="", video_file_id="")
+    await cb.message.answer(texts.CAND_TITLE,
+                            reply_markup=cand_extra_step_kb("skip:cand_title"))
+
+
+@router.callback_query(F.data == "cand_extra:later")
+async def cand_extra_later(cb: CallbackQuery, state: FSMContext, ctx: Ctx,
+                           session):
+    """v2.2 T5: «Позже» (на предложении) / «Завершить позже» (на шаге).
+
+    Посреди анкеты введённое на пройденных шагах сохраняется — труд не
+    теряется; на экране предложения — просто откладываем на потом."""
+    await cb.answer()
+    current = await state.get_state()
+    if current in _EXTRA_STATES:
+        data = await state.get_data()
+        await _save_cand_extra(ctx, session, cb.from_user, data)
+        await state.clear()
+        await cb.message.answer(texts.CAND_EXTRA_LATER)
+        return
+    await cb.message.answer(
+        "Хорошо — анкету можно заполнить в любой момент: "
+        "/profile → «📝 Заполнить анкету».")
+
+
+async def offer_candidate_extra(m: Message, ctx: Ctx, session,
+                                user_id: int) -> None:
+    """v2.2 T5: первые вакансии + предложение дополнить анкету."""
+    await show_vacancies(m, ctx, session, user_id,
+                         empty_text=texts.FIRST_MATCH_EMPTY)
+    await m.answer(texts.CAND_EXTRA_OFFER,
+                   reply_markup=cand_extra_offer_kb())
+
+
+async def maybe_offer_candidate_extra(m: Message, ctx: Ctx, session,
+                                      user_id: int) -> None:
+    """Предложение дополнить анкету — только пока она пустая (нет
+    должности и «о себе»); заполненную не навязываем."""
+    cand = await repo.get_candidate(session, user_id)
+    if not cand:
+        return
+    if (cand.title or "").strip() and (cand.about or "").strip():
+        return
+    await offer_candidate_extra(m, ctx, session, user_id)
 
 
 # ---------------------------------------------------------------- лента вакансий

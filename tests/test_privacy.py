@@ -46,10 +46,12 @@ class TestConsentScreen:
             assert await repo.get_candidate(s, 42) is None
 
     async def test_accept_leads_to_name_step(self, env):
+        """v2.2 T5: после согласия — быстрый старт, сразу выбор ролей;
+        шаг имени пропускается (имя берётся из Telegram)."""
         await feed(env, upd(1, callback_query=cbq("role:cand", 42)))
         await feed(env, upd(2, callback_query=cbq("cand_consent:yes", 42)))
-        assert await get_state(env, 42) == CandW.name.state
-        assert texts.CAND_NAME in sent(env)
+        assert await get_state(env, 42) == CandW.roles.state
+        assert texts.CAND_ROLES in sent(env)
 
 
 class TestConsentSaved:

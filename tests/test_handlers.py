@@ -107,9 +107,11 @@ class TestSkip:
         assert (await fsm.get_data())["links"] == "https://linkedin.com/in/anna"
 
     async def test_skip_button_callback_advances_photo_step(self, env):
+        """v2.2 T5: после фото (в дополнении анкеты) идёт страна — роли
+        выбираются раньше, в быстром старте."""
         await set_state(env, 42, CandW.photo)
         await feed(env, upd(1, callback_query=tgmock.cbq("skip:cand_photo", 42)))
-        assert await get_state(env, 42) == CandW.roles.state
+        assert await get_state(env, 42) == CandW.country.state
 
     async def test_skip_button_callback_recruiter_company(self, env):
         await set_state(env, 42, RecW.company)

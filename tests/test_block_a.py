@@ -40,13 +40,17 @@ ADMIN = 8111750343
 def markup_datas(bot) -> set[str]:
     out = set()
     for kb in tgmock.sent_markups(bot):
+        # v2.2 T5: быстрый старт шлёт и reply-клавиатуру меню — берём
+        # callback-кнопки только с inline-клавиатур
+        if not hasattr(kb, "inline_keyboard"):
+            continue
         for row in kb.inline_keyboard:
             for b in row:
                 if b.callback_data:
                     out.add(b.callback_data)
     for method in tgmock.calls_of(bot, SendPhoto) + tgmock.calls_of(bot, SendVideo):
         kb = method.reply_markup
-        if kb:
+        if kb and hasattr(kb, "inline_keyboard"):
             for row in kb.inline_keyboard:
                 for b in row:
                     if b.callback_data:
@@ -55,34 +59,67 @@ def markup_datas(bot) -> set[str]:
 
 
 async def run_candidate_wizard(env, uid=42, username="u42"):
-    """Полный визард кандидата до шага «страна» включительно.
+    """Быстрый старт кандидата (v2.2 T5): согласие → роли → уровни.
 
-    T5: визард начинается с согласия на обработку данных — кликаем
-    «Согласен» сразу после выбора роли.
+    Останавливается перед выбором периодичности — тесты сами кликают
+    fq:... (как раньше). Имя берётся из Telegram (first_name), шаги
+    анкеты (должность, о себе, CV, ссылки, фото, страна) идут отдельно,
+    кнопкой cand_extra:start — их тесты водят сами.
     """
-    await feed(env, upd(1, callback_query=cbq("role:cand", uid)))
-    await feed(env, upd(2, callback_query=cbq("cand_consent:yes", uid)))  # T5
-    steps = [msg("Анна Ковалёва", uid, 3, username),
-             msg("Python Developer", uid, 4, username),
-             msg(ABOUT, uid, 5, username)]
-    for i, step in enumerate(steps, start=3):
-        await feed(env, upd(i, message=step))
-    await feed(env, upd(10, message=doc_msg(uid)))                      # CV
-    await feed(env, upd(11, callback_query=cbq("skip:cand_links", uid)))
-    await feed(env, upd(12, callback_query=cbq("skip:cand_photo", uid)))
-    await feed(env, upd(13, callback_query=cbq("cr:python:0", uid)))
-    await feed(env, upd(14, callback_query=cbq("crdone", uid)))
-    await feed(env, upd(15, callback_query=cbq("lv:middle", uid)))
-    await feed(env, upd(16, callback_query=cbq("lvdone", uid)))
-    await feed(env, upd(17, message=msg("Россия", uid, 17, username)))
+    await feed(env, upd(1, callback_query=cbq("role:cand", uid, username=username)))
+    await feed(env, upd(2, callback_query=cbq("cand_consent:yes", uid, username=username)))
+    await feed(env, upd(13, callback_query=cbq("cr:python:0", uid, username=username)))
+    await feed(env, upd(14, callback_query=cbq("crdone", uid, username=username)))
+    await feed(env, upd(15, callback_query=cbq("lv:middle", uid, username=username)))
+    await feed(env, upd(16, callback_query=cbq("lvdone", uid, username=username)))
+
+
+async def start_cand_extra(env, uid=42, username="u42",
+                           title="Python Developer", about=ABOUT):
+    """v2.2 T5: быстрый старт + периодичность + вход в дополнение анкеты.
+
+    Вводит должность и «о себе», останавливается на шаге CV (экран
+    анкеты 3/6). title/about=None — пропустить шаг кнопкой."""
+    await run_candidate_wizard(env, uid=uid, username=username)
+    await feed(env, upd(17, callback_query=cbq("fq:instant", uid, username=username)))
+    await feed(env, upd(18, callback_query=cbq("cand_extra:start", uid, username=username)))
+    if title is not None:
+        await feed(env, upd(19, message=msg(title, uid, 19, username)))
+    else:
+        await feed(env, upd(19, callback_query=cbq("skip:cand_title", uid, username=username)))
+    if about is not None:
+        await feed(env, upd(20, message=msg(about, uid, 20, username)))
+    else:
+        await feed(env, upd(20, callback_query=cbq("skip:cand_about", uid, username=username)))
+
+
+async def run_cand_extra_full(env, uid=42, username="u42", cv=True):
+    """v2.2 T5: полное дополнение анкеты до страны включительно:
+    должность → «о себе» → CV (или пропуск) → ссылки (пропуск) →
+    фото (пропуск) → страна «Россия». Профиль дописывается в финале."""
+    await start_cand_extra(env, uid=uid, username=username)
+    if cv:
+        await feed(env, upd(21, message=doc_msg(uid, 21)))
+    else:
+        await feed(env, upd(21, callback_query=cbq(
+            "skip:cand_cv", uid, username=username)))
+    await feed(env, upd(22, callback_query=cbq(
+        "skip:cand_links", uid, username=username)))
+    await feed(env, upd(23, callback_query=cbq(
+        "skip:cand_photo", uid, username=username)))
+    await feed(env, upd(24, message=msg("Россия", uid, 24, username)))
 
 
 # ---------------------------------------------------------------- A1
 
 
 class TestFreqStep:
-    async def test_country_shows_freq_buttons_and_saves_only_after_pick(self, env):
+    async def test_freq_buttons_and_saves_only_after_pick(self, env):
+        """v2.2 T5: быстрый старт — после уровней сразу периодичность
+        (Шаг 3/3); профиль создаётся только после выбора fq:*, страна и
+        остальные поля анкеты остаются пустыми (их заполнит cand_extra)."""
         await run_candidate_wizard(env)
+        assert await get_state(env, 42) is not None  # CandW.freq
         # кнопки периодичности пришли в последнем сообщении
         assert {"fq:instant", "fq:daily", "fq:weekly"} <= markup_datas(env.main_bot)
         async with env.sessions() as s:
@@ -92,8 +129,11 @@ class TestFreqStep:
             cand = await repo.get_candidate(s, 42)
             assert cand is not None
             assert cand.frequency == "daily"
-            assert cand.country == "Россия"
+            assert cand.country == ""      # страна — в дополнении анкеты
+            assert cand.title == ""
             assert cand.roles == ["python"]
+            assert cand.levels == ["middle"]
+            assert cand.display_name == "Тест"  # имя из Telegram (first_name)
 
     async def test_username_warning_before_freq_question(self, env):
         await run_candidate_wizard(env, username=None)

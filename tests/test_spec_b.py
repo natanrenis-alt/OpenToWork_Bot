@@ -11,7 +11,8 @@ from app.parsing import normalize_tg_contact
 from tests import tgmock
 from tests.conftest import feed, get_state, set_state
 from tests.tgmock import cbq, doc_msg, msg, photo_msg, upd
-from tests.test_block_a import ABOUT, run_candidate_wizard
+from tests.test_block_a import (ABOUT, markup_datas, run_candidate_wizard,
+                                start_cand_extra)
 
 ABOUT2 = ("Опытный Python-разработчик: FastAPI, PostgreSQL, Docker. "
           "Ищу удалённую команду с сильной инженерной культурой и "
@@ -276,74 +277,59 @@ class TestProfileDeletion:
 # ---------------------------------------------------------------- B2: онбординг
 
 class TestOnboarding:
-    async def test_step_numbering_10(self, env):
-        """Все кандидатские тексты несут N/10, включая шаги 9 и 10."""
-        sent: list[str] = []
-
-        def grab(u):
-            sent.extend(t for t in tgmock.sent_texts(env.main_bot)
-                        if "Шаг" in t)
-
+    async def test_step_numbering_fast_start_and_extra(self, env):
+        """v2.2 T5: быстрый старт — «Шаг 1/3…3/3» (роли, уровни,
+        периодичность); дополнение анкеты — «Анкета 1/6…6/6»."""
         await feed(env, upd(1, callback_query=cbq("role:cand", 42)))
-        await feed(env, upd(19, callback_query=cbq("cand_consent:yes", 42)))  # T5
-        grab(1)
-        await feed(env, upd(2, message=msg("Анна", 42)))
-        await feed(env, upd(3, message=msg("Python Dev", 42)))
-        await feed(env, upd(4, message=msg(ABOUT, 42)))
-        await feed(env, upd(10, message=doc_msg(42)))
-        await feed(env, upd(11, callback_query=cbq("skip:cand_links", 42)))
-        await feed(env, upd(12, callback_query=cbq("skip:cand_photo", 42)))
+        await feed(env, upd(19, callback_query=cbq("cand_consent:yes", 42)))
         await feed(env, upd(13, callback_query=cbq("cr:python:0", 42)))
         await feed(env, upd(14, callback_query=cbq("crdone", 42)))
         await feed(env, upd(15, callback_query=cbq("lv:middle", 42)))
         await feed(env, upd(16, callback_query=cbq("lvdone", 42)))
+        await feed(env, upd(17, callback_query=cbq("fq:daily", 42)))
+        fast = "\n".join(tgmock.sent_texts(env.main_bot))
+        assert "Шаг 1/3" in fast   # роли
+        assert "Шаг 2/3" in fast   # уровни
+        assert "Шаг 3/3" in fast   # периодичность
+        # дополнение анкеты — 6 шагов
+        await feed(env, upd(18, callback_query=cbq("cand_extra:start", 42)))
+        await feed(env, upd(2, message=msg("Python Dev", 42)))
+        await feed(env, upd(3, message=msg(ABOUT, 42)))
+        await feed(env, upd(10, message=doc_msg(42)))
+        await feed(env, upd(11, callback_query=cbq("skip:cand_links", 42)))
+        await feed(env, upd(12, callback_query=cbq("skip:cand_photo", 42)))
         await feed(env, upd(17, message=msg("Россия", 42)))
         all_texts = "\n".join(tgmock.sent_texts(env.main_bot))
-        for i in range(1, 9):
-            assert f"Шаг {i}/10" in all_texts, i
-        assert "Шаг 9/10" in all_texts   # страна — «Почти готово»
-        assert "Шаг 10/10" in all_texts  # периодичность — «Последний шаг»
+        for i in range(1, 7):
+            assert f"Анкета {i}/6" in all_texts, i
+        # старой нумерации больше нет
+        assert "/10" not in all_texts
 
     async def test_cv_step_has_skip_button(self, env):
-        """B2.2: на шаге CV есть inline-кнопка «Пропустить»."""
-        await feed(env, upd(1, callback_query=cbq("role:cand", 42)))
-        await feed(env, upd(19, callback_query=cbq("cand_consent:yes", 42)))  # T5
-        await feed(env, upd(2, message=msg("Анна", 42)))
-        await feed(env, upd(3, message=msg("Python Dev", 42)))
-        await feed(env, upd(4, message=msg(ABOUT, 42)))
-        datas = [d for kb in tgmock.sent_markups(env.main_bot)
-                 for d in [b.callback_data for row in kb.inline_keyboard for b in row]]
+        """B2.2: на шаге CV (дополнение анкеты) есть inline-кнопки
+        «Пропустить» и «Завершить позже»."""
+        await start_cand_extra(env)
+        datas = markup_datas(env.main_bot)
         assert "skip:cand_cv" in datas
+        assert "cand_extra:later" in datas
 
     async def test_cv_optional_skip_button(self, env):
-        await feed(env, upd(1, callback_query=cbq("role:cand", 42)))
-        await feed(env, upd(19, callback_query=cbq("cand_consent:yes", 42)))  # T5
-        await feed(env, upd(2, message=msg("Анна", 42)))
-        await feed(env, upd(3, message=msg("Python Dev", 42)))
-        await feed(env, upd(4, message=msg(ABOUT, 42)))
-        # CV пропускаем кнопкой — профиль всё равно создаётся
+        """CV пропускаем кнопкой — анкета всё равно дописывается."""
+        await start_cand_extra(env)
         await feed(env, upd(10, callback_query=cbq("skip:cand_cv", 42)))
         assert await get_state(env, 42) == CandW.links.state
         await feed(env, upd(11, callback_query=cbq("skip:cand_links", 42)))
         await feed(env, upd(12, callback_query=cbq("skip:cand_photo", 42)))
-        await feed(env, upd(13, callback_query=cbq("cr:python:0", 42)))
-        await feed(env, upd(14, callback_query=cbq("crdone", 42)))
-        await feed(env, upd(15, callback_query=cbq("lv:middle", 42)))
-        await feed(env, upd(16, callback_query=cbq("lvdone", 42)))
-        await feed(env, upd(17, message=msg("Россия", 42)))
-        await feed(env, upd(18, callback_query=cbq("fq:daily", 42)))
+        await feed(env, upd(13, message=msg("Россия", 42)))
         async with env.sessions() as s:
             cand = await repo.get_candidate(s, 42)
             assert cand is not None
             await ensure_blobs(s, cand, "cv_blob")
             assert cand.cv_file_id == "" and cand.cv_blob is None
+            assert cand.title == "Python Developer"  # должность дописана
 
     async def test_cv_bad_extension_rejected(self, env):
-        await feed(env, upd(1, callback_query=cbq("role:cand", 42)))
-        await feed(env, upd(19, callback_query=cbq("cand_consent:yes", 42)))  # T5
-        await feed(env, upd(2, message=msg("Анна", 42)))
-        await feed(env, upd(3, message=msg("Python Dev", 42)))
-        await feed(env, upd(4, message=msg(ABOUT, 42)))
+        await start_cand_extra(env)
         await feed(env, upd(10, message=doc_msg(42, name="virus.exe")))
         assert any(texts.CAND_CV_BAD_FORMAT in t
                    for t in tgmock.sent_texts(env.main_bot))

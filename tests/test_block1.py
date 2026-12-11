@@ -25,7 +25,8 @@ from app.verification import COOLDOWN_SEC
 from tests import tgmock
 from tests.conftest import feed, get_state, set_state
 from tests.tgmock import cbq, doc_msg, msg, upd
-from tests.test_block_a import markup_datas, run_candidate_wizard
+from tests.test_block_a import markup_datas, run_candidate_wizard, \
+    run_cand_extra_full
 from tests.test_repo import make_pv
 
 ADMIN = 8111750343
@@ -178,17 +179,18 @@ class TestRolePickKeepsProfiles:
         assert texts.REC_NAME in sent(env.main_bot)
 
     async def test_role_cand_without_profile_still_starts_wizard(self, env):
-        """T5: вход в визард кандидата — через экран согласия: сначала
-        CandW.consent с текстом и кнопками согласия, после «Согласен» —
-        обычный шаг имени."""
+        """T5 + v2.2 T5: вход в визард кандидата — через экран согласия;
+        после «Согласен» — быстрый старт: сразу выбор ролей (Шаг 1/3),
+        имя берётся из Telegram (шаг CandW.name пропускается)."""
         await feed(env, upd(1, callback_query=cbq("role:cand", 42)))
         assert await get_state(env, 42) == CandW.consent.state
         assert texts.CONSENT_ASK in sent(env.main_bot)
         assert "cand_consent:yes" in markup_datas(env.main_bot)
         assert "cand_consent:no" in markup_datas(env.main_bot)
         await feed(env, upd(2, callback_query=cbq("cand_consent:yes", 42)))
-        assert await get_state(env, 42) == CandW.name.state
-        assert texts.CAND_NAME in sent(env.main_bot)
+        assert await get_state(env, 42) == CandW.roles.state
+        assert texts.CAND_ROLES in sent(env.main_bot)
+        assert texts.CAND_NAME not in sent(env.main_bot)  # шаг имени пропущен
 
 
 # ---------------------------------------------------------------- 1.4 гейт
@@ -765,10 +767,10 @@ class TestWizardMediaFileIds:
 
     async def test_profile_gets_cv_bytes_downloaded_at_save(self, env):
         # v1.7 T7: байты CV обязаны совпадать с сигнатурой формата —
-        # дефолтный фейк мока больше не проходит, даём настоящий PDF
+        # дефолтный фейк мока больше не проходит, даём настоящий PDF.
+        # v2.2 T5: CV загружается в дополнении анкеты (после быстрого старта)
         tgmock.download_stream(env.main_bot, b"%PDF-1.4 fake-wizard\n")
-        await run_candidate_wizard(env)
-        await feed(env, upd(18, callback_query=cbq("fq:instant", 42)))
+        await run_cand_extra_full(env)
         async with env.sessions() as s:
             cand = await repo.get_candidate(s, 42)
             assert cand is not None
@@ -786,8 +788,7 @@ class TestWizardMediaFileIds:
 
         from app.handlers import candidate as cand_mod
         monkeypatch.setattr(cand_mod, "_download", _boom)
-        await run_candidate_wizard(env)
-        await feed(env, upd(18, callback_query=cbq("fq:instant", 42)))
+        await run_cand_extra_full(env)
         async with env.sessions() as s:
             cand = await repo.get_candidate(s, 42)
             assert cand is not None

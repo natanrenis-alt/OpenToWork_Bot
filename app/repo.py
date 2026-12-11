@@ -168,12 +168,25 @@ async def all_user_ids(s, *, only_active_profiles: bool = False,
 
 
 async def set_candidate(s, user_id: int, **fields) -> CandidateProfile:
+    """Создать/обновить профиль кандидата.
+
+    v2.2 T5: пустые значения (""/None) не затирают существующие данные —
+    дополнение анкеты передаёт только заполненные поля, а пропуск шага
+    не должен стирать то, что кандидат уже загрузил (CV, фото). Прежнее
+    поведение было безопасно: визард выполнялся только на новом профиле.
+
+    Проверка полей — по КЛАССУ модели: hasattr на экземпляре, вытянутом
+    из БД, лениво грузит deferred-колонки (cv_blob/photo_blob) — в
+    async-SQLAlchemy это MissingGreenlet. Класс атрибутов не грузит.
+    """
     c = await s.get(CandidateProfile, user_id)
     if c is None:
         c = CandidateProfile(user_id=user_id)
         s.add(c)
     for k, v in fields.items():
-        if hasattr(c, k):
+        if v in ("", None):
+            continue
+        if hasattr(CandidateProfile, k):
             setattr(c, k, v)
     await s.flush()
     return c

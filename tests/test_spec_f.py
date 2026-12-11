@@ -51,9 +51,15 @@ class TestReplyKeyboard:
     async def test_buttons_do_not_intercept_wizard(self, env):
         """StateFilter(None): посреди визарда текст кнопки уходит в анкету,
         а не в навигацию."""
+        # v2.2 T5: должность спрашивает дополнение анкеты — входим в него
         await feed(env, upd(1, callback_query=cbq("role:cand", 42)))
         await feed(env, upd(19, callback_query=cbq("cand_consent:yes", 42)))  # T5
-        await feed(env, upd(2, message=msg("Анна", 42)))
+        await feed(env, upd(20, callback_query=cbq("cr:python:0", 42)))
+        await feed(env, upd(21, callback_query=cbq("crdone", 42)))
+        await feed(env, upd(22, callback_query=cbq("lv:middle", 42)))
+        await feed(env, upd(23, callback_query=cbq("lvdone", 42)))
+        await feed(env, upd(24, callback_query=cbq("fq:daily", 42)))
+        await feed(env, upd(25, callback_query=cbq("cand_extra:start", 42)))
         assert await get_state(env, 42) == CandW.title.state
         # «🔎 Вакансии» в состоянии CandW.title — это просто текст шага
         await feed(env, upd(3, message=msg("🔎 Вакансии", 42)))

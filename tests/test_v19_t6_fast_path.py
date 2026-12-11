@@ -10,16 +10,12 @@ from app import repo, texts
 from app.handlers.candidate import CandW
 from tests.conftest import feed, get_state
 from tests.tgmock import cbq, msg, upd
-from tests.test_block_a import ABOUT
+from tests.test_block_a import start_cand_extra
 
 
 async def _to_cv_step(env, uid=42):
-    """Визард до шага CV включительно (состояние CandW.cv)."""
-    await feed(env, upd(1, callback_query=cbq("role:cand", uid)))
-    await feed(env, upd(2, callback_query=cbq("cand_consent:yes", uid)))
-    await feed(env, upd(3, message=msg("Анна", uid, 3)))
-    await feed(env, upd(4, message=msg("Python Developer", uid, 4)))
-    await feed(env, upd(5, message=msg(ABOUT, uid, 5)))
+    """Дополнение анкеты до шага CV включительно (состояние CandW.cv)."""
+    await start_cand_extra(env, uid=uid)
 
 
 def _cv_msg_datas(env) -> list[set[str]]:
@@ -45,13 +41,14 @@ class TestCvStepKeyboard:
         assert msgs, "сообщение CAND_CV не пришло"
         assert {"skip:cand_cv", "skip:cand_optional"} <= msgs[-1]
 
-    async def test_skip_optional_moves_to_roles(self, env):
-        """Быстрый путь — сразу выбор ролей, мимо links/photo."""
+    async def test_skip_optional_moves_to_country(self, env):
+        """v2.2 T5: быстрый путь — сразу к стране (последний шаг анкеты),
+        мимо links/photo; роли выбираются раньше, в быстром старте."""
         await _to_cv_step(env)
         await feed(env, upd(6, callback_query=cbq("skip:cand_optional", 42)))
-        assert await get_state(env, 42) == CandW.roles.state
-        assert texts.CAND_ROLES in [c.text for c in env.main_bot.session.calls
-                                    if isinstance(c, SendMessage)]
+        assert await get_state(env, 42) == CandW.country.state
+        assert texts.CAND_COUNTRY in [c.text for c in env.main_bot.session.calls
+                                      if isinstance(c, SendMessage)]
         # вопросы про ссылки и фото пропущены
         sent = [c.text for c in env.main_bot.session.calls
                 if isinstance(c, SendMessage)]

@@ -11,16 +11,12 @@ from app import texts
 from app.handlers.candidate import CandW
 from tests.conftest import feed, get_state
 from tests.tgmock import cbq, doc_msg, msg, upd
-from tests.test_block_a import ABOUT
+from tests.test_block_a import start_cand_extra
 
 
 async def _to_cv_step(env, uid=42):
-    """Визард до шага CV включительно (состояние CandW.cv)."""
-    await feed(env, upd(1, callback_query=cbq("role:cand", uid)))
-    await feed(env, upd(2, callback_query=cbq("cand_consent:yes", uid)))
-    await feed(env, upd(3, message=msg("Анна", uid, 3)))
-    await feed(env, upd(4, message=msg("Python Developer", uid, 4)))
-    await feed(env, upd(5, message=msg(ABOUT, uid, 5)))
+    """Дополнение анкеты до шага CV включительно (состояние CandW.cv)."""
+    await start_cand_extra(env, uid=uid)
 
 
 def _links_msg_datas(env) -> list[set[str]]:

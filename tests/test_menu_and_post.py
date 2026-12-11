@@ -8,7 +8,8 @@ from app.keyboards import main_menu_kb
 from app.runner import BOT_COMMANDS, setup_bot_commands
 from tests import tgmock
 from tests.conftest import feed, get_state, set_state
-from tests.tgmock import cbq, doc_msg, msg, upd
+from tests.test_block_a import markup_datas
+from tests.tgmock import cbq, msg, upd
 
 ABOUT = ("Опыт 4 года: ведение партнёров, аналитика, отчётность и командная работа "
          "ежедневно. Знала Python, SQL и Excel, готова к удалёнке и гибкому графику.")
@@ -65,44 +66,58 @@ class TestPostStart:
 
 class TestRoleBoth:
     async def test_both_creates_two_profiles_sequentially(self, env):
-        # выбор «оба профиля» → согласие (T5) → кандидат → рекрутер
+        # v2.2 T5: «оба профиля» → согласие → быстрый старт (роли/уровни/
+        # периодичность) → сразу визард рекрутера; предложение анкеты
+        # кандидата покажет финал визарда рекрутера
         await feed(env, upd(1, callback_query=cbq("role:both", 42)))
         assert await get_state(env, 42) == CandW.consent.state
         await feed(env, upd(2, callback_query=cbq("cand_consent:yes", 42)))
-        assert await get_state(env, 42) == CandW.name.state
-        for step in (msg("Анна Ковалёва", 42), msg("Python Developer", 42),
-                     msg(ABOUT, 42)):
-            await feed(env, upd(len(step.text), message=step))
-        assert await get_state(env, 42) == CandW.cv.state
-        await feed(env, upd(10, message=doc_msg(42)))            # CV
-        await feed(env, upd(11, callback_query=cbq("skip:cand_links", 42)))
-        await feed(env, upd(12, callback_query=cbq("skip:cand_photo", 42)))
-        assert await get_state(env, 42) == CandW.roles.state
+        assert await get_state(env, 42) == CandW.roles.state  # быстрый старт
         await feed(env, upd(13, callback_query=cbq("cr:python:0", 42)))
         await feed(env, upd(14, callback_query=cbq("crdone", 42)))
         await feed(env, upd(15, callback_query=cbq("lv:middle", 42)))
         await feed(env, upd(16, callback_query=cbq("lvdone", 42)))
-        await feed(env, upd(17, message=msg("Россия", 42)))      # страна → кандидат записан
-        await feed(env, upd(18, callback_query=cbq("fq:instant", 42)))
-        # кандидат создан, но вместо меню — визард рекрутера
+        await feed(env, upd(17, callback_query=cbq("fq:instant", 42)))
+        # кандидат создан (минимально), но вместо меню — визард рекрутера
         assert await get_state(env, 42) == RecW.name.state
         joined = "\n".join(tgmock.sent_texts(env.main_bot))
         assert texts.REC_NAME in joined
         async with env.sessions() as s:
             cand = await repo.get_candidate(s, 42)
             assert cand is not None and cand.roles == ["python"]
+            assert cand.title == ""  # анкета пока пустая — предложат после
             assert await repo.get_recruiter(s, 42) is None
+
+    async def test_recruiter_wizard_finish_offers_cand_extra(self, env):
+        """v2.2 T5: после визарда рекрутера (ветка both) кандидату с пустой
+        анкетой показываются вакансии + предложение заполнить её."""
+        await feed(env, upd(1, callback_query=cbq("role:both", 42)))
+        await feed(env, upd(2, callback_query=cbq("cand_consent:yes", 42)))
+        await feed(env, upd(13, callback_query=cbq("cr:python:0", 42)))
+        await feed(env, upd(14, callback_query=cbq("crdone", 42)))
+        await feed(env, upd(15, callback_query=cbq("lv:middle", 42)))
+        await feed(env, upd(16, callback_query=cbq("lvdone", 42)))
+        await feed(env, upd(17, callback_query=cbq("fq:instant", 42)))
+        # визард рекрутера до конца
+        for i, step in enumerate((msg("Рек Рутер", 42), msg("Rec Corp", 42),
+                                  msg(ABOUT, 42), msg("@recruiter", 42)), 20):
+            await feed(env, upd(i, message=step))
+        joined = "\n".join(tgmock.sent_texts(env.main_bot))
+        assert texts.CAND_EXTRA_OFFER in joined
+        assert "cand_extra:start" in markup_datas(env.main_bot)
+        assert "cand_extra:later" in markup_datas(env.main_bot)
 
     async def test_single_candidate_role_still_offers_switch(self, env):
         await feed(env, upd(1, callback_query=cbq("role:cand", 42)))
-        await set_state(env, 42, CandW.country)  # перепрыгиваем в конец визарда
-        await set_state(env, 42, CandW.country, {"name": "A", "title": "T",
-                                                 "about": "x"})
-        await feed(env, upd(2, message=msg("Сербия", 42)))
+        # перепрыгиваем в конец быстрого старта (Шаг 3/3 — периодичность)
+        await set_state(env, 42, CandW.freq, {"name": "A", "sel_roles": ["python"],
+                                              "sel_levels": ["middle"]})
         await feed(env, upd(3, callback_query=cbq("fq:daily", 42)))
         assert await get_state(env, 42) is None
         joined = "\n".join(tgmock.sent_texts(env.main_bot))
-        assert "Сменить роль" in joined  # подсказка про профиль рекрутера
+        # v2.2 T5: вместо подсказки про рекрутера — предложение анкеты
+        assert texts.CAND_EXTRA_OFFER in joined
+        assert "cand_extra:start" in markup_datas(env.main_bot)
 
 
 class TestBotCommands:

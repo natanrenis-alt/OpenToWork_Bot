@@ -65,6 +65,26 @@ def cand_name_tg_kb(first_name: str) -> InlineKeyboardMarkup:
     return _kb([[cb(f"✅ Я — {name}", "cand_name:tg")]])
 
 
+def cand_extra_offer_kb() -> InlineKeyboardMarkup:
+    """v2.2 T5: предложение дополнить анкету после первой подборки."""
+    return _kb([
+        [cb(texts.CAND_EXTRA_BTN, "cand_extra:start")],
+        [cb(texts.CAND_EXTRA_LATER_BTN, "cand_extra:later")],
+    ])
+
+
+def cand_extra_step_kb(skip_data: str,
+                        second_skip: str | None = None) -> InlineKeyboardMarkup:
+    """v2.2 T5: экран шага дополнения анкеты — «Пропустить» + «Завершить
+    позже»; на шаге CV ещё и быстрый путь «Пропустить CV, ссылки и фото»
+    (прыжок сразу к стране)."""
+    rows = [[cb("⏭ Пропустить", skip_data),
+             cb("⏹ Завершить позже", "cand_extra:later")]]
+    if second_skip:
+        rows.append([cb("⏩ Пропустить CV, ссылки и фото", second_skip)])
+    return _kb(rows)
+
+
 def consent_kb() -> InlineKeyboardMarkup:
     """Согласие на обработку данных (T5): первый шаг визарда кандидата,
     до ввода любых персональных данных."""
@@ -244,16 +264,22 @@ def edit_profile_kb(has_cand: bool, has_rec: bool) -> InlineKeyboardMarkup:
 
 
 def profile_edit_kb(has_cand: bool, has_rec: bool,
-                    has_contact: bool = True) -> InlineKeyboardMarkup:
+                    has_contact: bool = True,
+                    cand_needs_fill: bool = False) -> InlineKeyboardMarkup:
     """Редактирование полей профилей (B1): по кнопке на поле.
 
     Кандидат: имя, должность, о себе, CV, ссылки, фото/видео, страна,
     контакт + роли/периодичность + удаление. Рекрутер: имя, компания,
     о себе, контакт + удаление. Вакансии рекрутера при удалении профиля
     не трогаются.
-    """
+
+    v2.2 T5: cand_needs_fill — быстрый старт пройден, но анкета пустая
+    (нет должности и «о себе»): первой кнопкой «Заполнить анкету» —
+    в_flow дополнения."""
     rows: list[list[InlineKeyboardButton]] = []
     if has_cand:
+        if cand_needs_fill:
+            rows.append([cb("📝 Заполнить анкету", "cand_extra:start")])
         rows.append([cb("✏️ Имя", "pe:c:name"), cb("💼 Должность", "pe:c:title")])
         rows.append([cb("📝 О себе", "pe:c:about"), cb("📄 CV", "pe:c:cv")])
         rows.append([cb("🔗 Ссылки", "pe:c:links"), cb("📸 Фото/видео", "pe:c:media")])

@@ -140,9 +140,11 @@ def doc_msg(uid: int = 42, mid: int = 1, name: str = "cv.pdf",
                           file_name=name, file_size=size))
 
 
-def cbq(data: str, uid: int = 42, message: Message | None = None) -> CallbackQuery:
+def cbq(data: str, uid: int = 42, message: Message | None = None,
+        username: str | None = "u42") -> CallbackQuery:
     return CallbackQuery(
-        id=f"cb{uid}", from_user=tg_user(uid), chat_instance="ci", data=data,
+        id=f"cb{uid}", from_user=tg_user(uid, username=username),
+        chat_instance="ci", data=data,
         message=message if message is not None else msg(".", uid))
 
 
