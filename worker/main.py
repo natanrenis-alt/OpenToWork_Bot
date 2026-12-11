@@ -685,6 +685,10 @@ async def main() -> None:
     # v2.1 T2: уровень логов — из LOG_LEVEL (раньше basicConfig(level=INFO)
     # игнорировал его); формат ставится только если у root нет handlers
     setup_logging(cfg.log_level)
+    # v2.1 T6: проверка значений при старте — весь список одним SystemExit
+    errors = cfg.validate()
+    if errors:
+        raise SystemExit("Некорректная конфигурация:\n- " + "\n- ".join(errors))
     worker = Worker(cfg)
     # v1.7 T6: Railway шлёт SIGTERM при деплое — раньше процесс обрывался
     # посреди прохода. Теперь сигнал мягко будит паузу и завершает цикл;

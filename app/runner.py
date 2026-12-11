@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import signal
 import sys
 import time
@@ -594,6 +595,10 @@ async def main() -> None:
     # v2.1 T2: уровень логов — из LOG_LEVEL (раньше basicConfig(level=INFO)
     # игнорировал его); формат ставится только если у root нет handlers
     setup_logging(cfg.log_level)
+    # v2.1 T6: проверка значений при старте — весь список одним SystemExit
+    errors = cfg.validate()
+    if errors:
+        raise SystemExit("Некорректная конфигурация:\n- " + "\n- ".join(errors))
     if not cfg.bot_token or not cfg.admin_bot_token:
         raise SystemExit("Нужны BOT_TOKEN и ADMIN_BOT_TOKEN (см. .env.example)")
     if not cfg.admin_ids:
@@ -601,6 +606,12 @@ async def main() -> None:
             "Нужен ADMIN_IDS: список Telegram ID администраторов через запятую "
             "(например ADMIN_IDS=123456789). Без него не работают ни предложка, "
             "ни алерты модерации (см. .env.example)")
+    # v2.1 T6: гейт включён, но каналы не заданы явно — предупреждение
+    # (поведение прежнее: работают дефолтовые каналы подписки)
+    if cfg.gate_enabled and not (os.getenv("GATE_CHANNEL")
+                                 or os.getenv("GATE_CHAT")):
+        log.warning("GATE_CHANNEL/GATE_CHAT не заданы — используются каналы "
+                    "по умолчанию (@Gambleworkvac, @gambleworkchat)")
 
     engine = make_engine(cfg.database_url, pool_size=cfg.db_pool_size,
                          max_overflow=cfg.db_max_overflow)

@@ -249,6 +249,67 @@ class Config:
     def is_admin(self, user_id: int) -> bool:
         return user_id in self.admin_ids
 
+    def validate(self) -> list[str]:
+        """v2.1 T6: список человекочитаемых ошибок конфигурации.
+
+        Пустой список — всё ок. Ошибки накапливаются, а не обрываются на
+        первой: точка входа печатает весь список одним SystemExit на
+        старте, а не падает потом в бою на первом ненастроенном значении.
+        Границы правил — из практики деплоев (T6): часы/дни — диапазоны
+        значений, лимиты — физические минимумы (CV 1–20 МБ — потолок
+        скачивания файлов Bot API, INSTANT_TICK >= 5 c — не раньше, чем
+        раз в 5 секунд, и т.п.).
+        """
+        errs: list[str] = []
+        if not 0 <= self.digest_hour_msk <= 23:
+            errs.append(f"DIGEST_HOUR_MSK={self.digest_hour_msk}: час дайджеста 0–23")
+        if not 0 <= self.weekly_weekday <= 6:
+            errs.append(f"WEEKLY_WEEKDAY={self.weekly_weekday}: день недели 0–6 (0=пн)")
+        if self.worker_interval_min < 1:
+            errs.append(f"WORKER_INTERVAL_MIN={self.worker_interval_min}: >= 1")
+        if self.instant_tick_sec < 5:
+            errs.append(f"INSTANT_TICK_SEC={self.instant_tick_sec}: >= 5 секунд")
+        if self.instant_max_per_tick < 1:
+            errs.append(f"INSTANT_MAX_PER_TICK={self.instant_max_per_tick}: >= 1")
+        if self.instant_max_per_day < self.instant_max_per_tick:
+            errs.append(
+                f"INSTANT_MAX_PER_DAY={self.instant_max_per_day}: не меньше "
+                f"INSTANT_MAX_PER_TICK={self.instant_max_per_tick}")
+        if self.vacancy_ttl_days < 1:
+            errs.append(f"VACANCY_TTL_DAYS={self.vacancy_ttl_days}: >= 1")
+        if not 0 <= self.vacancy_expiry_warn_days < self.vacancy_ttl_days:
+            errs.append(
+                f"VACANCY_EXPIRY_WARN_DAYS={self.vacancy_expiry_warn_days}: "
+                f"0..{max(self.vacancy_ttl_days - 1, 0)} — меньше VACANCY_TTL_DAYS")
+        if not self.vacancy_langs or not set(self.vacancy_langs) <= {"ru", "en"}:
+            errs.append(
+                f"VACANCY_LANGS={','.join(self.vacancy_langs) or '∅'}: "
+                "непустое подмножество ru,en")
+        if self.auto_trust_min_decided < 1:
+            errs.append(f"AUTO_TRUST_MIN_DECIDED={self.auto_trust_min_decided}: >= 1")
+        if self.auto_trust_days < 1:
+            errs.append(f"AUTO_TRUST_DAYS={self.auto_trust_days}: >= 1")
+        if not 0 < self.auto_trust_min_rate <= 1:
+            errs.append(f"AUTO_TRUST_MIN_RATE={self.auto_trust_min_rate}: доля 0–1")
+        if self.db_pool_size < 1:
+            errs.append(f"DB_POOL_SIZE={self.db_pool_size}: >= 1")
+        if self.db_max_overflow < 0:
+            errs.append(f"DB_MAX_OVERFLOW={self.db_max_overflow}: >= 0")
+        if not 1 <= self.cv_max_mb <= 20:
+            errs.append(f"CV_MAX_MB={self.cv_max_mb}: 1–20 МБ (потолок Bot API)")
+        if self.throttle_events < 0:
+            errs.append(f"THROTTLE_EVENTS={self.throttle_events}: >= 0")
+        if self.throttle_window_sec < 0:
+            errs.append(f"THROTTLE_WINDOW_SEC={self.throttle_window_sec}: >= 0")
+        if self.send_delay < 0:
+            errs.append(f"SEND_DELAY={self.send_delay}: >= 0")
+        if self.broadcast_delay < 0:
+            errs.append(f"BROADCAST_DELAY={self.broadcast_delay}: >= 0")
+        if self.log_level.upper() not in _LOG_LEVELS:
+            errs.append(
+                f"LOG_LEVEL={self.log_level!r}: DEBUG|INFO|WARNING|ERROR|CRITICAL")
+        return errs
+
 
 # v2.1 T2: допустимые имена уровней логирования (setup_logging, Config.validate)
 _LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
