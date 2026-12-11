@@ -344,6 +344,9 @@ def match_candidate(
     only_with_salary: bool = False,
     vac_format: str = "",
     vac_salary: str = "",
+    geo_mode: str = "any",
+    cand_country: str = "",
+    vac_location: str = "",
 ) -> bool:
     """Подходит ли вакансия кандидату.
 
@@ -356,6 +359,13 @@ def match_candidate(
     v1.4: формат и зарплата — ПЕРВЫЕ проверки, действуют даже при
     want_all=True (это явный выбор пользователя, а не расширение выдачи).
     Формат вакансии неизвестен (пустой) — не отсекаем, как и с грейдом.
+
+    v2.2 T7: гео-фильтр — сразу после формата и зарплаты, до want_all.
+    При geo_mode="country_remote" и известной стране анкеты вакансия
+    без удалённого формата, в локации которой указана ДРУГАЯ страна,
+    не подходит: «Кипр» не летит кандидату из Казахстана. Локация
+    неизвестна или страна в ней не определена — НЕ отсекаем (как и
+    с форматом/грейдом).
     """
     # v1.4: фильтр формата — до want_all и ролей
     if cand_formats:
@@ -365,6 +375,13 @@ def match_candidate(
     # v1.4: «только с зарплатой» — пустая/пробельная зарплата отсекается
     if only_with_salary and not (vac_salary or "").strip():
         return False
+    # v2.2 T7: гео-фильтр — до want_all (явный выбор пользователя)
+    if geo_mode == "country_remote" and cand_country:
+        from .geo import countries_in
+        if FORMAT_SLUGS.get(vac_format or "") != "remote":
+            found = countries_in(vac_location or "")
+            if found and cand_country not in found:
+                return False
     if want_all:
         return True
     if not cand_roles or not set(cand_roles) & set(vac_roles or []):

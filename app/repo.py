@@ -249,17 +249,22 @@ async def delete_candidate(s, user_id: int) -> bool:
 
 def candidate_matches(c: CandidateProfile | InstantCandidate,
                       v: Vacancy) -> bool:
-    """Матчинг кандидат ↔ вакансия (v1.4: + формат работы и зарплата).
+    """Матчинг кандидат ↔ вакансия (v1.4: + формат работы и зарплата;
+    v2.2 T7: + гео-фильтр).
 
     Доступ по атрибутам: подходит и целый профиль, и лёгкий
     InstantCandidate — в нём есть все поля матчинга, включая фильтры
-    work_formats/only_with_salary (выборка из 6 колонок)."""
+    work_formats/only_with_salary/geo_mode/country_code (выборка из
+    8 колонок). getattr — на случай тестовых заглушек без новых полей."""
     return match_candidate(c.roles or [], c.levels or [], bool(c.want_all),
                            v.roles or [], v.grade or "",
                            cand_formats=c.work_formats or [],
                            only_with_salary=bool(c.only_with_salary),
                            vac_format=v.work_format or "",
-                           vac_salary=v.salary or "")
+                           vac_salary=v.salary or "",
+                           geo_mode=getattr(c, "geo_mode", "") or "any",
+                           cand_country=getattr(c, "country_code", "") or "",
+                           vac_location=v.location or "")
 
 
 def _search_ids_stmt(words: list[str], *, only_photo: bool = False,
@@ -426,9 +431,10 @@ async def mark_media_paid(s, kind: str, recruiter_id: int,
 class InstantCandidate:
     """Лёгкая строка кандидата для instant-матчинга (v1.4).
 
-    Только 6 полей, которые нужны candidate_matches и доставке
-    (user_id/roles/levels/want_all + фильтры work_formats/only_with_salary);
-    создан, чтобы candidates_for_instant не тянул целые профили
+    Только поля, которые нужны candidate_matches и доставке
+    (user_id/roles/levels/want_all + фильтры work_formats/
+    only_with_salary + гео geo_mode/country_code из v2.2 T7); создан,
+    чтобы candidates_for_instant не тянул целые профили
     (about/медиа/прочее). Работает с candidate_matches так же, как
     CandidateProfile — доступ по атрибутам.
     """
@@ -439,6 +445,8 @@ class InstantCandidate:
     want_all: bool
     work_formats: list
     only_with_salary: bool
+    geo_mode: str = "any"
+    country_code: str = ""
 
 
 async def candidates_for_instant(s) -> list[InstantCandidate]:
@@ -449,12 +457,14 @@ async def candidates_for_instant(s) -> list[InstantCandidate]:
     только 6 колонок — а запрос ходит каждый INSTANT_TICK_SEC. Теперь
     выбираются ровно они без ORM-гидрации целиком; фильтры
     active/blocked/banned/frequency остаются в SQL, а тяжёлые поля
-    подгружаются только там, где нужны (карточка кандидата), как и раньше."""
+    подгружаются только там, где нужны (карточка кандидата), как и раньше.
+    v2.2 T7: + geo_mode/country_code для гео-фильтра подбора."""
     q = (
         select(CandidateProfile.user_id, CandidateProfile.roles,
                CandidateProfile.levels, CandidateProfile.want_all,
                CandidateProfile.work_formats,
-               CandidateProfile.only_with_salary)
+               CandidateProfile.only_with_salary,
+               CandidateProfile.geo_mode, CandidateProfile.country_code)
         .join(User, User.id == CandidateProfile.user_id)
         .where(CandidateProfile.active.is_(True), User.blocked.is_(False),
                User.banned.is_(False),
@@ -966,7 +976,8 @@ async def restore_vacancy(s, vacancy_id: int) -> Vacancy | None:
 # колонок, шаг 2 — полные строки только для страницы, которая реально
 # отправляется (аналог лёгкой выборки поиска кандидатов из E-фикса).
 _VAC_MATCH_COLS = (Vacancy.id, Vacancy.roles, Vacancy.grade,
-                   Vacancy.work_format, Vacancy.salary, Vacancy.approved_at)
+                   Vacancy.work_format, Vacancy.salary, Vacancy.approved_at,
+                   Vacancy.location)  # v2.2 T7: локация — для гео-фильтра
 
 
 async def _matched_vacancy_page(s, cand, cond, *, limit: int, offset: int = 0,

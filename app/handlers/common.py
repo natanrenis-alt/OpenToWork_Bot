@@ -892,6 +892,10 @@ async def cand_edit_value(m: Message, state: FSMContext, ctx: Ctx, session):
             await m.answer(texts.NEED_TEXT)
             return
         setattr(cand, _CAND_COL[field], text[:_CAND_TEXT_MAX[field]])
+        # v2.2 T7: страна пишется вместе с ISO-кодом (гео-фильтр)
+        if field == "country":
+            from app import geo
+            cand.country_code = geo.country_code(text[:_CAND_TEXT_MAX["country"]])
     else:
         await state.clear()
         return
@@ -1031,8 +1035,15 @@ async def _settings_screen(ctx: Ctx, session, user) -> tuple[str, object]:
         is_admin=ctx.cfg.is_admin(user.id),
         cand_searchable=bool(cand and cand.searchable),
         cand_formats=list(cand.work_formats or []) if cand else None,
-        only_with_salary=bool(cand and cand.only_with_salary))
-    return "⚙️ <b>Настройки</b>", kb
+        only_with_salary=bool(cand and cand.only_with_salary),
+        cand_geo_mode=(cand.geo_mode if cand else "any") or "any")
+    # v2.2 T7: строка с текущим гео-режимом — видна и без клавиатуры
+    text = "⚙️ <b>Настройки</b>"
+    if cand:
+        mode = (cand.geo_mode or "any")
+        text += ("\n📍 Гео: моя страна + удалёнка"
+                 if mode == "country_remote" else "\n📍 Гео: любая страна")
+    return text, kb
 
 
 @router.callback_query(F.data == "settings:open")
@@ -1139,6 +1150,29 @@ async def salary_only_toggle(cb: CallbackQuery, ctx: Ctx, session):
     cand.only_with_salary = not cand.only_with_salary
     await cb.answer(texts.CAND_SALARY_ONLY_ON if cand.only_with_salary
                     else texts.CAND_SALARY_ONLY_OFF)
+    text, kb = await _settings_screen(ctx, session, cb.from_user)
+    await safe_edit(cb, text, reply_markup=kb)
+
+
+@router.callback_query(F.data == "geo:toggle")
+async def geo_toggle(cb: CallbackQuery, ctx: Ctx, session):
+    """v2.2 T7: гео-фильтр подбора — «любая страна» ⇄ «моя страна +
+    удалёнка». Без страны в анкете фильтру не по чему работать —
+    подсказываем вместо переключения."""
+    cand = await repo.get_candidate(session, cb.from_user.id)
+    if not cand:
+        await cb.answer(texts.PROFILE_NO_CAND, show_alert=True)
+        return
+    if not (cand.country_code or "").strip():
+        await cb.answer(
+            "Укажите страну в анкете — по ней работает фильтр",
+            show_alert=True)
+        return
+    new_mode = ("any" if (cand.geo_mode or "any") == "country_remote"
+                else "country_remote")
+    cand.geo_mode = new_mode
+    await cb.answer("✅ Гео: моя страна + удалёнка" if new_mode == "country_remote"
+                    else "✅ Гео: любая страна")
     text, kb = await _settings_screen(ctx, session, cb.from_user)
     await safe_edit(cb, text, reply_markup=kb)
 

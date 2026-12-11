@@ -13,7 +13,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Document, Message
 
-from app import repo, texts
+from app import geo, repo, texts
 from app.distribution import (
     Ctx, deliver_digest_page, send_candidate_card, send_vacancy_card,
     vacancy_like_state,
@@ -21,8 +21,8 @@ from app.distribution import (
 from app.handlers.filters import TEXT, TEXT_OR_SKIP
 from app.keyboards import (
     REPORT_REASONS, apply_confirm_kb, application_decision_kb,
-    cand_extra_offer_kb, cand_extra_step_kb, digest_more_kb, pager_kb,
-    report_action_kb, report_reasons_kb, role_choice_kb, roles_kb,
+    cand_extra_offer_kb, cand_extra_step_kb, country_kb, digest_more_kb,
+    pager_kb, report_action_kb, report_reasons_kb, role_choice_kb, roles_kb,
     vacancy_full_kb,
 )
 
@@ -335,30 +335,52 @@ async def w_photo_invalid(m: Message):
 async def _after_photo(m: Message, state: FSMContext):
     """Фото/видео пройдены — последний шаг анкеты: страна (v2.2 T5).
 
-    Роли и уровни выбираются раньше, в быстром старте (Шаг 1/3 и 2/3)."""
+    v2.2 T7: выбор страны — клавиатура топ-8 + «Другая» (ввод текстом)
+    + «Пропустить»/«Завершить позже». Роли и уровни выбираются раньше,
+    в быстром старте (Шаг 1/3 и 2/3)."""
     await state.set_state(CandW.country)
-    await m.answer(texts.CAND_COUNTRY,
-                   reply_markup=cand_extra_step_kb("skip:cand_country"))
+    await m.answer(texts.CAND_COUNTRY, reply_markup=country_kb())
 
 
 async def _after_photo_cb(cb: CallbackQuery, state: FSMContext):
     await state.set_state(CandW.country)
-    await cb.message.answer(
-        texts.CAND_COUNTRY,
-        reply_markup=cand_extra_step_kb("skip:cand_country"))
+    await cb.message.answer(texts.CAND_COUNTRY, reply_markup=country_kb())
 
 
 @router.message(CandW.country, TEXT_OR_SKIP)
 async def w_country(m: Message, state: FSMContext, ctx: Ctx, session):
     """Страна — последний шаг (6/6) дополнения анкеты (v2.2 T5).
 
-    Анкета сохраняется здесь: заполненные поля дописываются в профиль,
-    пустые — не затирают существующие; роли/уровни/периодичность не
-    трогаем (они из быстрого старта). После — итоговая карточка."""
+    Текст (кнопка «Другая страна»): свободный ввод; ISO-код считается
+    при сохранении. Анкета сохраняется здесь: заполненные поля
+    дописываются в профиль, пустые — не затирают существующие;
+    роли/уровни/периодичность не трогаем. После — итоговая карточка."""
     text = (m.text or "").strip()
     await state.update_data(country="" if text.startswith("/skip")
                             else text[:60])
     await _finish_cand_extra(m, state, ctx, session)
+
+
+@router.callback_query(CandW.country, F.data.startswith("cgeo:"))
+async def w_country_pick(cb: CallbackQuery, state: FSMContext, ctx: Ctx,
+                          session):
+    """v2.2 T7: страна кнопкой из топ-8 — сразу финал анкеты;
+    «Другая» (cgeo:other) — ввод текстом (как раньше)."""
+    code = cb.data.split(":", 1)[1]
+    if code == "other":
+        await cb.answer()
+        await cb.message.answer(
+            "Напишите вашу страну одним сообщением "
+            "(например: <i>Польша</i> или <i>удалённо — не важно</i>)")
+        return
+    from app.keyboards import GEO_COUNTRY_NAMES
+    name = GEO_COUNTRY_NAMES.get(code)
+    if name is None:
+        await cb.answer()
+        return
+    await cb.answer()
+    await state.update_data(country=name)
+    await _finish_cand_extra(cb.message, state, ctx, session)
 
 
 @router.callback_query(CandW.country, F.data == "skip:cand_country")
@@ -431,12 +453,14 @@ async def save_candidate_from_state(ctx: Ctx, session, user, data: dict,
         consent_at = datetime.fromisoformat(raw_consent) if raw_consent else None
     except ValueError:
         consent_at = None
+    country = data.get("country", "")
     cand = await repo.set_candidate(
         session, user.id,
         display_name=data.get("name", ""),
         title=data.get("title", ""),
         about=data.get("about", ""),
-        country=data.get("country", ""),
+        country=country,
+        country_code=geo.country_code(country),  # v2.2 T7: код страны анкеты
         links=data.get("links", ""),
         contact=f"@{user.username}" if user.username else "",
         photo_blob=photo_blob,
@@ -476,6 +500,9 @@ async def _save_cand_extra(ctx: Ctx, session, user, data: dict) -> None:
         value = (data.get(key) or "").strip()
         if value:
             fields[key] = value[:limit]
+            # v2.2 T7: страна пишется вместе с ISO-кодом (гео-фильтр)
+            if key == "country":
+                fields["country_code"] = geo.country_code(value)
 
     cv_file_id = data.get("cv_file_id", "")
     if cv_file_id:

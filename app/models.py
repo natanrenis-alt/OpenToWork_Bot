@@ -96,6 +96,11 @@ class CandidateProfile(Base):
     # Проверяются в match_candidate ДО want_all — это явный выбор пользователя
     work_formats: Mapped[list] = mapped_column(JSON, default=list)
     only_with_salary: Mapped[bool] = mapped_column(Boolean, default=False)
+    # v2.2 T7: гео-фильтр подбора. country_code — ISO-2 страны анкеты
+    # (geo.country_code(country), бэкфилл для старых строк); geo_mode —
+    # any (вакансии любых стран) | country_remote (своя страна + удалёнка)
+    country_code: Mapped[str] = mapped_column(String(8), default="")
+    geo_mode: Mapped[str] = mapped_column(String(16), default="any")
     last_digest_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)

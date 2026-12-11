@@ -128,6 +128,10 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
     # v1.4: фильтры подбора — формат работы и «только с зарплатой»
     ("candidate_profiles", "work_formats", "JSON NOT NULL DEFAULT '[]'"),
     ("candidate_profiles", "only_with_salary", "BOOLEAN NOT NULL DEFAULT FALSE"),
+    # v2.2 T7: гео-фильтр подбора — код страны анкеты и режим
+    # (any | country_remote); бэкфилл кодов — backfill_country_codes
+    ("candidate_profiles", "country_code", "VARCHAR(8) NOT NULL DEFAULT ''"),
+    ("candidate_profiles", "geo_mode", "VARCHAR(16) NOT NULL DEFAULT 'any'"),
     # v1.8 T6: статусы откликов — рекрутер решает по отклику кнопками
     # (new|viewed|invited|declined); decided_at — момент решения
     ("vacancy_applications", "status", "VARCHAR(16) NOT NULL DEFAULT 'new'"),
@@ -284,6 +288,8 @@ async def init_db(engine: AsyncEngine) -> None:
                 log.info("Миграции: добавлено колонок %d", added)
         await backfill_dedup_keys(engine)
         await backfill_searchable(engine)
+        # v2.2 T7: ISO-коды стран для старых анкет (по полю country)
+        await backfill_country_codes(engine)
         await _seed_channels(engine)
     finally:
         if lock_conn is not None:
@@ -415,3 +421,48 @@ async def backfill_searchable(engine: AsyncEngine) -> None:
 
 def make_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
     return async_sessionmaker(engine, expire_on_commit=False)
+
+
+async def backfill_country_codes(engine: AsyncEngine,
+                                 batch: int = 500) -> int:
+    """v2.2 T7: идемпотентный бэкфилл ISO-кодов стран (как
+    backfill_searchable — мягкий, без KV-маркера).
+
+    Для строк с пустым country_code и непустым country выставляем
+    geo.country_code(country). Строки с нераспознанным текстом страны
+    остаются с пустым кодом и пробуются снова на следующем старте —
+    словарь COUNTRIES пополняется, а стоимость повтора копеечная
+    (выборка только по пустым кодам). Пагинация по user_id (как в
+    backfill_dedup_keys): нераспознанные строки не зацикливают проход.
+    Возвращает число обновлённых строк.
+    """
+    from sqlalchemy import select, update
+
+    from .geo import country_code as code_of
+    from .models import CandidateProfile
+    updated = 0
+    async with AsyncSession(engine) as s:
+        last_id = 0
+        while True:
+            rows = (await s.execute(
+                select(CandidateProfile.user_id, CandidateProfile.country)
+                .where(CandidateProfile.country_code == "",
+                       CandidateProfile.country != "",
+                       CandidateProfile.user_id > last_id)
+                .order_by(CandidateProfile.user_id).limit(batch))).all()
+            if not rows:
+                break
+            last_id = rows[-1].user_id
+            for row in rows:
+                code = code_of(row.country)
+                if not code:
+                    continue
+                await s.execute(
+                    update(CandidateProfile)
+                    .where(CandidateProfile.user_id == row.user_id)
+                    .values(country_code=code))
+                updated += 1
+            await s.commit()
+    if updated:
+        log.info("Бэкфилл кодов стран: обновлено %d анкет", updated)
+    return updated

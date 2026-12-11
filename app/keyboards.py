@@ -85,6 +85,37 @@ def cand_extra_step_kb(skip_data: str,
     return _kb(rows)
 
 
+# v2.2 T7: выбор страны в анкете — топ-8 кнопками + «Другая» текстом
+GEO_TOP_COUNTRIES: tuple[tuple[str, str], ...] = (
+    ("🇷🇺 Россия", "ru"),
+    ("🇺🇦 Украина", "ua"),
+    ("🇧🇾 Беларусь", "by"),
+    ("🇰🇿 Казахстан", "kz"),
+    ("🇬🇪 Грузия", "ge"),
+    ("🇨🇾 Кипр", "cy"),
+    ("🇷🇸 Сербия", "rs"),
+    ("🇹🇷 Турция", "tr"),
+)
+# код → имя, которое пишется в анкету (без флага)
+GEO_COUNTRY_NAMES: dict[str, str] = {
+    "ru": "Россия", "ua": "Украина", "by": "Беларусь", "kz": "Казахстан",
+    "ge": "Грузия", "cy": "Кипр", "rs": "Сербия", "tr": "Турция",
+}
+
+
+def country_kb() -> InlineKeyboardMarkup:
+    """v2.2 T7: шаг страны анкеты — топ-8 стран кнопками (сразу финал),
+    «Другая» — ввод текстом, «Пропустить»/«Завершить позже» — как на
+    остальных шагах дополнения анкеты."""
+    rows = [[cb(name, f"cgeo:{code}")
+             for name, code in GEO_TOP_COUNTRIES[i:i + 2]]
+            for i in range(0, len(GEO_TOP_COUNTRIES), 2)]
+    rows.append([cb("🌍 Другая страна", "cgeo:other")])
+    rows.append([cb("⏭ Пропустить", "skip:cand_country"),
+                 cb("⏹ Завершить позже", "cand_extra:later")])
+    return _kb(rows)
+
+
 def consent_kb() -> InlineKeyboardMarkup:
     """Согласие на обработку данных (T5): первый шаг визарда кандидата,
     до ввода любых персональных данных."""
@@ -358,14 +389,16 @@ def settings_kb(has_cand: bool, has_rec: bool, cand_active: bool = True,
                 is_admin: bool = False,
                 cand_searchable: bool = True,
                 cand_formats: list[str] | None = None,
-                only_with_salary: bool = False) -> InlineKeyboardMarkup:
+                only_with_salary: bool = False,
+                cand_geo_mode: str = "any") -> InlineKeyboardMarkup:
     """Настройки по реальным профилям (A5): деактивация кандидата и
     рекрутера — отдельными кнопками; «Роли/Периодичность/Все вакансии» —
     только при профиле кандидата. v1.2: видимость рекрутерам (searchable)
     — отдельный тоггл, не зависящий от активации. v1.4: фильтры подбора —
-    формат работы (мультивыбор) и «только с зарплатой». Смена роли и
-    админ-панель — тоже здесь (F1: постоянная reply-клавиатура заменила
-    inline-меню)."""
+    формат работы (мультивыбор) и «только с зарплатой». v2.2 T7:
+    гео-фильтр подбора — «любая страна» / «моя страна + удалёнка». Смена
+    роли и админ-панель — тоже здесь (F1: постоянная reply-клавиатура
+    заменила inline-меню)."""
     rows = []
     if has_cand:
         rows.append([cb("🎭 Роли и уровень", "settings:roles")])
@@ -378,6 +411,10 @@ def settings_kb(has_cand: bool, has_rec: bool, cand_active: bool = True,
         rows.append([cb(f"🏠 Формат: {fmts}", "settings:fmt")])
         rows.append([cb("💵 Только с зарплатой: ВКЛ" if only_with_salary
                         else "💵 Только с зарплатой: ВЫКЛ", "salary:toggle")])
+        # v2.2 T7: гео-фильтр подбора
+        rows.append([cb("📍 Гео: моя страна + удалёнка"
+                        if cand_geo_mode == "country_remote"
+                        else "📍 Гео: любая страна", "geo:toggle")])
         rows.append([cb("🙈 Скрыть от рекрутеров" if cand_searchable
                         else "👁 Показать рекрутерам", "vis:toggle")])
         rows.append([cb("😴 Деактивировать профиль кандидата" if cand_active
