@@ -27,6 +27,7 @@ from .cards import _visible_len, candidate_card_caption, vacancy_card_html
 from .config import Config
 from .gate import Gate
 from .keyboards import candidate_actions_kb, digest_more_kb, vacancy_full_kb
+from .leader import Leader
 from .models import (
     Broadcast, CandidateProfile, RecruiterProfile, User, Vacancy, utcnow,
 )
@@ -45,13 +46,18 @@ class Ctx:
 
     gate — гейт подписки (F2): фоновой доставке (instant, дайджесты) он
     нужен, чтобы отписавшиеся перестали получать вакансии. None — проверка
-    выключена (тесты)."""
+    выключена (тесты).
+
+    leader — v2.1 T7: лидерство планировщиков (advisory lock PostgreSQL).
+    None — «всегда лидер»: тесты и локальный SQLite без лока.
+    """
 
     cfg: Config
     sessions: async_sessionmaker[AsyncSession]
     bot: Bot
     admin_bot: Bot
     gate: Gate | None = None
+    leader: Leader | None = None
 
 
 async def gate_denies(ctx: Ctx, uid: int) -> bool:

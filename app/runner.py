@@ -52,6 +52,7 @@ from app.handlers.common import (
 )
 from app.handlers.recruiter import router as recruiter_router
 from app.keyboards import moderation_kb
+from app.leader import Leader
 from app.models import User, utcnow
 from app.throttle import ThrottleMiddleware
 
@@ -277,9 +278,24 @@ async def pump_once(ctx: Ctx) -> None:
         await s.commit()  # хвост: отметки фейлов/снятие с очереди
 
 
+async def _is_leader(ctx: Ctx) -> bool:
+    """v2.1 T7: этот экземпляр — лидер планировщиков?
+
+    ctx.leader None (тесты, локальный SQLite) — всегда лидер; иначе
+    спрашиваем advisory lock (при деплое на Railway старый и новый
+    контейнеры работают одновременно — без лока оба крутили бы насос и
+    тики, админ получал бы дубли карточек).
+    """
+    return ctx.leader is None or await ctx.leader.is_leader()
+
+
 async def pump_moderation(ctx: Ctx) -> None:
     """Насос модерации: раз в MODERATION_PUMP_SEC пускает pump_once."""
     while True:
+        # v2.1 T7: не-лидер не гоняет насос — ждёт своей обычной паузы
+        if not await _is_leader(ctx):
+            await asyncio.sleep(MODERATION_PUMP_SEC)
+            continue
         try:
             await pump_once(ctx)
         except Exception:  # noqa: BLE001 — насос не умирает
@@ -572,6 +588,10 @@ async def schedulers_tick(ctx: Ctx) -> None:
     время длинной рассылки.
     """
     while True:
+        # v2.1 T7: не-лидер не считает минуты
+        if not await _is_leader(ctx):
+            await asyncio.sleep(TICK_SEC)
+            continue
         try:
             await run_scheduler_tick(ctx, background_digests=True)
         except Exception:  # noqa: BLE001
@@ -583,6 +603,10 @@ async def instant_loop(ctx: Ctx) -> None:
     """Цикл мгновенной доставки (A3): раз в INSTANT_TICK_SEC раздаёт
     одобренные вакансии кандидатам с frequency=instant."""
     while True:
+        # v2.1 T7: не-лидер не доставляет — иначе дубли карточек
+        if not await _is_leader(ctx):
+            await asyncio.sleep(ctx.cfg.instant_tick_sec)
+            continue
         try:
             await instant_delivery_tick(ctx)
         except Exception:  # noqa: BLE001 — цикл не умирает
@@ -617,6 +641,8 @@ async def main() -> None:
                          max_overflow=cfg.db_max_overflow)
     await init_db(engine)
     sessions = make_session_factory(engine)
+    # v2.1 T7: лидер планировщиков (advisory lock); на SQLite — всегда True
+    leader = Leader(engine)
 
     bot = Bot(cfg.bot_token,
               default=DefaultBotProperties(parse_mode="HTML"))
@@ -630,7 +656,7 @@ async def main() -> None:
     # подписку перед каждой отправкой: отписавшиеся больше не получают
     # карточки в фоне (клик-пути и так гейтятся middleware)
     ctx = Ctx(cfg=cfg, sessions=sessions, bot=bot, admin_bot=admin_bot,
-              gate=gate)
+              gate=gate, leader=leader)
 
     # A6: рассылки, «зависшие» в running из-за рестарта — помечаем и
     # сообщаем админу (иначе они навсегда остаются «идущими» в журнале)
@@ -717,6 +743,9 @@ async def main() -> None:
         if _DIGEST_TASK is not None:
             with contextlib.suppress(asyncio.CancelledError):
                 await _DIGEST_TASK
+        # v2.1 T7: отпустить advisory lock (unlock + invalidate), пока
+        # движок жив — соединение не возвращается в пул с локом
+        await ctx.leader.close()
         await bot.session.close()
         await admin_bot.session.close()
         await engine.dispose()
