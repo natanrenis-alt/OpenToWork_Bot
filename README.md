@@ -132,6 +132,16 @@ PostgreSQL потребовали создать пользователей в �
 (SQLAlchemy Inspector вместо sqlite_master). SQLite-специфичных skipif
 нет.
 
+### Smoke-прогон в CI
+
+Actions → **smoke** → Run workflow: бот 60 секунд + воркер один проход
+на SQLite. Токены берутся из секретов `SMOKE_BOT_TOKEN` и
+`SMOKE_ADMIN_BOT_TOKEN` — заведите **отдельных тестовых ботов** у
+@BotFather, НЕ боевых: два процесса с одним токеном одновременно делают
+`getUpdates`, и боевой бот получает конфликт 409 (шум в логах, потеря
+апдейтов). Если хоть один из секретов пуст — workflow сразу падает с
+подсказкой, до старта процессов.
+
 ## Деплой на Railway (5 минут)
 
 1. **Создайте проект** на [railway.app](https://railway.app) → «Deploy from

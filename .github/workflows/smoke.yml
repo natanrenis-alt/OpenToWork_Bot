@@ -3,6 +3,10 @@ name: smoke
 # Живой smoke-запуск: оба бота поднимаются на 60 секунд с реальными токенами
 # (SQLite) — проверяем старт, подключение polling и отсутствие падений.
 # Запуск вручную: Actions → smoke → Run workflow.
+#
+# v2.2 T2: токены — ОТДЕЛЬНЫЕ тестовые боты (SMOKE_BOT_TOKEN и
+# SMOKE_ADMIN_BOT_TOKEN), не боевые: два процесса с одним токеном делают
+# getUpdates одновременно, и боевой бот получает конфликт 409.
 on:
   workflow_dispatch:
 
@@ -16,12 +20,21 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+      - name: Проверка секретов smoke-ботов
+        env:
+          SMOKE_BOT_TOKEN: ${{ secrets.SMOKE_BOT_TOKEN }}
+          SMOKE_ADMIN_BOT_TOKEN: ${{ secrets.SMOKE_ADMIN_BOT_TOKEN }}
+        run: |
+          if [ -z "$SMOKE_BOT_TOKEN" ] || [ -z "$SMOKE_ADMIN_BOT_TOKEN" ]; then
+            echo "Задайте SMOKE_BOT_TOKEN и SMOKE_ADMIN_BOT_TOKEN — отдельных тестовых ботов, НЕ боевых"
+            exit 1
+          fi
       - name: Установка зависимостей
         run: pip install -r requirements.txt
       - name: Старт бота (60 c) + воркера (один проход)
         env:
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          ADMIN_BOT_TOKEN: ${{ secrets.ADMIN_BOT_TOKEN }}
+          BOT_TOKEN: ${{ secrets.SMOKE_BOT_TOKEN }}
+          ADMIN_BOT_TOKEN: ${{ secrets.SMOKE_ADMIN_BOT_TOKEN }}
           WORKER_INTERVAL_MIN: "999"
           HIRIFY_ENABLED: "false"
           MODERATION_ENABLED: "false"
