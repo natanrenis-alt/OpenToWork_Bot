@@ -643,6 +643,9 @@ async def show_vacancies(m: Message, ctx: Ctx, session, user_id: int,
     if not vacs and offset == 0:
         await m.answer(empty_text or texts.NO_VACANCIES)
         return
+    # v2.2 T10: заголовок первой страницы — новичку видно, что за карточки
+    if offset == 0:
+        await m.answer(texts.FEED_HEADER.format(total=total))
     seen = await repo.sent_ids(session, user_id, [v.id for v in vacs])
     for v in vacs:
         await send_vacancy_card(ctx.bot, session, user_id, v, user_id)

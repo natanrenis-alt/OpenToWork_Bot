@@ -23,8 +23,8 @@ from app.gate import Gate
 from app.handlers import filters
 from app.keyboards import (
     cand_formats_kb, consent_kb, confirm_delete_kb, freq_kb, gate_kb,
-    levels_kb, menu_reply_kb, profile_edit_kb, roles_kb, role_choice_kb,
-    settings_kb, verify_retry_kb,
+    levels_kb, main_menu_kb, menu_reply_kb, profile_edit_kb, roles_kb,
+    role_choice_kb, settings_kb, verify_retry_kb,
 )
 from app.parsing import normalize_tg_contact
 from app.roles import FORMAT_TITLES as _FORMAT_TITLES
@@ -469,14 +469,24 @@ async def show_main_menu(m: Message, state: FSMContext, ctx: Ctx, dbuser,
     профильные пользователи видели выбор роли «Кто вы?»).
 
     F1.1: меню несёт постоянную reply-клавиатуру (🔎 Вакансии, 👤 Профиль,
-    ⚙️ Настройки, ☰ Меню; рекрутерам — второй ряд). Тексты меню перечисляют
-    команды для остального (избранное, мои вакансии)."""
+    ⚙️ Настройки, ☰ Меню; рекрутерам — ещё ряд). v2.2 T10: под текстом
+    меню — ещё и inline-кнопки всех разделов (main_menu_kb): новичку не
+    нужно вводить команды. sendMessage несёт только одну разметку, поэтому
+    сообщение уходит с reply-панелью, а edit_reply_markup добавляет к нему
+    inline-ряды (редактирование разметки не трогает панель чата)."""
     await state.clear()
     text, has_cand, has_rec = await menu_body(ctx, session, dbuser)
     if not has_cand and not has_rec:
         await m.answer(texts.ROLE_CHOICE, reply_markup=role_choice_kb())
         return
-    await m.answer(text, reply_markup=menu_reply_kb(has_rec))
+    sent = await m.answer(text, reply_markup=menu_reply_kb(has_rec))
+    try:
+        await m.bot.edit_message_reply_markup(
+            chat_id=sent.chat.id, message_id=sent.message_id,
+            reply_markup=main_menu_kb(has_cand, has_rec, dbuser.is_admin))
+    except Exception:  # noqa: BLE001 — без inline-кнопок меню всё равно юзабельно
+        log.warning("v2.2 T10: inline-кнопки меню не прикрепились",
+                    exc_info=True)
 
 
 @router.message(Command("help"))
@@ -534,13 +544,17 @@ async def kb_candidates(m: Message, state: FSMContext, ctx: Ctx, session):
 @router.callback_query(F.data == "menu:main")
 async def menu_main(cb: CallbackQuery, state: FSMContext, ctx: Ctx, dbuser,
                     session):
-    """F1.2: меню редактируется на месте, а не новым сообщением."""
+    """F1.2: меню редактируется на месте, а не новым сообщением.
+
+    v2.2 T10: вместе с текстом на месте остаются и inline-кнопки
+    разделов (main_menu_kb)."""
     await cb.answer()
     text, has_cand, has_rec = await menu_body(ctx, session, dbuser)
     if not has_cand and not has_rec:
         await cb.message.answer(texts.ROLE_CHOICE, reply_markup=role_choice_kb())
         return
-    await safe_edit(cb, text)  # reply-клавиатура в чате уже активна
+    await safe_edit(cb, text, reply_markup=main_menu_kb(
+        has_cand, has_rec, dbuser.is_admin))
 
 
 # ---------------------------------------------------------------- верификация
@@ -1037,8 +1051,9 @@ async def _settings_screen(ctx: Ctx, session, user) -> tuple[str, object]:
         cand_formats=list(cand.work_formats or []) if cand else None,
         only_with_salary=bool(cand and cand.only_with_salary),
         cand_geo_mode=(cand.geo_mode if cand else "any") or "any")
-    # v2.2 T7: строка с текущим гео-режимом — видна и без клавиатуры
-    text = "⚙️ <b>Настройки</b>"
+    # v2.2 T7: строка с текущим гео-режимом — видна и без клавиатуры;
+    # v2.2 T10: заголовок с подсказкой (состояние переключателей — на кнопках)
+    text = texts.SETTINGS
     if cand:
         mode = (cand.geo_mode or "any")
         text += ("\n📍 Гео: моя страна + удалёнка"

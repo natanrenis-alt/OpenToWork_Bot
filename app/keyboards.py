@@ -349,11 +349,13 @@ def confirm_delete_kb(kind: str) -> InlineKeyboardMarkup:
 
 
 def main_menu_kb(has_cand: bool, has_rec: bool, is_admin: bool = False) -> InlineKeyboardMarkup:
-    """Меню по реально существующим профилям (P0-3): кандидат / рекрутер / оба.
+    """Inline-кнопки разделов под текстом главного меню (v2.2 T10).
 
-    Раньше меню было одинаковым для всех: у кандидата была кнопка «Кандидаты»
-    (вела в онбординг рекрутера), а у рекрутера не было «Разместить вакансию»,
-    «Избранного» и «Моих вакансий».
+    F1 убрал inline-меню в пользу постоянной reply-панели, но новичку
+    без кнопок приходилось вводить команды вручную — теперь под текстом
+    меню снова кнопки всех разделов, а панель снизу остаётся для
+    быстрых действий. Меню по реально существующим профилям (P0-3):
+    кандидат / рекрутер / оба.
     """
     rows = []
     if has_cand:
@@ -375,16 +377,16 @@ def main_menu_kb(has_cand: bool, has_rec: bool, is_admin: bool = False) -> Inlin
 def menu_reply_kb(has_rec: bool) -> ReplyKeyboardMarkup:
     """Постоянная reply-клавиатура (F1.1): быстрые действия всегда под рукой.
 
-    Рекрутерам добавляется второй ряд «Разместить/Кандидаты». Хендлеры этих
+    v2.2 T10: сетка 2×2 — ряд из четырёх кнопок переносился на телефонах
+    и выглядел рыхло; порядок текстов сохранён (хендлеры ловят F.text).
+    Рекрутерам добавляется ряд «Разместить/Кандидаты». Хендлеры этих
     текстов регистрируются только с StateFilter(None) — визарды не
     перехватываются.
     """
-    rows = [[
-        KeyboardButton(text="🔎 Вакансии"),
-        KeyboardButton(text="👤 Профиль"),
-        KeyboardButton(text="⚙️ Настройки"),
-        KeyboardButton(text="☰ Меню"),
-    ]]
+    rows = [
+        [KeyboardButton(text="🔎 Вакансии"), KeyboardButton(text="👤 Профиль")],
+        [KeyboardButton(text="⚙️ Настройки"), KeyboardButton(text="☰ Меню")],
+    ]
     if has_rec:
         rows.append([
             KeyboardButton(text="📋 Разместить"),
@@ -405,23 +407,25 @@ def settings_kb(has_cand: bool, has_rec: bool, cand_active: bool = True,
     только при профиле кандидата. v1.2: видимость рекрутерам (searchable)
     — отдельный тоггл, не зависящий от активации. v1.4: фильтры подбора —
     формат работы (мультивыбор) и «только с зарплатой». v2.2 T7:
-    гео-фильтр подбора — «любая страна» / «моя страна + удалёнка». Смена
-    роли и админ-панель — тоже здесь (F1: постоянная reply-клавиатура
-    заменила inline-меню)."""
+    гео-фильтр подбора — «любая страна» / «моя страна + удалёнка».
+    v2.2 T10: парные ряды — экран вдвое короче. Смена роли, подписки и
+    админ-панель — тоже здесь."""
     rows = []
     if has_cand:
-        rows.append([cb("🎭 Роли и уровень", "settings:roles")])
-        rows.append([cb("📩 Периодичность", "settings:freq")])
+        # v2.2 T10: парные ряды — экран вдвое короче, переключатели
+        # состояния читаются по подписям кнопок
+        rows.append([cb("🎭 Роли и уровень", "settings:roles"),
+                     cb("📩 Периодичность", "settings:freq")])
         rows.append([cb("🌐 Все вакансии: ВКЛ" if want_all
-                        else "🌐 Все вакансии: ВЫКЛ", "wantall:toggle")])
+                        else "🌐 Все вакансии: ВЫКЛ", "wantall:toggle"),
+                     cb("💵 Только с зарплатой: ВКЛ" if only_with_salary
+                        else "💵 Только с зарплатой: ВЫКЛ", "salary:toggle")])
         # v1.4: формат работы — выбранные через « · », пусто — «любой»
         fmts = " · ".join(FORMAT_TITLES[s] for s in (cand_formats or [])
                           if s in FORMAT_TITLES) or "любой"
-        rows.append([cb(f"🏠 Формат: {fmts}", "settings:fmt")])
-        rows.append([cb("💵 Только с зарплатой: ВКЛ" if only_with_salary
-                        else "💵 Только с зарплатой: ВЫКЛ", "salary:toggle")])
         # v2.2 T7: гео-фильтр подбора
-        rows.append([cb("📍 Гео: моя страна + удалёнка"
+        rows.append([cb(f"🏠 Формат: {fmts}", "settings:fmt"),
+                     cb("📍 Гео: моя страна + удалёнка"
                         if cand_geo_mode == "country_remote"
                         else "📍 Гео: любая страна", "geo:toggle")])
         rows.append([cb("🙈 Скрыть от рекрутеров" if cand_searchable
@@ -432,8 +436,8 @@ def settings_kb(has_cand: bool, has_rec: bool, cand_active: bool = True,
         rows.append([cb("😴 Деактивировать профиль рекрутера" if rec_active
                         else "🟢 Активировать профиль рекрутера", "deact:rec")])
     # v2.2 T8: подписки на поисковые запросы — всем (и кандидатам без профиля)
-    rows.append([cb("🔔 Мои подписки", "ss:list")])
-    rows.append([cb("🔄 Сменить роль", "role:switch")])
+    rows.append([cb("🔔 Мои подписки", "ss:list"),
+                 cb("🔄 Сменить роль", "role:switch")])
     if is_admin:
         rows.append([cb("🛡 Админ-панель", "adm:panel")])
     rows.append([cb("⬅️ В меню", "menu:main")])
