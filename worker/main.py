@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import health as _health
 from app import repo
 from app.config import Config, load_config, setup_logging
 from app.db import init_db, make_engine, make_session_factory
@@ -36,6 +37,18 @@ from worker.hirify import (
 )
 
 log = logging.getLogger("otw.worker")
+
+# v2.4 T2: пульс прохода воркера для GET /health (модуль app/health,
+# общий с ботом). Петля одна — «pass»: бит пишется на старте каждой
+# стадии, в каждом канале/фиде и в паузе между проходами; 503 = проход
+# застрял дольше LOOP_STALE_SEC (зависание одного HTTP-запроса/БД).
+WORKER_LOOP = "pass"
+HEALTH_BEAT_SEC = 30          # пульс живёт и в паузе между проходами
+
+
+def _beat() -> None:
+    """Отметить, что проход воркера жив (для /health)."""
+    _health.beat(WORKER_LOOP)
 
 # F3: маркеры «вакансия закрыта» в ОТРЕДАКТИРОВАННОМ посте канала. t.me/s
 # отдаёт посты в текущем виде, id не меняется: если автор отредактировал
@@ -118,6 +131,7 @@ class Worker:
         self._stop.set()
 
     async def start(self) -> None:
+        _beat()  # v2.4 T2: /health сразу 200, ещё до init_db
         await init_db(self.engine)
         await self._write_heartbeat(
             {"channels": 0, "hirify": 0, "skipped": 0, "errors": 0,
@@ -128,17 +142,32 @@ class Worker:
         # SIGTERM/SIGINT (main() регистрирует request_stop) будит паузу
         # мгновенно, процесс не обрывается посреди прохода
         while not self._stop.is_set():
+            _beat()  # v2.4 T2: пульс — в начале КАЖДОГО прохода
             try:
                 await self.run_once()
             except Exception as e:  # noqa: BLE001 — воркер не умирает от прохода
                 log.exception("Проход воркера упал — продолжаю по расписанию")
                 await self._alert("воркер · run_once", tail=traceback_tail(e))
-            try:
-                await asyncio.wait_for(self._stop.wait(),
-                                       timeout=self.cfg.worker_interval_min * 60)
-            except asyncio.TimeoutError:
-                pass  # интервал истёк — следующий проход
+            await self._wait_interval()
         log.info("Воркер останавливается по запросу (SIGTERM/SIGINT)")
+
+    async def _wait_interval(self) -> None:
+        """Пауза до следующего прохода — чанками по HEALTH_BEAT_SEC.
+
+        v1.7 T6: событие остановки будит мгновенно (SIGTERM при деплое).
+        v2.4 T2: пульс пишется и в паузе — интервал 15 мин не должен
+        выглядеть «зависанием» в GET /health.
+        """
+        remaining = self.cfg.worker_interval_min * 60
+        while remaining > 0 and not self._stop.is_set():
+            chunk = min(HEALTH_BEAT_SEC, remaining)
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=chunk)
+                return  # остановка — выходим сразу
+            except asyncio.TimeoutError:
+                pass
+            _beat()
+            remaining -= chunk
 
     async def stop(self) -> None:
         await self.channels.close()
@@ -246,6 +275,7 @@ class Worker:
             stages.append(("hirify_pass", self.hirify_pass))
         stages.append(("cleanup_pass", self.cleanup_pass))
         for name, stage in stages:
+            _beat()  # v2.4 T2: пульс — на старте каждой стадии
             async with self.sessions() as s:
                 try:
                     res = await stage(s)
@@ -309,6 +339,9 @@ class Worker:
         trust_cache: dict[str, bool] = {}
         trust_logged: set[str] = set()
         for ch in channels:
+            # v2.4 T2: пульс — в каждом канале (первый проход по 20+ каналам
+            # с пагинацией длится минуты и не должен давать 503)
+            _beat()
             # v1.7 T6: остановка по SIGTERM/SIGINT — текущий канал уже
             # обрабатывается, следующие пропускаем (обработанное закоммичено)
             if self._stop.is_set():
@@ -515,6 +548,7 @@ class Worker:
         client = await self._ensure_hirify_logged_in()
         cards: dict[int, Card] = {}
         for feed in (self.cfg.hirify_feeds.split(",") or ["remote"]):
+            _beat()  # v2.4 T2: пульс — в каждом фиде hirify
             feed = feed.strip()
             params = HIRIFY_FEED_PARAMS.get(feed, HIRIFY_FEED_PARAMS["remote"])
             try:
@@ -695,6 +729,11 @@ async def main() -> None:
     if errors:
         raise SystemExit("Некорректная конфигурация:\n- " + "\n- ".join(errors))
     worker = Worker(cfg)
+    # v2.4 T2: GET /health на PORT (задаёт Railway) — ДО worker.start():
+    # healthcheck видит живой процесс, пока идёт init_db/первый проход.
+    # PORT не задан (локальный запуск, тесты) — сервер не поднимается.
+    _beat()
+    health_server = await _health.start_server((WORKER_LOOP,))
     # v1.7 T6: Railway шлёт SIGTERM при деплое — раньше процесс обрывался
     # посреди прохода. Теперь сигнал мягко будит паузу и завершает цикл;
     # текущая итерация канала/карточки доходит до конца (всё обработанное
@@ -709,6 +748,8 @@ async def main() -> None:
     try:
         await worker.start()
     finally:
+        if health_server is not None:
+            await health_server.cleanup()
         await worker.stop()
 
 
