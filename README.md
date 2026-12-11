@@ -166,20 +166,27 @@ Actions → **smoke** → Run workflow: бот 60 секунд + воркер о
    `python -m app.runner`. Переменные окружения (Variables):
    `BOT_TOKEN`, `ADMIN_BOT_TOKEN`, `ADMIN_IDS=123456789`.
    Railway отдаёт `DATABASE_URL` сервису сам — добавлять не нужно.
-   Settings → Healthcheck Path = /health — только у сервиса bot
-   (у воркера HTTP нет: бот слушает `PORT`, отвечает 200, пока живы
-   петли pump/tick/instant, и 503, если какая-то молчит дольше 300 с).
+   Healthcheck настраивать не нужно: `railway.json` уже задаёт
+   `healthcheckPath=/health` (v2.4) — бот поднимает GET /health на
+   PORT, отвечает 200, пока живы петли pump/tick/instant, и 503, если
+   какая-то молчит дольше 300 с.
 4. **Сервис worker**: ещё раз тот же репо → старт `python -m worker.main`.
    Переменные те же + `HIRIFY_EMAIL/HIRIFY_PASSWORD/HIRIFY_COOKIE`
-   (см. «Аккаунт hirify» ниже).
+   (см. «Аккаунт hirify» ниже). Worker тоже поднимает GET /health на
+   PORT (петля «pass»: стадии прохода, каналы, фиды, пауза между
+   проходами) — healthcheck из railway.json работает и для него.
 5. **Добавьте обоих ботов админами** в канал `@Gambleworkvac` и чат
    `@gambleworkchat` — без этого гейт подписки не сможет проверять
    пользователей (getChatMember требует прав администратора).
-6. **Проверка деплоя**: в логах сервиса bot должны появиться строки
+6. **Проверка деплоя**: деплой обоих сервисов должен позеленеть — это
+   уже значит, что healthcheck `/health` прошёл (Railway пробует его до
+   активации). В логах сервиса bot должны появиться строки
    `Основной бот: @Opentowork12_bot`, `Предложка: @hrvakslol_bot` и
-   `Seed: добавлено 20 стартовых каналов парсинга` (при пустой базе).
-   Если вместо этого виден `NoSuchModuleError` / `ModuleNotFoundError:
-   psycopg` — версия репозитория старая, сделайте redeploy.
+   `Seed: добавлено 20 стартовых каналов парсинга` (при пустой базе), в
+   логах воркера — `Health-сервер: GET /health на порту …` и
+   `Воркер запущен`. Если вместо этого виден `NoSuchModuleError` /
+   `ModuleNotFoundError: psycopg` — версия репозитория старая, сделайте
+   redeploy.
 
 ### Аккаунт hirify.me (для воркера)
 

@@ -3,8 +3,8 @@
 _LOOP_BEAT хранит time.monotonic() начала каждой итерации петель
 (pump/tick/instant), включая не-лидерские. /health отвечает 200, пока
 все петли свежие, и 503, если любая старше 300 с (или ни разу не билась).
-PORT не задан — сервер не поднимается. В railway.json healthcheckPath
-НЕ добавляем (его читал бы и воркер без HTTP).
+PORT не задан — сервер не поднимается. v2.4: healthcheckPath живёт в
+railway.json (воркер тоже поднимает /health — app/health.py).
 """
 import asyncio
 import time
@@ -166,12 +166,15 @@ class TestLoopsBeat:
 
 
 class TestRailwayJson:
-    def test_no_healthcheck_path(self):
-        """railway.json НЕ содержит healthcheckPath (его читал бы и
-        воркер, у которого нет HTTP) — путь задаётся в настройках
-        сервиса bot на Railway."""
+    def test_healthcheck_path_present(self):
+        """railway.json задаёт healthcheckPath=/health (v2.4 T3): оба
+        сервиса, собираемые из этого репо, поднимают GET /health на PORT
+        (бот — петли pump/tick/instant, воркер — pass), поэтому путь
+        можно держать в config-as-code, а не задавать вручную в UI
+        каждого сервиса. До v2.4 воркер не имел HTTP, и путь не задавался
+        вовсе (см. старую версию этого теста)."""
         import json
         rj = (Path(__file__).resolve().parent.parent
               / "railway.json").read_text(encoding="utf-8")
         data = json.loads(rj)
-        assert "healthcheckPath" not in json.dumps(data)
+        assert data["deploy"]["healthcheckPath"] == "/health"
