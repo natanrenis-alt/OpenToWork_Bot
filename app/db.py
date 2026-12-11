@@ -143,6 +143,15 @@ _MIGRATION_INDEXES: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS ix_vacancy_likes_vacancy ON vacancy_likes (vacancy_id)",
     "CREATE INDEX IF NOT EXISTS ix_resume_likes_candidate ON resume_likes (candidate_id)",
     "CREATE INDEX IF NOT EXISTS ix_sent_vacancies_vacancy ON sent_vacancies (vacancy_id)",
+    # v2.1 T5: индексы под горячие запросы (дублируют Index в __table_args__
+    # моделей — для баз, созданных до v2.1, create_all их не добавит):
+    # delete_expired_vacancies (posted_at), запросы рекрутера
+    # (author_user_id, status), delete_stale_fsm (updated_at),
+    # instant_day_counts (user_id, sent_at)
+    "CREATE INDEX IF NOT EXISTS ix_vacancies_posted_at ON vacancies (posted_at)",
+    "CREATE INDEX IF NOT EXISTS ix_vacancies_author_status ON vacancies (author_user_id, status)",
+    "CREATE INDEX IF NOT EXISTS ix_fsm_records_updated_at ON fsm_records (updated_at)",
+    "CREATE INDEX IF NOT EXISTS ix_sent_vacancies_user_sent ON sent_vacancies (user_id, sent_at)",
 )
 
 # v1.9 T4: поиск по подстроке (repo.search_vacancies / _search_ids_stmt)

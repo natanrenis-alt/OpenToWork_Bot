@@ -173,6 +173,11 @@ class Vacancy(Base):
         Index("ix_vacancies_status_approved", "status", "approved_at"),
         Index("ix_vacancies_fingerprint", "fingerprint"),
         Index("ix_vacancies_dedup_key", "dedup_key"),
+        # v2.1 T5: TTL-уборка фильтрует по одному posted_at — составной
+        # (status, posted_at) ей не подходит; запросы рекрутера идут по
+        # author_user_id без индекса
+        Index("ix_vacancies_posted_at", "posted_at"),
+        Index("ix_vacancies_author_status", "author_user_id", "status"),
     )
 
 
@@ -273,6 +278,9 @@ class SentVacancy(Base):
 
     __table_args__ = (
         Index("ix_sent_vacancies_vacancy", "vacancy_id"),
+        # v2.1 T5: instant_day_counts ходит по (user_id, sent_at) —
+        # дневные счётчики на каждом тике мгновенной доставки
+        Index("ix_sent_vacancies_user_sent", "user_id", "sent_at"),
     )
 
 
@@ -343,6 +351,11 @@ class FsmRecord(Base):
     state: Mapped[str | None] = mapped_column(String(128), nullable=True)
     data: Mapped[str] = mapped_column(Text, default="")
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+    # v2.1 T5: delete_stale_fsm фильтрует по updated_at без индекса
+    __table_args__ = (
+        Index("ix_fsm_records_updated_at", "updated_at"),
+    )
 
 
 class Broadcast(Base):
