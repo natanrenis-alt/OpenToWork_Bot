@@ -247,6 +247,8 @@ Railway-секретов скрипт записывает только Secrets 
 | `SEARCH_VIDEO_COST` | `2` | сколько очков стоит выгрузка видео кандидата (повтор в тот же день — бесплатно) |
 | `SEARCH_MAX_RESULTS` | `200` | потолок выдачи одного поиска кандидатов |
 | `CHANNEL_MAX_PAGES` | `5` | сколько страниц `?before=` догоняем за проход по каналу (HTTP 429/5xx — «тихий час»: канал пропускается без роста fail_count) |
+| `CHANNEL_FRESH_DAYS` | `7` | посты каналов старше N дней воркер не берёт |
+| `CV_MAX_MB` | `5` | максимальный размер CV в МБ |
 | `RESUME_LIKE_NOTIFY_PER_DAY` | `30` | максимум уведомлений кандидату о лайках от одного рекрутера в сутки (админ без лимита) |
 | `APPLY_MAX_PER_DAY` | `20` | максимум откликов кандидата на вакансии рекрутеров за 24 часа (админ без лимита) |
 | `HIRIFY_ENABLED` | `true` | источник hirify вкл/выкл |
@@ -261,13 +263,15 @@ Railway-секретов скрипт записывает только Secrets 
 | `LOG_LEVEL` | `INFO` | уровень логов обоих сервисов (v2.1 T2: `DEBUG`/`WARNING`/`ERROR`/`CRITICAL`; неизвестное значение — `INFO` с предупреждением) |
 | `GATE_CHANNEL` / `GATE_CHAT` | `Gambleworkvac` / `gambleworkchat` | гейт подписки |
 | `GATE_ENABLED` | `true` | `false` — аварийный рубильник: гейт подписки всегда пропускает, без обращений к Telegram (v1.9) |
+| `GATE_CACHE_SEC` | `300` | кэш положительного результата гейта |
+| `GATE_NEG_CACHE_SEC` | `10` | кэш «не подписан» |
 | `VERIFY_ENABLED` | `true` | `false` — не спрашивать пример «человек ли ты» при верификации (v1.9) |
 | `VERIFY_SCOPE` | `recruiter` | рамки верификации (v2.2): `recruiter` — пример только перед рекрутерскими действиями (выбор роли рекрутера, `/post` `/search` `/favorites` `/myvacancies`, кнопки «📋 Разместить»/«🔎 Кандидаты», колбэки и визарды рекрутера; после верного ответа сценарий продолжается), `all` — у всех после гейта, как раньше |
 
 ## Стек
 
 Python 3.12 · aiogram 3.31+ · SQLAlchemy 2 (async, PostgreSQL/SQLite) ·
-httpx + curl_cffi (имперсонация Chrome для t.me и hirify) · pytest (1318
+httpx + curl_cffi (имперсонация Chrome для t.me и hirify) · pytest (1373
 тестов, включая хендлеры через `Dispatcher.feed_update`; SQLite и PostgreSQL;
 4 диалект-зависимых — pg_trgm-миграция и advisory-лок лидера планировщиков,
 на SQLite пропускаются) · ruff · Docker · Railway.
