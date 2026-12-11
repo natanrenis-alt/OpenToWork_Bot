@@ -1826,7 +1826,11 @@ async def interrupt_broadcasts(s) -> list[Broadcast]:
 async def admin_stats(s) -> dict:
     """Статистика для админ-панели. F2: добавлены новые пользователи за
     24ч/7д, верифицированные/заблокированные/забаненные, доставки и лайки
-    за 24ч (по каналам доставки)."""
+    за 24ч (по каналам доставки).
+
+    v2.2 T9: воронка когорты за 7 дней — started → verified →
+    role_chosen → cand_ready → got_vacancy → engaged → returned;
+    агрегирующие запросы, по одному на метрику."""
     from datetime import timedelta
 
     async def _count(model, *conds):
@@ -1882,6 +1886,51 @@ async def admin_stats(s) -> dict:
             worker_errors = 0
             worker_reasons = {}
 
+    # v2.2 T9: воронка когорты за 7 дней — агрегирующие запросы по одному
+    # на метрику: старт → верификация → выбор роли → готовый кандидат →
+    # получил вакансию → вовлёкся (лайк/отклик) → вернулся через сутки+
+    cohort_since = now - timedelta(days=7)
+    funnel = {
+        "started": await _count(User, User.created_at >= cohort_since),
+        "verified": await s.scalar(
+            select(func.count()).select_from(User).where(
+                User.created_at >= cohort_since,
+                User.verified_at.is_not(None))),
+        "role_chosen": await s.scalar(
+            select(func.count()).select_from(User).where(
+                User.created_at >= cohort_since,
+                or_(User.id.in_(select(CandidateProfile.user_id)),
+                    User.id.in_(select(RecruiterProfile.user_id))))),
+        "cand_ready": await s.scalar(
+            select(func.count()).select_from(User).where(
+                User.created_at >= cohort_since,
+                User.id.in_(select(CandidateProfile.user_id).where(
+                    or_(func.json_array_length(CandidateProfile.roles) > 0,
+                        CandidateProfile.want_all.is_(True)))))),
+        "got_vacancy": await s.scalar(
+            select(func.count()).select_from(User).where(
+                User.created_at >= cohort_since,
+                User.id.in_(select(SentVacancy.user_id)))),
+        "engaged": await s.scalar(
+            select(func.count()).select_from(User).where(
+                User.created_at >= cohort_since,
+                or_(User.id.in_(select(VacancyLike.user_id)),
+                    User.id.in_(select(VacancyApplication.user_id))))),
+    }
+    # вернулись: last_seen на сутки позже создания (created_at наивный UTC).
+    # Арифметика дат по-диалектно: PostgreSQL умеет timestamp + interval,
+    # SQLite хранит даты строками и молча КОНКАТЕНИРУЕТ timedelta — поэтому
+    # там julianday (разница в днях), на PostgreSQL — честный интервал
+    if s.bind is not None and s.bind.dialect.name == "sqlite":
+        returned_cond = (
+            func.julianday(User.last_seen) - func.julianday(User.created_at)
+            >= 1)
+    else:
+        returned_cond = User.last_seen >= User.created_at + timedelta(days=1)
+    funnel["returned"] = await s.scalar(
+        select(func.count()).select_from(User).where(
+            User.created_at >= cohort_since, returned_cond))
+
     # v2.0 T4: пульс бота — когда последний раз тикнул планировщик
     # (зеркально worker_min_ago)
     bot_min_ago: int | None = None
@@ -1925,6 +1974,7 @@ async def admin_stats(s) -> dict:
         "channels": await _count(Channel, Channel.enabled.is_(True)),
         "sent_24h": sent_24h,
         "sent_by_via": sent_by_via,
+        "funnel": funnel,
         "worker_min_ago": worker_min_ago,
         "worker_inserted": worker_inserted,
         "worker_errors": worker_errors,

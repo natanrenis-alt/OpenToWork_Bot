@@ -47,7 +47,8 @@ def render_stats(stats: dict, short: bool = False) -> str:
     """F2: единый рендер статистики для панели (коротко) и /stats (полно).
 
     Панель — первые 6 строк плюс кнопки; полный вариант добавляет доставки,
-    лайки за 24ч и репорты."""
+    лайки за 24ч, репорты и воронку когорты за 7 дней (v2.2 T9 — только в
+    полном режиме, короткий не раздуваем)."""
     lines = [
         "🛡 <b>OpenToWork — статистика</b>",
         "",
@@ -75,6 +76,28 @@ def render_stats(stats: dict, short: bool = False) -> str:
         f"Открытых репортов: {stats['reports']}",
         f"Каналов парсинга: {stats['channels']}",
     ]
+    # v2.2 T9: воронка когорты за 7 дней — где теряются новички
+    funnel = stats.get("funnel") or {}
+    if funnel:
+        lines.append("")
+        started = int(funnel.get("started", 0) or 0)
+        if started <= 0:
+            lines.append("📊 Воронка (7 дней): нет данных")
+        else:
+            labels = (
+                ("started", "старт"),
+                ("verified", "верифицированы"),
+                ("role_chosen", "выбрали роль"),
+                ("cand_ready", "анкета кандидата готова"),
+                ("got_vacancy", "получили вакансию"),
+                ("engaged", "лайкнули/откликнулись"),
+                ("returned", "вернулись на 2-й день+"),
+            )
+            lines.append("📊 Воронка (7 дней):")
+            for key, label in labels:
+                n = int(funnel.get(key, 0) or 0)
+                pct = round(n * 100 / started)
+                lines.append(f"{label}: {n} ({pct}% от старта)")
     # C3: пульс воркера
     worker_min = stats.get("worker_min_ago")
     if worker_min is not None:
