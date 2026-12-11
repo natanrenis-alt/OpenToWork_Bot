@@ -67,6 +67,19 @@ MSK = ZoneInfo("Europe/Moscow")
 POLLING_WAIT_SEC = 2          # пауза между попытками забрать polling-lock
 POLLING_WAIT_LOG_SEC = 30     # лог «жду polling-lock» — не чаще раза в 30 с
 POLLING_WATCHDOG_SEC = 10     # период проверки, что polling-lock ещё наш
+# v2.2 T4: health-эндпоинт — петля старше LOOP_STALE_SEC = 503
+LOOP_STALE_SEC = 300
+
+# v2.2 T4: «пульс» фоновых петель — time.monotonic() начала каждой
+# итерации (в том числе когда не лидер). GET /health отвечает, сколько
+# секунд прошло с последней итерации каждой петли; петля старше
+# LOOP_STALE_SEC — сервис считается нездоровым (503).
+_LOOP_BEAT: dict[str, float] = {}
+
+
+def _beat(name: str) -> None:
+    """v2.2 T4: отметить начало итерации петли name (pump/tick/instant)."""
+    _LOOP_BEAT[name] = time.monotonic()
 
 # счётчик неудач отправки по вакансии: после PUMP_MAX_FAILS снимаем с очереди
 _PUMP_FAILS: dict[int, int] = {}
@@ -296,6 +309,7 @@ async def _is_leader(ctx: Ctx) -> bool:
 async def pump_moderation(ctx: Ctx) -> None:
     """Насос модерации: раз в MODERATION_PUMP_SEC пускает pump_once."""
     while True:
+        _beat("pump")  # v2.2 T4: пульс петли — считаем и не-лидерские проходы
         # v2.1 T7: не-лидер не гоняет насос — ждёт своей обычной паузы
         if not await _is_leader(ctx):
             await asyncio.sleep(MODERATION_PUMP_SEC)
@@ -592,6 +606,7 @@ async def schedulers_tick(ctx: Ctx) -> None:
     время длинной рассылки.
     """
     while True:
+        _beat("tick")  # v2.2 T4: пульс петли — считаем и не-лидерские проходы
         # v2.1 T7: не-лидер не считает минуты
         if not await _is_leader(ctx):
             await asyncio.sleep(TICK_SEC)
@@ -607,6 +622,7 @@ async def instant_loop(ctx: Ctx) -> None:
     """Цикл мгновенной доставки (A3): раз в INSTANT_TICK_SEC раздаёт
     одобренные вакансии кандидатам с frequency=instant."""
     while True:
+        _beat("instant")  # v2.2 T4: пульс петли — считаем и не-лидерские проходы
         # v2.1 T7: не-лидер не доставляет — иначе дубли карточек
         if not await _is_leader(ctx):
             await asyncio.sleep(ctx.cfg.instant_tick_sec)
@@ -616,6 +632,64 @@ async def instant_loop(ctx: Ctx) -> None:
         except Exception:  # noqa: BLE001 — цикл не умирает
             log.exception("Инстант-доставка споткнулась — продолжаю")
         await asyncio.sleep(ctx.cfg.instant_tick_sec)
+
+
+def health_payload(now: float | None = None) -> tuple[int, dict]:
+    """v2.2 T4: тело и статус ответа /health.
+
+    Возвращает (HTTP-статус, JSON-тело): возраст каждой петли (pump/tick/
+    instant) в секундах с последней итерации. Любая петля старше
+    LOOP_STALE_SEC (или ни разу не билась) — 503, иначе 200 со статусом ok.
+    """
+    now = time.monotonic() if now is None else now
+    loops: dict[str, float | None] = {}
+    for name in ("pump", "tick", "instant"):
+        beat = _LOOP_BEAT.get(name)
+        loops[name] = None if beat is None else round(now - beat, 1)
+    stale = any(age is None or age > LOOP_STALE_SEC for age in loops.values())
+    if stale:
+        return 503, {"status": "stale", "loops": loops}
+    return 200, {"status": "ok", "loops": loops}
+
+
+def _health_app():
+    """Мини-приложение aiohttp: единственный маршрут GET /health."""
+    from aiohttp import web
+
+    async def handler(request: "web.Request") -> "web.Response":  # noqa: ANN401
+        status, body = health_payload()
+        return web.json_response(body, status=status)
+
+    app = web.Application()
+    app.router.add_get("/health", handler)
+    return app
+
+
+async def start_health_server():
+    """v2.2 T4: поднять GET /health на порту из переменной PORT.
+
+    Порт задаёт Railway (он же направляет на него внешний трафик и
+    healthcheck). PORT не задан (локальный запуск, тесты) — сервер не
+    поднимаем, возвращаем None. Стартует ДО ожидания polling-lock из T3:
+    healthcheck должен видеть живой процесс, пока тот ждёт своей очереди
+    поллить Telegram. Возвращает AppRunner (для cleanup при остановке).
+    """
+    from aiohttp import web
+
+    port_raw = (os.getenv("PORT") or "").strip()
+    if not port_raw:
+        return None
+    try:
+        port = int(port_raw)
+    except ValueError:
+        log.warning("PORT=%r не число — health-сервер не поднят", port_raw)
+        return None
+    web_runner = web.AppRunner(_health_app())
+    await web_runner.setup()
+    site = web.TCPSite(web_runner, "0.0.0.0", port)
+    await site.start()
+    log.info("Health-сервер: GET /health на порту %d", port)
+    return web_runner
 
 
 async def acquire_polling_lock(leader: Leader,
@@ -773,6 +847,11 @@ async def main() -> None:
     tick = asyncio.create_task(schedulers_tick(ctx))
     instant = asyncio.create_task(instant_loop(ctx))
 
+    # v2.2 T4: health-сервер — до ожидания polling-lock: Railway healthcheck
+    # должен видеть живой процесс, пока тот ждёт своей очереди поллить.
+    # PORT не задан (локальный запуск, тесты) — сервер не поднимаем
+    health = await start_health_server()
+
     pollings: list[asyncio.Task] = []
     watchdog: asyncio.Task | None = None
     stop_task: asyncio.Task | None = None
@@ -820,6 +899,9 @@ async def main() -> None:
         if _DIGEST_TASK is not None:
             with contextlib.suppress(asyncio.CancelledError):
                 await _DIGEST_TASK
+        # v2.2 T4: health-сервер глушим до закрытия сессий ботов
+        if health is not None:
+            await health.cleanup()
         # v2.1 T7: отпустить advisory lock (unlock + invalidate), пока
         # движок жив — соединение не возвращается в пул с локом
         await ctx.leader.close()

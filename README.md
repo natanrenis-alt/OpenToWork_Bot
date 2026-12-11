@@ -161,6 +161,9 @@ Actions → **smoke** → Run workflow: бот 60 секунд + воркер о
    `python -m app.runner`. Переменные окружения (Variables):
    `BOT_TOKEN`, `ADMIN_BOT_TOKEN`, `ADMIN_IDS=123456789`.
    Railway отдаёт `DATABASE_URL` сервису сам — добавлять не нужно.
+   Settings → Healthcheck Path = /health — только у сервиса bot
+   (у воркера HTTP нет: бот слушает `PORT`, отвечает 200, пока живы
+   петли pump/tick/instant, и 503, если какая-то молчит дольше 300 с).
 4. **Сервис worker**: ещё раз тот же репо → старт `python -m worker.main`.
    Переменные те же + `HIRIFY_EMAIL/HIRIFY_PASSWORD/HIRIFY_COOKIE`
    (см. «Аккаунт hirify» ниже).
