@@ -363,6 +363,27 @@ class FsmRecord(Base):
     )
 
 
+class SavedSearch(Base):
+    """v2.2 T8: подписка пользователя на поисковый запрос (/find).
+
+    query — нормализованный: слова из _find_words в нижнем регистре
+    через пробел (до 5 слов, до 128 символов). Новые совпадения приходят
+    в цикле мгновенной доставки (via='search'). Уникальность пары
+    (user_id, query) — дубликаты подписок отбиваются на уровне БД."""
+
+    __tablename__ = "saved_searches"
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True,
+                                    autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    query: Mapped[str] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+    __table_args__ = (
+        Index("uq_saved_searches_user_query", "user_id", "query", unique=True),
+    )
+
+
 class Broadcast(Base):
     """Массовая рассылка админа: журнал + прогресс."""
 

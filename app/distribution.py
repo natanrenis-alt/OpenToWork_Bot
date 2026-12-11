@@ -318,50 +318,28 @@ async def instant_delivery_tick(ctx: Ctx) -> int:
             sent_total += sent
             if sent:
                 await asyncio.sleep(ctx.cfg.send_delay)
+    # v2.2 T8: доставки по подпискам на поисковые запросы — после
+    # основного цикла (ранний выход по флуд-контролю их пропускает —
+    # догонит следующий тик)
+    sent_total += await saved_search_tick(ctx, recent)
     if sent_total:
         log.info("Инстант-доставка: %d карточек за тик", sent_total)
     return sent_total
 
 
-async def _deliver_instant_to_user(ctx: Ctx, cand: InstantCandidate,
-                                   recent: list[Vacancy], already: set[int],
-                                   day_sent: int) -> int:
-    """Доставка одному кандидату: лимиты, перечитывание статуса, коммит на карточку.
+async def _send_booked(ctx: Ctx, uid: int, vacancies: list[Vacancy],
+                      via: str) -> int:
+    """Бронь → отправка → обработка ошибок, один пользователь (v2.2 T8).
 
-    B1: «сначала бронь, потом отправка» — строка sent_vacancies вставляется
-    в savepoint ДО отправки: упавший коммит не даёт дублей, а гонка двух
-    тиков ловится IntegrityError. Неудачная отправка откатывает бронь и
-    считается в _INSTANT_FAILS: после 3 подряд вакансия помечается
-    via='failed' и больше не пробуется (битая разметка не блокирует
-    остальные вакансии пользователя).
-
-    v1.7 T1: гейт подписки (F2) проверяется здесь — после того как стало
-    ясно, что пользователю ЕСТЬ что доставить (matched/todo непусты и
-    лимиты не всё съели). Отписавшийся по-прежнему не получает карточки,
-    но лишних getChatMember на каждом тике больше нет.
+    Вынесено из _deliver_instant_to_user без изменения логики:
+    перечитывание статуса, savepoint-бронь sent_vacancies (via), карточка,
+    Forbidden/_TRANSIENT — откат брони и наверх, прочие ошибки — счётчик
+    _INSTANT_FAILS и via='failed' после 3 подряд. Возвращает число
+    доставленных карточек; используют и instant-доставка (via='instant'),
+    и доставка по подпискам (via='search').
     """
-    uid = cand.user_id
-    matched = [v for v in recent if repo.candidate_matches(cand, v)]
-    if not matched:
-        return 0
-    todo = [v for v in matched if v.id not in already]
-    day_left = max(0, ctx.cfg.instant_max_per_day - day_sent)
-    todo = todo[:min(ctx.cfg.instant_max_per_tick, day_left)]
-    # v2.0 T5: дневной лимит достигнут и остались ещё подходящие — одна
-    # заметка в день (kv capnote:<uid>:<дата МСК>). ДО ранних выходов
-    # (пустой todo / гейт F2): при достигнутом лимите day_left=0 и todo
-    # всегда пуст, sent этого тика 0 — остаток здесь точен; случай
-    # «дошёл до лимита ЗА этот тик» догоняет блок после цикла.
-    if day_sent >= ctx.cfg.instant_max_per_day:
-        remaining = sum(1 for v in matched if v.id not in already)
-        if remaining > 0:
-            await _maybe_cap_note(ctx, uid, day_sent, remaining)
-    if not todo:
-        return 0
-    if await gate_denies(ctx, uid):
-        return 0  # F2: отписался от канала/чата — карточки не шлём
     sent = 0
-    for v in todo:
+    for v in vacancies:
         async with ctx.sessions() as s:
             # статус мог измениться между выборкой и отправкой (репорт,
             # автоскрытие, закрытие рекрутером) — перечитываем
@@ -370,7 +348,7 @@ async def _deliver_instant_to_user(ctx: Ctx, cand: InstantCandidate,
                 continue
             try:
                 async with s.begin_nested():
-                    await repo.add_sent(s, uid, v.id, "instant")
+                    await repo.add_sent(s, uid, v.id, via)
             except IntegrityError:
                 continue  # дубль от гонки тиков — считаем доставленным
             try:
@@ -407,14 +385,135 @@ async def _deliver_instant_to_user(ctx: Ctx, cand: InstantCandidate,
             await s.commit()
             _INSTANT_FAILS.pop((uid, v.id), None)
         sent += 1
-        day_sent += 1
         await asyncio.sleep(ctx.cfg.send_delay)
+    return sent
+
+
+async def _deliver_instant_to_user(ctx: Ctx, cand: InstantCandidate,
+                                   recent: list[Vacancy], already: set[int],
+                                   day_sent: int) -> int:
+    """Доставка одному кандидату: лимиты, перечитывание статуса, коммит на карточку.
+
+    B1: «сначала бронь, потом отправка» — строка sent_vacancies вставляется
+    в savepoint ДО отправки: упавший коммит не даёт дублей, а гонка двух
+    тиков ловится IntegrityError. Неудачная отправка откатывает бронь и
+    считается в _INSTANT_FAILS: после 3 подряд вакансия помечается
+    via='failed' и больше не пробуется (битая разметка не блокирует
+    остальные вакансии пользователя).
+
+    v1.7 T1: гейт подписки (F2) проверяется здесь — после того как стало
+    ясно, что пользователю ЕСТЬ что доставить (matched/todo непусты и
+    лимиты не всё съели). Отписавшийся по-прежнему не получает карточки,
+    но лишних getChatMember на каждом тике больше нет.
+
+    v2.2 T8: внутренний цикл «бронь → отправка → ошибки» вынесен в
+    _send_booked (его использует и доставка по подпискам).
+    """
+    uid = cand.user_id
+    matched = [v for v in recent if repo.candidate_matches(cand, v)]
+    if not matched:
+        return 0
+    todo = [v for v in matched if v.id not in already]
+    day_left = max(0, ctx.cfg.instant_max_per_day - day_sent)
+    todo = todo[:min(ctx.cfg.instant_max_per_tick, day_left)]
+    # v2.0 T5: дневной лимит достигнут и остались ещё подходящие — одна
+    # заметка в день (kv capnote:<uid>:<дата МСК>). ДО ранних выходов
+    # (пустой todo / гейт F2): при достигнутом лимите day_left=0 и todo
+    # всегда пуст, sent этого тика 0 — остаток здесь точен; случай
+    # «дошёл до лимита ЗА этот тик» догоняет блок после цикла.
+    if day_sent >= ctx.cfg.instant_max_per_day:
+        remaining = sum(1 for v in matched if v.id not in already)
+        if remaining > 0:
+            await _maybe_cap_note(ctx, uid, day_sent, remaining)
+    if not todo:
+        return 0
+    if await gate_denies(ctx, uid):
+        return 0  # F2: отписался от канала/чата — карточки не шлём
+    sent = await _send_booked(ctx, uid, todo, "instant")
+    day_sent += sent
     # v2.0 T5: дневной лимит достигнут и остались ещё подходящие — одна
     # заметка в день (kv capnote:<uid>:<дата МСК>) со входом в ленту недели
     remaining = sum(1 for v in matched if v.id not in already) - sent
     if day_sent >= ctx.cfg.instant_max_per_day and remaining > 0:
         await _maybe_cap_note(ctx, uid, day_sent, remaining)
     return sent
+
+
+async def saved_search_tick(ctx: Ctx, recent: list[Vacancy]) -> int:
+    """v2.2 T8: доставка по подпискам на поисковые запросы.
+
+    Для пользователей с подписками (активный профиль кандидата, не
+    blocked/banned): вакансии из recent, в которых ВСЕ слова запроса
+    входят (подстрока, нижний регистр) в title + company + description,
+    ещё не отправленные (sent_map — включая доставки по профилю) и в
+    рамках общего дневного лимита INSTANT_MAX_PER_DAY и разового
+    INSTANT_MAX_PER_TICK. Перед отправкой — гейт подписки (F2).
+    Отправка через _send_booked(via='search'); повторный тик не дублирует
+    (бронь в sent_vacancies). Вызывается в конце instant_delivery_tick.
+    """
+    if not recent:
+        return 0
+    async with ctx.sessions() as s:
+        subs = await repo.saved_search_subscribers(s)
+    if not subs:
+        return 0
+    queries: dict[int, list[list[str]]] = {}
+    for uid, query in subs:
+        words = (query or "").split()
+        if words:
+            queries.setdefault(uid, []).append(words)
+    if not queries:
+        return 0
+    # haystack по каждой вакансии считается один раз
+    hays = {v.id: f"{v.title} {v.company} {v.description}".lower()
+            for v in recent}
+    vacancy_ids = list(hays)
+    sent_total = 0
+    uids = list(queries)
+    for i in range(0, len(uids), _USER_BATCH):
+        chunk = uids[i:i + _USER_BATCH]
+        async with ctx.sessions() as s:
+            already = await repo.sent_map(s, chunk, vacancy_ids)
+            day_counts = await repo.instant_day_counts(
+                s, chunk, utcnow() - timedelta(hours=24))
+        for uid in chunk:
+            matched = [v for v in recent
+                       if any(all(w in hays[v.id] for w in words)
+                              for words in queries[uid])]
+            todo = [v for v in matched if v.id not in already.get(uid, set())]
+            day_left = max(0, ctx.cfg.instant_max_per_day
+                           - day_counts.get(uid, 0))
+            todo = todo[:min(ctx.cfg.instant_max_per_tick, day_left)]
+            if not todo:
+                continue
+            if await gate_denies(ctx, uid):
+                continue
+            try:
+                sent = await _send_booked(ctx, uid, todo, "search")
+            except TelegramForbiddenError:
+                async with ctx.sessions() as s:
+                    await repo.mark_blocked(s, uid)
+                    await s.commit()
+                continue
+            except TelegramRetryAfter as e:
+                log.warning("Подписки: флуд-контроль Telegram "
+                            "(retry_after=%s c) — тик завершён", e.retry_after)
+                await asyncio.sleep(min(e.retry_after + 1, 30))
+                return sent_total
+            except (TelegramNetworkError, TelegramServerError,
+                    asyncio.TimeoutError) as e:
+                log.warning("Подписки: чат %s пропущен (временный сбой): %s",
+                            uid, e)
+                continue
+            except Exception as e:  # noqa: BLE001 — один чат не роняет тик
+                log.warning("Подписки: чат %s пропущен: %s", uid, e)
+                continue
+            sent_total += sent
+            if sent:
+                await asyncio.sleep(ctx.cfg.send_delay)
+    if sent_total:
+        log.info("Подписки: доставлено %d карточек за тик", sent_total)
+    return sent_total
 
 
 # v2.0 T5: дата МСК в ключе заметки — как у дневных счётчиков поиска (D5)

@@ -116,6 +116,15 @@ def country_kb() -> InlineKeyboardMarkup:
     return _kb(rows)
 
 
+def subs_kb(queries: list[tuple[int, str]]) -> InlineKeyboardMarkup:
+    """v2.2 T8: экран «Мои подписки» — запрос и корзина у каждой строки
+    (ss:del:<id>); текст запроса — нерабочая кнопка-ярлык (ss:noop)."""
+    rows = [[cb("🗑", f"ss:del:{sid}"), cb(query[:40], "ss:noop")]
+            for sid, query in queries]
+    rows.append([cb("⬅️ В меню", "menu:main")])
+    return _kb(rows)
+
+
 def consent_kb() -> InlineKeyboardMarkup:
     """Согласие на обработку данных (T5): первый шаг визарда кандидата,
     до ввода любых персональных данных."""
@@ -422,6 +431,8 @@ def settings_kb(has_cand: bool, has_rec: bool, cand_active: bool = True,
     if has_rec:
         rows.append([cb("😴 Деактивировать профиль рекрутера" if rec_active
                         else "🟢 Активировать профиль рекрутера", "deact:rec")])
+    # v2.2 T8: подписки на поисковые запросы — всем (и кандидатам без профиля)
+    rows.append([cb("🔔 Мои подписки", "ss:list")])
     rows.append([cb("🔄 Сменить роль", "role:switch")])
     if is_admin:
         rows.append([cb("🛡 Админ-панель", "adm:panel")])

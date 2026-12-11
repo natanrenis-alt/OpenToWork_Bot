@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 from datetime import datetime, timezone
@@ -23,10 +24,11 @@ from app.keyboards import (
     REPORT_REASONS, apply_confirm_kb, application_decision_kb,
     cand_extra_offer_kb, cand_extra_step_kb, country_kb, digest_more_kb,
     pager_kb, report_action_kb, report_reasons_kb, role_choice_kb, roles_kb,
-    vacancy_full_kb,
+    subs_kb, vacancy_full_kb,
 )
+from app.keyboards import _kb, cb
 
-from app.models import utcnow
+from app.models import SavedSearch, utcnow
 
 log = logging.getLogger("otw.candidate")
 
@@ -684,12 +686,102 @@ async def vac_page(cb: CallbackQuery, ctx: Ctx, session):
                          anchor=anchor)
 
 
+# ---------------------------------------------------------------- подписки на запросы (v2.2 T8)
+
+
+async def _show_subs(m: Message, ctx: Ctx, session, user_id: int) -> None:
+    """Экран «🔔 Мои подписки»: список запросов с кнопкой удаления."""
+    subs = await repo.list_saved_searches(session, user_id)
+    if not subs:
+        await m.answer(texts.SS_EMPTY)
+        return
+    await m.answer(
+        texts.SS_LIST_TITLE,
+        reply_markup=subs_kb([(ss.id, ss.query) for ss in subs]))
+
+
+@router.message(Command("subs"))
+async def cmd_subs(m: Message, ctx: Ctx, session):
+    """/subs — подписки на поисковые запросы (добавляются из /find)."""
+    await _show_subs(m, ctx, session, m.from_user.id)
+
+
+@router.callback_query(F.data == "ss:list")
+async def ss_list(cb: CallbackQuery, ctx: Ctx, session):
+    await cb.answer()
+    await _show_subs(cb.message, ctx, session, cb.from_user.id)
+
+
+@router.callback_query(F.data.startswith("ss:add:"))
+async def ss_add(cb: CallbackQuery, state: FSMContext, ctx: Ctx, session):
+    """«Следить за запросом»: хеш — в callback_data, запрос — в FSM-данных
+    Find (лимит 64 байта). Лимит подписок и дубликаты — алертами."""
+    hsh = cb.data.split(":", 2)[2]
+    data = await state.get_data()
+    query = (data.get("ss_map") or {}).get(hsh, "")
+    if not query:
+        await cb.answer("Запрос устарел — введите заново: /find",
+                        show_alert=True)
+        return
+    res = await repo.add_saved_search(
+        session, cb.from_user.id, query, ctx.cfg.saved_search_max)
+    if res == "limit":
+        await cb.answer(
+            f"Максимум {ctx.cfg.saved_search_max} подписок", show_alert=True)
+        return
+    if res == "dup":
+        await cb.answer("Уже отслеживаете", show_alert=True)
+        return
+    await cb.answer("🔔 Подписка сохранена")
+    await cb.message.answer(texts.SS_ADDED.format(query=query))
+
+
+@router.callback_query(F.data.startswith("ss:del:"))
+async def ss_del(cb: CallbackQuery, ctx: Ctx, session):
+    """Удалить подписку (только свою) и перерисовать список."""
+    try:
+        sid = int(cb.data.split(":", 2)[2])
+    except ValueError:
+        await cb.answer()
+        return
+    sub = await session.get(SavedSearch, sid)
+    if sub is None or sub.user_id != cb.from_user.id:
+        await cb.answer()
+        return
+    query = sub.query
+    ok = await repo.delete_saved_search(session, cb.from_user.id, sid)
+    if not ok:
+        await cb.answer()
+        return
+    await cb.answer()
+    subs = await repo.list_saved_searches(session, cb.from_user.id)
+    await cb.message.answer(texts.SS_DELETED.format(query=query))
+    if subs:
+        await cb.message.answer(
+            texts.SS_LIST_TITLE,
+            reply_markup=subs_kb([(ss.id, ss.query) for ss in subs]))
+    else:
+        await cb.message.answer(texts.SS_EMPTY)
+
+
+@router.callback_query(F.data == "ss:noop")
+async def ss_noop(cb: CallbackQuery):
+    """Кнопка-ярлык с текстом запроса — ничего не делает."""
+    await cb.answer()
+
+
 # ---------------------------------------------------------------- поиск вакансий (/find, v1.7 T8)
 
 
 def _find_words(raw: str) -> list[str]:
     """Слова запроса: lower, длина ≥ 2, максимум 5 (как в поиске анкет)."""
     return [w for w in (raw or "").lower().split() if len(w) >= 2][:5]
+
+
+def _ss_hash(words: list[str]) -> str:
+    """v2.2 T8: короткий хеш нормализованного запроса для callback_data
+    (лимит 64 байта); сам запрос лежит в FSM-данных Find."""
+    return hashlib.sha1(" ".join(words).encode()).hexdigest()[:10]
 
 
 @router.message(Command("find"))
@@ -734,7 +826,11 @@ async def _show_find_page(m: Message, ctx: Ctx, session, state: FSMContext,
                           anchor: int | None = None):
     """Страница результатов /find: карточки + add_sent(..., "browse") для
     ещё не отправленных (как в ленте), пагинация со стабильным anchor
-    (T5): страницы одного запроса листают один срез выдачи."""
+    (T5): страницы одного запроса листают один срез выдачи.
+
+    v2.2 T8: под пагинацией кнопка «Следить за запросом» — хеш запроса
+    в callback_data, сам нормализованный запрос — в FSM-данных Find
+    (ss_map), чтобы уложиться в лимит 64 байта."""
     data = await state.get_data()
     raw = data.get("find_q", "")
     if not raw:
@@ -746,6 +842,10 @@ async def _show_find_page(m: Message, ctx: Ctx, session, state: FSMContext,
     if not words:
         await m.answer(texts.FIND_TOO_SHORT)
         return
+    # v2.2 T8: нормализованный запрос доступен для подписки
+    ss_map = dict(data.get("ss_map") or {})
+    ss_map[_ss_hash(words)] = " ".join(words)
+    await state.update_data(ss_map=ss_map)
     # наивный UTC — единый паттерн времени проекта (models.utcnow)
     until = datetime.fromtimestamp(anchor, tz=timezone.utc).replace(tzinfo=None)
     vacs, total = await repo.search_vacancies(
@@ -760,13 +860,18 @@ async def _show_find_page(m: Message, ctx: Ctx, session, state: FSMContext,
         if v.id not in seen:
             await repo.add_sent(session, user_id, v.id, "browse")
         await asyncio.sleep(ctx.cfg.send_delay)
+    follow = cb(texts.SS_FOLLOW_BTN, f"ss:add:{_ss_hash(words)}")
     if offset + ctx.cfg.browse_page_size < total:
-        await m.answer(
-            f"Найдено вакансий: {total}",
-            reply_markup=pager_kb("fnd", offset, ctx.cfg.browse_page_size,
-                                  total, suffix=f":{anchor}"))
+        kb = pager_kb("fnd", offset, ctx.cfg.browse_page_size,
+                      total, suffix=f":{anchor}")
+        kb.inline_keyboard.append([follow])  # под пагинацией
+        await m.answer(f"Найдено вакансий: {total}", reply_markup=kb)
     elif offset:
-        await m.answer(f"Найдено вакансий: {total} — это всё. /find — новый поиск.")
+        await m.answer(
+            f"Найдено вакансий: {total} — это всё. /find — новый поиск.",
+            reply_markup=_kb([[follow]]))
+    else:
+        await m.answer(texts.SS_FOLLOW_ASK, reply_markup=_kb([[follow]]))
 
 
 @router.callback_query(F.data.startswith("fnd:"))

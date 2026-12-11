@@ -203,6 +203,10 @@ class Config:
     apply_max_per_day: int = field(default_factory=lambda: _env_int(
         "APPLY_MAX_PER_DAY", 20))
 
+    # --- v2.2 T8: подписки на поисковые запросы (/find) ---
+    saved_search_max: int = field(default_factory=lambda: _env_int(
+        "SAVED_SEARCH_MAX", 5))
+
     # --- модерация: нельзя одобрить вакансию без ролей (B11) ---
     mod_require_roles: bool = field(default_factory=lambda: _env_bool(
         "MOD_REQUIRE_ROLES", True))
@@ -316,6 +320,9 @@ class Config:
         # v2.2 T6: рамки верификации
         if self.verify_scope not in ("recruiter", "all"):
             errs.append(f"VERIFY_SCOPE={self.verify_scope!r}: recruiter|all")
+        # v2.2 T8: подписки на поисковые запросы
+        if not 1 <= self.saved_search_max <= 20:
+            errs.append(f"SAVED_SEARCH_MAX={self.saved_search_max}: 1–20")
         return errs
 
 

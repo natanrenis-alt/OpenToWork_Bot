@@ -15,8 +15,8 @@ from sqlalchemy.exc import IntegrityError
 
 from .models import (
     Broadcast, CandidateProfile, Channel, FsmRecord, KV, ResumeLike, ResumeReport,
-    RecruiterProfile, SeenExternalId, SentVacancy, User, Vacancy, VacancyApplication,
-    VacancyLike, VacancyReport, utcnow,
+    RecruiterProfile, SavedSearch, SeenExternalId, SentVacancy, User, Vacancy,
+    VacancyApplication, VacancyLike, VacancyReport, utcnow,
 )
 from .parsing import (
     ParsedVacancy, contact_dedup_key, content_fingerprint, dedup_token_set,
@@ -1460,16 +1460,73 @@ async def sent_map(s, user_ids: list[int],
 async def instant_day_counts(s, user_ids: list[int],
                              since: datetime) -> dict[int, int]:
     """Сколько инстант-карточек ушло каждому пользователю с момента since —
-    один GROUP BY запрос на пачку (B1)."""
+    один GROUP BY запрос на пачку (B1).
+
+    v2.2 T8: считаются и доставки по подпискам (via='search') — дневной
+    лимит INSTANT_MAX_PER_DAY общий для всей мгновенной доставки."""
     if not user_ids:
         return {}
     rows = (await s.execute(
         select(SentVacancy.user_id, func.count())
         .where(SentVacancy.user_id.in_(user_ids),
-               SentVacancy.via == "instant",
+               SentVacancy.via.in_(("instant", "search")),
                SentVacancy.sent_at >= since)
         .group_by(SentVacancy.user_id))).all()
     return {uid: int(cnt or 0) for uid, cnt in rows}
+
+
+# ---------------------------------------------------------------- подписки на запросы (v2.2 T8)
+
+
+async def add_saved_search(s, user_id: int, query: str,
+                           max_count: int) -> str:
+    """Добавить подписку на поисковый запрос: 'ok' | 'dup' | 'limit'.
+
+    query — нормализованный (слова в нижнем регистре через пробел).
+    Сначала дубль, потом лимит: «Уже отслеживаете» понятнее «Максимум
+    N», когда лимит исчерпан повтором существующего запроса."""
+    exists = await s.scalar(select(SavedSearch.id).where(
+        SavedSearch.user_id == user_id, SavedSearch.query == query))
+    if exists:
+        return "dup"
+    count = await s.scalar(select(func.count()).select_from(SavedSearch)
+                           .where(SavedSearch.user_id == user_id))
+    if (count or 0) >= max_count:
+        return "limit"
+    s.add(SavedSearch(user_id=user_id, query=query[:128]))
+    await s.flush()
+    return "ok"
+
+
+async def list_saved_searches(s, user_id: int) -> list[SavedSearch]:
+    """Подписки пользователя, старые первыми."""
+    return list(await s.scalars(select(SavedSearch)
+                                .where(SavedSearch.user_id == user_id)
+                                .order_by(SavedSearch.id)))
+
+
+async def delete_saved_search(s, user_id: int, search_id: int) -> bool:
+    """Удалить подписку (только свою). False — не найдена."""
+    ss = await s.get(SavedSearch, search_id)
+    if ss is None or ss.user_id != user_id:
+        return False
+    await s.delete(ss)
+    await s.flush()
+    return True
+
+
+async def saved_search_subscribers(s) -> list[tuple[int, str]]:
+    """Активные подписчики: (user_id, запрос) — только с активным профилем
+    кандидата и не заблокированные/забаненные (v2.2 T8)."""
+    rows = (await s.execute(
+        select(SavedSearch.user_id, SavedSearch.query)
+        .join(CandidateProfile,
+              CandidateProfile.user_id == SavedSearch.user_id)
+        .join(User, User.id == SavedSearch.user_id)
+        .where(CandidateProfile.active.is_(True),
+               User.blocked.is_(False), User.banned.is_(False))
+        .order_by(SavedSearch.user_id, SavedSearch.id))).all()
+    return [(r[0], r[1]) for r in rows]
 
 
 async def add_sent(s, user_id: int, vacancy_id: int, via: str = "instant") -> None:
