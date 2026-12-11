@@ -316,29 +316,40 @@ def detect_grade(text: str, title: str = "") -> str:
 # ------------------------------------------------------------------ зарплата
 
 _NUM = r"(?:\d{1,3}(?:[.,\u00a0\s]\d{3})+|\d+(?:[.,]\d+)?)"
-_CUR = (r"(?:eur|euro|евро|gbp|chf|pln|kzt|aed|try|gel|amd|byn|cad|aud"
-        r"|usdt|usdc|usd|dollar\w*|долл\w*|uah|грн\w*|руб\w*|rub|rsd|\$|₽|€|£)")
+# валюта: буквенные коды/слова — только как отдельное слово (иначе «KZT» читалось
+# как «K»-тысяча), символы — как есть
+_CUR = (r"(?:(?:eur|euro|евро|gbp|chf|pln|kzt|aed|try|gel|amd|byn|cad|aud"
+        r"|usdt|usdc|usd|dollar\w*|долл\w*|uah|грн\w*|руб\w*|rub|rsd|тенге|тг)"
+        r"(?![A-Za-zА-Яа-яЁё])|\$|₽|€|£|₸|₴|₾|zł)")
+# множитель: к/k — только отдельной буквой (не «KZT», не «kubernetes»),
+# тыс/т.р. — тысячи, млн/mln/million — миллионы
+_KS = (r"(?:(?:к|k)(?![A-Za-zА-Яа-яЁё])|тыс\w*|т\.\s?р\.?|млн\w*|mln\b|million\w*)")
+# «3 года», «5+ лет», «2 years» — это опыт, а не деньги
+_NOT_EXP = (r"(?!\s*(?:\+\s*)?(?:лет|года?|годам\w*|г\.|мес(?:яц\w*|\.)?|"
+            r"years?|yrs?|months?)(?![A-Za-zА-Яа-яЁё]))")
 
 SALARY_RE = re.compile(
     rf"""(?ix)
     (?:
         (?P<pre_cur>{_CUR})\s*
         (?P<lo1>{_NUM})
-        (?:\s*(?P<klo1>к|k|тыс\w*))?
-        (?:\s*(?:[–—-]|\sдо\s|\sto\s)\s*(?P<hi1>{_NUM}))?
-        (?:\s*(?P<khi1>к|k|тыс\w*))?
+        (?:\s*(?P<klo1>{_KS}))?
+        (?:\s*(?:[–—-]|\sдо\s|\sto\s)\s*(?:{_CUR}\s*)?(?P<hi1>{_NUM}))?
+        (?:\s*(?P<khi1>{_KS}))?
       |
         (?P<from>(?:от|до|up\s+to)\s+)?
         (?P<lo2>{_NUM})
-        (?:\s*(?P<klo2>к|k|тыс\w*))?
-        (?:\s*(?:[–—-]|\sдо\s|\sto\s)\s*(?P<hi2>{_NUM}))?
-        (?:\s*(?P<khi2>к|k|тыс\w*))?
+        (?:\s*(?P<klo2>{_KS}))?
+        (?:\s*(?:[–—-]|\sдо\s|\sto\s)\s*(?:{_CUR}\s*)?(?P<hi2>{_NUM}))?
+        (?:\s*(?P<khi2>{_KS}))?
         (?:\s*(?P<plus>\+))?
+        {_NOT_EXP}
         \s*
         (?P<post_cur>{_CUR})?
     )
+    (?:\s*(?:gross|net|на\s+руки|до\s+вычета)\b)?
     (?:\s*(?P<unit>в\s+час|/час\w*|за\s+час|в\s+месяц|/мес\w*|/month\w*|per\s+month|monthly
-        |в\s+нед\w*|/нед\w*|per\s+week|weekly|в\s+год|/год\w*|per\s+year
+        |в\s+нед\w*|/нед\w*|per\s+week|weekly|в\s+год|/год\w*|per\s+year|/year\w*|/yr\b|per\s+annum|annually|p\.a\.
         |/hour\w*|per\s+hour|hourly))?
     """,
 )
@@ -347,7 +358,7 @@ SALARY_RE = re.compile(
 # для правила «₽ по умолчанию только если валюты нет вообще»)
 _ANY_CUR_RE = re.compile(
     r"(?i)(?<![\wа-яё])(?:eur|euro|евро|gbp|chf|pln|kzt|aed|try|gel|amd|byn|"
-    r"cad|aud|usdt|usdc|usd|dollar\w*|долл\w*|uah|грн\w*|руб\w*|rub|rsd|\$|₽|€|£)")
+    r"cad|aud|usdt|usdc|usd|dollar\w*|долл\w*|uah|грн\w*|руб\w*|rub|rsd|тенге|тг|\$|₽|€|£|₸|₴|₾|zł)")
 
 _CURRENCY_MAP = {
     "$": "$", "dollar": "$", "dollars": "$", "долл": "$",
@@ -359,12 +370,14 @@ _CURRENCY_MAP = {
     "rsd": "RSD", "chf": "CHF", "pln": "PLN", "kzt": "KZT", "aed": "AED",
     "try": "TRY", "gel": "GEL", "amd": "AMD", "byn": "BYN",
     "cad": "CAD", "aud": "AUD",
+    "₸": "KZT", "тенге": "KZT", "тг": "KZT", "₴": "UAH", "₾": "GEL", "zł": "PLN",
 }
 _UNIT_MAP = {
     "/мес": "/мес", "в месяц": "/мес", "/month": "/мес", "per month": "/мес", "monthly": "/мес",
     "/час": "/час", "в час": "/час", "за час": "/час", "/hour": "/час", "per hour": "/час", "hourly": "/час",
     "/нед": "/нед", "в неделю": "/нед", "в нед": "/нед", "/week": "/нед", "per week": "/нед", "weekly": "/нед",
     "/год": "/год", "в год": "/год", "/year": "/год", "per year": "/год",
+    "/yr": "/год", "per annum": "/год", "annually": "/год", "p.a.": "/год",
 }
 
 
@@ -391,26 +404,44 @@ def _currency_of(cur: str) -> str:
     return c.upper()
 
 
+def _multiplier(raw: str | None) -> int:
+    """Множитель границы: млн/mln/million → 1 000 000, к/k/тыс/т.р. → 1 000."""
+    r = (raw or "").lower()
+    if not r:
+        return 1
+    return 1_000_000 if r.startswith(("млн", "mln", "million")) else 1000
+
+
+def _unit_of(raw: str | None) -> str:
+    u = (raw or "").lower().strip()
+    for key, canon in _UNIT_MAP.items():
+        if u.startswith(key):
+            return canon
+    return ""
+
+
 def parse_salary(text: str) -> str:
     """Первая распознанная зарплата («3 000 – 5 000 $/мес»); '' = не нашли.
 
-    Суффикс к/k/тыс допускается у каждой границы (3к-4к, 3-4к, 3 к – 4 к):
-    есть хоть у одной — обе границы умножаются на 1000 (при условии, что
-    граница без суффикса не больше 999). Валюта: рядом с числом → в любой
-    точке той же строки; ₽ по умолчанию — только если во всём тексте нет
-    ни одного валютного слова/символа.
+    Суффикс к/k/тыс/т.р./млн у любой границы: есть у одной — вторая (если ≤ 999)
+    берёт тот же множитель (3к-4к, 3-4к, 1,5-2 млн). «К» — только отдельной
+    буквой: «KZT» и «kubernetes» суффиксом не считаются. Число перед «лет/года/
+    years» — опыт, не деньги. Валюта: рядом с числом → в любой точке той же
+    строки (тогда число должно быть ≥ 100 или с суффиксом); ₽ по умолчанию —
+    только если во всём тексте нет ни одного валютного слова/символа.
     """
     for m in SALARY_RE.finditer(text):
         g = m.groupdict()
         lo_raw, hi_raw = g.get("lo1") or g.get("lo2"), g.get("hi1") or g.get("hi2")
         if not lo_raw and not hi_raw:
             continue
-        klo = bool(g.get("klo1") or g.get("klo2"))
-        khi = bool(g.get("khi1") or g.get("khi2"))
+        ks_lo = g.get("klo1") or g.get("klo2")
+        ks_hi = g.get("khi1") or g.get("khi2")
+        klo, khi = bool(ks_lo), bool(ks_hi)
         cur_raw = g.get("pre_cur") or g.get("post_cur") or ""
+        adjacent_cur = bool(cur_raw)
         if not cur_raw:
             # валюта может стоять в той же строке отдельно от числа
-            # (до или после): «Ставка (EUR): 3-4», «зп 3-4к в евро»
             ls = text.rfind("\n", 0, m.start()) + 1
             le = text.find("\n", m.start())
             line = text[ls:le if le != -1 else len(text)]
@@ -420,42 +451,38 @@ def parse_salary(text: str) -> str:
         if not cur_raw and not (klo or khi):
             continue
         if not cur_raw:
-            # ₽ по умолчанию — только если во всём тексте нет другой валюты
             if _ANY_CUR_RE.search(text):
                 continue
             cur_raw = "₽"
 
-        def val(raw: str | None, own_k: bool, other_k: bool) -> float | None:
+        def val(raw: str | None, own: str | None, other: str | None) -> float | None:
             if raw is None:
                 return None
             n = _to_number(raw)
-            if own_k:
-                n *= 1000
-            elif other_k and n <= 999:
-                # суффикс у другой границы: 3-4к = 3 000 – 4 000
-                n *= 1000
+            if own:
+                n *= _multiplier(own)
+            elif other and n <= 999:
+                n *= _multiplier(other)   # суффикс у другой границы: 3-4к
             return n
 
-        lo, hi = val(lo_raw, klo, khi), val(hi_raw, khi, klo)
+        lo, hi = val(lo_raw, ks_lo, ks_hi), val(hi_raw, ks_hi, ks_lo)
+        # валюта не рядом с числом и суффикса нет: мелкое число (<100) — не деньги
+        if not adjacent_cur and not (klo or khi) \
+                and max(x for x in (lo, hi) if x is not None) < 100:
+            continue
 
-        def unit() -> str:
-            u = (g.get("unit") or "").lower().strip()
-            for key, canon in _UNIT_MAP.items():
-                if u.startswith(key):
-                    return canon
-            return ""
-
+        unit_s = _unit_of(g.get("unit"))
         cur_s = _currency_of(cur_raw)
         from_kw = (g.get("from") or "").strip().lower()
         if lo and hi:
-            return f"{_fmt(lo)} – {_fmt(hi)} {cur_s}{unit()}".replace(" /", "/").strip()
+            return f"{_fmt(lo)} – {_fmt(hi)} {cur_s}{unit_s}".replace(" /", "/").strip()
         if from_kw in ("до", "up to"):
-            return f"до {_fmt(hi or lo)} {cur_s}{unit()}".replace(" /", "/").strip()
+            return f"до {_fmt(hi or lo)} {cur_s}{unit_s}".replace(" /", "/").strip()
         prefix = "от" if (from_kw or g.get("plus")) else ""
         n = lo if lo is not None else hi
         if n is None:
             continue
-        return f"{prefix}{' ' if prefix else ''}{_fmt(n)} {cur_s}{unit()}".replace(" /", "/").strip()
+        return f"{prefix}{' ' if prefix else ''}{_fmt(n)} {cur_s}{unit_s}".replace(" /", "/").strip()
     return ""
 
 
