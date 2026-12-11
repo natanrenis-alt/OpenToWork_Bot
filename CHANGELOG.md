@@ -24,6 +24,17 @@
   ручного шага, worker /health, проверка «деплой позеленел =
   healthcheck прошёл»; .env.example — PORT у обоих сервисов.
 - **T4 — документация.** CHANGELOG v2.4, README — 1383 теста.
+- **T5 — деплой на VPS.** DEPLOY_VPS.md: инструкция с нуля (Ubuntu
+  22.04/24.04 — пользователь, ufw, swap, Docker из официального репо,
+  .env, запуск/проверка/обновление, восстановление бэкапа, таблица
+  диагностики). docker-compose.prod.yml: прод-стек — PostgreSQL без
+  портов наружу (пароль из POSTGRES_PASSWORD, дефолтный otw больше не
+  годится), /health бота/воркера только на 127.0.0.1:8080/8081,
+  restart: always, healthcheck контейнеров бьёт в свой /health
+  (503-петля = unhealthy), DATABASE_URL собирается из POSTGRES_PASSWORD
+  и перекрывает .env. scripts/backup_pg.sh: pg_dump | gzip с ротацией
+  14 копий (env-парсер устойчив к отсутствию переменных и inline-
+  комментариям). README — ссылка на инструкцию после раздела Railway.
 
 ## v2.3 — 2026-12-12
 

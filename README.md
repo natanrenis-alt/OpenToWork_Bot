@@ -188,6 +188,9 @@ Actions → **smoke** → Run workflow: бот 60 секунд + воркер о
    `ModuleNotFoundError: psycopg` — версия репозитория старая, сделайте
    redeploy.
 
+Деплой на собственный VPS (Docker Compose, PostgreSQL на сервере,
+без домена и HTTPS) — инструкция в [DEPLOY_VPS.md](DEPLOY_VPS.md).
+
 ### Аккаунт hirify.me (для воркера)
 
 В GitHub: Settings → Secrets and variables → Actions:

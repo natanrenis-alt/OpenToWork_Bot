@@ -1,0 +1,74 @@
+# OpenToWork — прод-стек для VPS: PostgreSQL + бот + воркер.
+# Отличия от docker-compose.yml (локальный запуск):
+#   • PostgreSQL НЕ публикуется наружу (нет ports 5432) — только внутри
+#     сети стека; наружу торчит один SSH
+#   • пароль БД — переменная POSTGRES_PASSWORD из .env (не дефолтный otw)
+#   • /health бота и воркера слушаются ТОЛЬКО на 127.0.0.1 хоста
+#     (8080/8081) — снаружи не достучаться
+#   • restart: always — автоподъём после падения и ребута VPS
+#     (нужен `systemctl enable docker`, см. DEPLOY_VPS.md)
+#   • healthcheck контейнеров бьёт в собственный /health: 503 = петля
+#     сервиса не билась дольше 5 минут (зависание), docker compose ps
+#     покажет unhealthy
+#
+# Запуск:  docker compose -f docker-compose.prod.yml up -d --build
+# Секреты — из .env (см. .env.example). DATABASE_URL собирается здесь сам
+# и ПЕРЕКРЫВАЕТ значение из .env — задавать его в .env на VPS не нужно.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-otw}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?задайте POSTGRES_PASSWORD в .env — см. DEPLOY_VPS.md шаг 4}
+      POSTGRES_DB: ${POSTGRES_DB:-opentowork}
+    volumes:
+      - pgdata_prod:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-otw} -d ${POSTGRES_DB:-opentowork}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: always
+
+  bot:
+    build: .
+    command: python -m app.runner
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-otw}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-opentowork}
+      PORT: "8080"
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: always
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.environ['PORT']+'/health', timeout=3)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+
+  worker:
+    build: .
+    command: python -m worker.main
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-otw}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-opentowork}
+      PORT: "8081"
+    ports:
+      - "127.0.0.1:8081:8081"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: always
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.environ['PORT']+'/health', timeout=3)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+
+volumes:
+  pgdata_prod:
