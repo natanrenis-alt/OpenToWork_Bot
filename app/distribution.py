@@ -84,7 +84,7 @@ async def _send(bot: Bot, chat_id: int, text: str, markup=None, silent: bool = F
     v1.9 T3: protect=True — запрет пересылки/сохранения для данных,
     уходящих рекрутерам (карточки кандидатов)."""
     last: Exception | None = None
-    for attempt in range(3):
+    for _attempt in range(3):
         try:
             return await bot.send_message(
                 chat_id=chat_id, text=text, parse_mode="HTML",

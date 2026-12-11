@@ -511,7 +511,7 @@ def list_items_after(lines: list[str], start: int, max_items: int = 2,
         s = ln.strip()
         if not s:
             break
-        bare = s.lstrip("▪️▫️•●○·*–—-›→ ")
+        bare = s.lstrip("▪▫•●○·*–—-›→\ufe0f ")
         if not bare or is_counter_line(s):
             break
         items.append(bare)
