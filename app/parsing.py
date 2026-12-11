@@ -750,18 +750,34 @@ def looks_russian(text: str, threshold: float = 0.25) -> bool:
     return cyr > 0 and cyr / (cyr + lat) >= threshold
 
 
-def looks_english(text: str, threshold: float = 0.7) -> bool:
-    """Достаточно ли латиницы, чтобы считать текст английским.
+# Маркеры английского: служебные слова + словарь объявлений о работе. Одной
+# доли латиницы мало: немецкий/польский/испанский/турецкий — тоже латиница.
+_EN_MARKERS = frozenset((
+    "the", "and", "for", "with", "you", "your", "our", "we", "are", "is", "will",
+    "to", "of", "in", "on", "at", "as", "be", "have", "has", "an", "or", "from",
+    "hiring", "apply", "looking", "join", "seeking", "required", "requirements",
+    "responsibilities", "experience", "skills", "salary", "benefits", "remote",
+    "position", "vacancy", "team", "contact", "dm", "about", "role", "work",
+    "full-time", "part-time", "per", "month", "year", "years",
+))
+_WORD_RE = re.compile(r"[a-z][a-z'\-]*")
+EN_MIN_MARKERS = 2        # для обычных текстов
+EN_SHORT_WORDS = 12       # короче — хватает одного маркера (заголовки/короткие карточки)
 
-    Порог 70% — зеркально looks_russian: англоязычные вакансии (iGaming,
-    крипта) содержат русские имена брендов, но язык изложения — английский.
-    """
+
+def looks_english(text: str, threshold: float = 0.7) -> bool:
+    """Английский ли текст: доля латиницы ≥ threshold И ≥ EN_MIN_MARKERS РАЗНЫХ
+    английских слов-маркеров в первых 2000 символах (для коротких — 1)."""
     if not text:
         return False
     sample = text[:2000].lower()
     cyr = len(_CYR_RE.findall(sample))
     lat = len(_LAT_RE.findall(sample))
-    return lat > 0 and lat / (cyr + lat) >= threshold
+    if not (lat > 0 and lat / (cyr + lat) >= threshold):
+        return False
+    words = _WORD_RE.findall(sample)
+    need = 1 if len(words) < EN_SHORT_WORDS else EN_MIN_MARKERS
+    return len(set(words) & _EN_MARKERS) >= need
 
 
 def is_allowed_language(text: str, langs: tuple[str, ...] | list[str]) -> bool:
