@@ -99,6 +99,8 @@
 
 ## Локальный запуск
 
+Python 3.12 обязателен (на 3.11 тесты не стартуют).
+
 ```bash
 cp .env.example .env        # вписать BOT_TOKEN, ADMIN_BOT_TOKEN
 docker compose up --build   # PostgreSQL + бот + воркер

@@ -615,6 +615,10 @@ async def instant_loop(ctx: Ctx) -> None:
 
 
 async def main() -> None:
+    # v2.2 T1: тесты и код рассчитаны на Python 3.12 (на 3.11 pytest не
+    # стартует) — падаем сразу с понятным сообщением, а не посреди бою
+    if sys.version_info < (3, 12):
+        raise SystemExit("Нужен Python 3.12+ (см. Dockerfile)")
     cfg = load_config()
     # v2.1 T2: уровень логов — из LOG_LEVEL (раньше basicConfig(level=INFO)
     # игнорировал его); формат ставится только если у root нет handlers
