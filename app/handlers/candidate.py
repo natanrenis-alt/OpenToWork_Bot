@@ -26,7 +26,7 @@ from app.keyboards import (
     pager_kb, report_action_kb, report_reasons_kb, role_choice_kb, roles_kb,
     subs_kb, vacancy_full_kb,
 )
-from app.keyboards import _kb, cb
+from app.keyboards import _kb, cb, cb as cbb  # cbb — внутри хендлеров с параметром cb
 
 from app.models import SavedSearch, utcnow
 
@@ -641,7 +641,11 @@ async def show_vacancies(m: Message, ctx: Ctx, session, user_id: int,
         session, cand, limit=ctx.cfg.browse_page_size, offset=offset,
         until=until)
     if not vacs and offset == 0:
-        await m.answer(empty_text or texts.NO_VACANCIES)
+        # v2.5: CTA из пустого экрана — расширить фильтры (все вакансии,
+        # форматы) — вместо тупика
+        await m.answer(
+            empty_text or texts.NO_VACANCIES,
+            reply_markup=_kb([[cb("⚙️ Настройки", "settings:open")]]))
         return
     # v2.2 T10: заголовок первой страницы — новичку видно, что за карточки
     if offset == 0:
@@ -696,7 +700,8 @@ async def _show_subs(m: Message, ctx: Ctx, session, user_id: int) -> None:
     """Экран «🔔 Мои подписки»: список запросов с кнопкой удаления."""
     subs = await repo.list_saved_searches(session, user_id)
     if not subs:
-        await m.answer(texts.SS_EMPTY)
+        await m.answer(texts.SS_EMPTY,
+                       reply_markup=_kb([[cb("🔍 Поиск вакансий", "find:start")]]))
         return
     await m.answer(
         texts.SS_LIST_TITLE,
@@ -764,7 +769,9 @@ async def ss_del(cb: CallbackQuery, ctx: Ctx, session):
             texts.SS_LIST_TITLE,
             reply_markup=subs_kb([(ss.id, ss.query) for ss in subs]))
     else:
-        await cb.message.answer(texts.SS_EMPTY)
+        await cb.message.answer(
+            texts.SS_EMPTY,
+            reply_markup=_kb([[cbb("🔍 Поиск вакансий", "find:start")]]))
 
 
 @router.callback_query(F.data == "ss:noop")
@@ -855,7 +862,9 @@ async def _show_find_page(m: Message, ctx: Ctx, session, state: FSMContext,
         session, words, ttl_days=ctx.cfg.vacancy_ttl_days,
         limit=ctx.cfg.browse_page_size, offset=offset, until=until)
     if not vacs and offset == 0:
-        await m.answer(texts.FIND_EMPTY)
+        await m.answer(
+            texts.FIND_EMPTY,
+            reply_markup=_kb([[cb("🔎 Вакансии за неделю", "vac:0")]]))
         return
     seen = await repo.sent_ids(session, user_id, [v.id for v in vacs])
     for v in vacs:
@@ -923,8 +932,13 @@ async def liked_vacancies_page(event, ctx: Ctx, session):
         session, event.from_user.id,
         limit=ctx.cfg.browse_page_size, offset=offset)
     if not vacs:
-        await m.answer(texts.LIKED_EMPTY)
+        await m.answer(
+            texts.LIKED_EMPTY,
+            reply_markup=_kb([[cb("🔎 Вакансии за неделю", "vac:0")]]))
         return
+    # v2.5: заголовок списка — как у ленты недели, счётчик виден сразу
+    if offset == 0:
+        await m.answer(f"❤️ <b>Понравившиеся вакансии</b> — всего {total}")
     for v in vacs:
         await send_vacancy_card(ctx.bot, session, event.from_user.id, v,
                                 event.from_user.id)

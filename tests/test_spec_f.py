@@ -46,7 +46,7 @@ class TestReplyKeyboard:
         kb = _last_reply_kb(env)
         assert _flat_reply(kb) == ["🔎 Вакансии", "👤 Профиль",
                                    "⚙️ Настройки", "☰ Меню",
-                                   "📋 Разместить", "🔎 Кандидаты"]
+                                   "📋 Разместить", "🔍 Кандидаты"]
 
     async def test_buttons_do_not_intercept_wizard(self, env):
         """StateFilter(None): посреди визарда текст кнопки уходит в анкету,
@@ -122,11 +122,11 @@ class TestReplyKeyboard:
         assert await get_state(env, 42) == "VacW:mode"
         assert any("Как удобнее" in t for t in tgmock.sent_texts(env.main_bot))
         # посреди визарда кнопка «Кандидаты» НЕ перехватывает (StateFilter)
-        await feed(env, upd(2, message=msg("🔎 Кандидаты", 42)))
+        await feed(env, upd(2, message=msg("🔍 Кандидаты", 42)))
         assert await get_state(env, 42) == "VacW:mode"
         # после отмены — работает
         await feed(env, upd(3, message=msg("/cancel", 42)))
-        await feed(env, upd(4, message=msg("🔎 Кандидаты", 42)))
+        await feed(env, upd(4, message=msg("🔍 Кандидаты", 42)))
         assert await get_state(env, 42) == "Search:query"
 
 

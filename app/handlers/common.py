@@ -76,7 +76,10 @@ RECRUITER_CB_PREFIXES: tuple[str, ...] = (
 # команды рекрутера и кнопки постоянной reply-клавиатуры
 RECRUITER_COMMANDS = frozenset(("/post", "/search", "/favorites",
                                 "/myvacancies"))
-RECRUITER_REPLY_BUTTONS = frozenset(("📋 Разместить", "🔎 Кандидаты"))
+# v2.5: «🔍 Кандидаты» — новый текст кнопки; «🔎 Кандидаты» — legacy-алиас
+# из кэша reply-клавиатуры (обновляется при следующем открытии меню)
+RECRUITER_REPLY_BUTTONS = frozenset(("📋 Разместить", "🔍 Кандидаты",
+                                     "🔎 Кандидаты"))
 # FSM-группы рекрутера (app/handlers/recruiter.py): состояние вида
 # "RecW:name" — проверяем по префиксу имени группы
 RECRUITER_STATE_PREFIXES = ("RecW", "VacW", "Search")
@@ -93,7 +96,7 @@ def is_recruiter_action(event, state: str | None) -> bool:
 
     Колбэки role:rec/role:both, префиксы обработчиков recruiter.py,
     команды /post /search /favorites /myvacancies, reply-кнопки
-    «📋 Разместить»/«🔎 Кандидаты» и FSM-состояния групп рекрутера."""
+    «📋 Разместить»/«🔍 Кандидаты» и FSM-состояния групп рекрутера."""
     if isinstance(event, CallbackQuery):
         data = event.data or ""
         return (data in ("role:rec", "role:both")
@@ -534,7 +537,10 @@ async def kb_post(m: Message, state: FSMContext, ctx: Ctx, session):
     await start_post_flow(m, state, session, ctx)
 
 
+@router.message(StateFilter(None), F.text == "🔍 Кандидаты")
 @router.message(StateFilter(None), F.text == "🔎 Кандидаты")
+# вторая строка — legacy: кнопка из кэша reply-клавиатуры у тех, кто не
+# открывал меню после v2.5 (клавиатура обновится при следующем /menu)
 async def kb_candidates(m: Message, state: FSMContext, ctx: Ctx, session):
     """То же, что /search (рекрутер)."""
     from app.handlers.recruiter import start_search_flow

@@ -23,8 +23,15 @@ def url(text: str, url_: str, style: str | None = None) -> InlineKeyboardButton:
     return InlineKeyboardButton(**kwargs)
 
 
-def cb(text: str, data: str) -> InlineKeyboardButton:
-    return InlineKeyboardButton(text=text, callback_data=data)
+def cb(text: str, data: str, style: str | None = None) -> InlineKeyboardButton:
+    """Callback-кнопка; style — акцент (Bot API 9.4+, как у url()).
+
+    v2.5: акцент («primary») получают только точки конверсии — гейт,
+    отклик, приглашение; остальные кнопки остаются нейтральными."""
+    kwargs = {"text": text, "callback_data": data}
+    if style:
+        kwargs["style"] = style
+    return InlineKeyboardButton(**kwargs)
 
 
 # ---------------------------------------------------------------- гейт / верификация
@@ -34,7 +41,7 @@ def gate_kb(channel: str, chat: str) -> InlineKeyboardMarkup:
     return _kb([
         [url("📌 Канал с вакансиями", f"https://t.me/{channel}")],
         [url("💬 Чат сообщества", f"https://t.me/{chat}")],
-        [cb("✅ Проверить подписку", "gate:check")],
+        [cb("✅ Проверить подписку", "gate:check", style="primary")],
     ])
 
 
@@ -220,7 +227,7 @@ def vacancy_actions_kb(vacancy_id: int, likes: int, liked: bool = False) -> Inli
 def apply_confirm_kb(vacancy_id: int) -> InlineKeyboardMarkup:
     """v1.4: подтверждение отклика — отправить анкету или отменить."""
     return _kb([
-        [cb("✅ Отправить", f"apply_ok:{vacancy_id}")],
+        [cb("✅ Отправить", f"apply_ok:{vacancy_id}", style="primary")],
         [cb("❌ Отмена", "apply_no")],
     ])
 
@@ -229,7 +236,7 @@ def application_decision_kb(vacancy_id: int, user_id: int) -> InlineKeyboardMark
     """v1.8 T6: кнопки решения по отклику — в уведомлении рекрутеру и в
     списке откликов. callback_data «appl:inv:<vid>:<uid>» ≈ 30 байт."""
     return _kb([
-        [cb("✅ Пригласить", f"appl:inv:{vacancy_id}:{user_id}"),
+        [cb("✅ Пригласить", f"appl:inv:{vacancy_id}:{user_id}", style="primary"),
          cb("❌ Отказать", f"appl:dec:{vacancy_id}:{user_id}")],
     ])
 
@@ -365,7 +372,7 @@ def main_menu_kb(has_cand: bool, has_rec: bool, is_admin: bool = False) -> Inlin
                      cb("❤️ Понравившиеся", "lkd:0")])
     if has_rec:
         rows.append([cb("📋 Разместить вакансию", "post:start"),
-                     cb("🔎 Поиск кандидатов", "search:start")])
+                     cb("🔍 Поиск кандидатов", "search:start")])
         rows.append([cb("⭐ Избранное", "fav:0"), cb("📂 Мои вакансии", "myvac:open")])
     rows.append([cb("👤 Профиль", "profile:view"), cb("⚙️ Настройки", "settings:open")])
     rows.append([cb("🔄 Сменить роль", "role:switch")])
@@ -390,7 +397,7 @@ def menu_reply_kb(has_rec: bool) -> ReplyKeyboardMarkup:
     if has_rec:
         rows.append([
             KeyboardButton(text="📋 Разместить"),
-            KeyboardButton(text="🔎 Кандидаты"),
+            KeyboardButton(text="🔍 Кандидаты"),
         ])
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 

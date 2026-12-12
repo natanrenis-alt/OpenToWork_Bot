@@ -92,7 +92,7 @@ class TestMainMenuInlineButtons:
         flat = [b.text for row in kb.keyboard for b in row]
         assert flat == ["🔎 Вакансии", "👤 Профиль",
                         "⚙️ Настройки", "☰ Меню",
-                        "📋 Разместить", "🔎 Кандидаты"]
+                        "📋 Разместить", "🔍 Кандидаты"]
 
     async def test_menu_main_callback_edits_in_place(self, env, sessions):
         """menu:main редактирует сообщение меню, кнопки разделов остаются."""

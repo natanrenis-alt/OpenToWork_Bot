@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import html as html_mod
 import re
-from datetime import datetime
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from .models import CandidateProfile, Vacancy
 from .parsing import GRADE_TITLES, clean_title
@@ -21,16 +22,67 @@ E = html_mod.escape
 CLASSIC_TEXT_LIMIT = 4096
 EXPANDABLE_MIN_CHARS = 300  # длиннее — сворачиваемая цитата (B10)
 _TAG_RE = re.compile(r"<[^>]+>")
+_MSK = ZoneInfo("Europe/Moscow")  # «сегодня/вчера» — календарные дни МСК
 
 
 def _visible_len(html_text: str) -> int:
     return len(html_mod.unescape(_TAG_RE.sub("", html_text or "")))
 
 
-def _fmt_date(dt: datetime | None) -> str:
+def _fmt_when(dt: datetime | None, now: datetime | None = None) -> str:
+    """Живая дата вместо «08.12.2026» (v2.5): сегодня / вчера / N дней
+    назад, старше недели — календарная дата. posted_at — наивный UTC
+    (models.utcnow), границы суток — по МСК, как у дневных счётчиков.
+    """
     if not dt:
         return ""
+    posted = dt.replace(tzinfo=timezone.utc).astimezone(_MSK)
+    now = now or datetime.now(_MSK)
+    days = (now.date() - posted.date()).days
+    if days <= 0:
+        return "сегодня"
+    if days == 1:
+        return "вчера"
+    if days < 7:
+        n = days % 100
+        word = "день" if days == 1 else ("дня" if 2 <= days % 10 <= 4 and not 12 <= n <= 14 else "дней")
+        return f"{days} {word} назад"
     return dt.strftime("%d.%m.%Y")
+
+
+def _source_badge(v: Vacancy) -> str:
+    """Бейдж происхождения вакансии (v2.5): спарсена из канала / каталог
+    hirify / размещена рекрутером. Пустой источник — без бейджа."""
+    s = v.source or ""
+    if s.startswith("channel:"):
+        return f"📡 @{s.split(':', 1)[1]}"
+    if s == "hirify":
+        return "🔗 hirify"
+    if s == "recruiter" or v.author_user_id:
+        return "🧑‍💼 рекрутер"
+    return ""
+
+
+def vacancy_match_hint(cand, v: Vacancy) -> str:
+    """Строка «почему эта карточка у вас» (v2.5) для мгновенной доставки.
+
+    Честный отчёт о совпадении: общие роли (до трёх, дальше «+») и грейд
+    вакансии; совпадений по ролям нет (want_all) — общий повод. Тексты —
+    из словаря ролей/грейдов, не из пользовательского ввода."""
+    vac_roles = set(v.roles or [])
+    shared = [ROLES_BY_SLUG[r].title for r in (cand.roles or [])
+              if r in vac_roles and r in ROLES_BY_SLUG]
+    parts: list[str] = []
+    if shared:
+        txt = " · ".join(shared[:3])
+        if len(shared) > 3:
+            txt += " +"
+        parts.append(txt)
+    if v.grade in GRADE_TITLES:
+        parts.append(GRADE_TITLES[v.grade])
+    if parts:
+        return "🎯 Подошло вам: " + " · ".join(parts)
+    return "🎯 Свежая вакансия под ваш профиль"
 
 
 def _body_html(text: str) -> str:
@@ -82,22 +134,27 @@ def _vac_facts(v: Vacancy) -> list[tuple[str, str]]:
 
 
 def vacancy_card_html(v: Vacancy, likes: int = 0, desc_limit: int | None = None,
-                      max_len: int = CLASSIC_TEXT_LIMIT) -> str:
+                      max_len: int = CLASSIC_TEXT_LIMIT,
+                      match_hint: str | None = None) -> str:
     """HTML-карточка вакансии. max_len — видимый потолок (у moderation-карточки
-    он меньше: строка источника дописывается после ужатия)."""
+    он меньше: строка источника дописывается после ужатия). match_hint —
+    лента «🎯 Подошло вам: …» первой строкой (мгновенная доставка)."""
     limit = 2600 if desc_limit is None else desc_limit
-    text = _vacancy_impl(v, likes, limit)
+    text = _vacancy_impl(v, likes, limit, match_hint)
     if desc_limit is None:
         while _visible_len(text) > max_len and limit > 200:
             visible = _visible_len(text)
             limit = max(200, int(limit * (max_len / visible) * 0.97))
-            text = _vacancy_impl(v, likes, limit)
+            text = _vacancy_impl(v, likes, limit, match_hint)
     return text
 
 
-def _vacancy_impl(v: Vacancy, likes: int, desc_limit: int) -> str:
+def _vacancy_impl(v: Vacancy, likes: int, desc_limit: int,
+                  match_hint: str | None = None) -> str:
     lines: list[str] = []
 
+    if match_hint:
+        lines.append(f"<i>{E(match_hint)}</i>")
     lines.append(f"<b>{E(clean_title(v.title) or 'Вакансия')}</b>")
     head = _vac_head(v)
     if head:
@@ -134,8 +191,11 @@ def _vacancy_impl(v: Vacancy, likes: int, desc_limit: int) -> str:
         lines.append("<blockquote>👤 <b>Прямой контакт рекрутера</b> — кнопка ниже откроет чат</blockquote>")
 
     footer_bits = []
+    badge = _source_badge(v)
+    if badge:
+        footer_bits.append(badge)
     if v.posted_at:
-        footer_bits.append(f"опубликовано {_fmt_date(v.posted_at)}")
+        footer_bits.append(f"📅 {_fmt_when(v.posted_at)}")
     if likes > 0:
         footer_bits.append(f"❤️ {likes}")
     if v.url:

@@ -706,7 +706,10 @@ async def _show_my_vacancies(m: Message, session, user_id: int,
     vacs, total = await repo.recruiter_vacancies(
         session, user_id, limit=MYVAC_PAGE_SIZE, offset=offset)
     if not vacs:
-        await m.answer(texts.MYVAC_EMPTY)
+        # v2.5: CTA из пустого экрана — сразу к созданию первой вакансии
+        await m.answer(
+            texts.MYVAC_EMPTY,
+            reply_markup=_kb([[cbb("📋 Разместить первую", "post:start")]]))
         return
     # v1.4: счётчик откликов по вакансиям текущей страницы (один запрос)
     app_counts = await repo.application_counts(session, [v.id for v in vacs])
@@ -924,7 +927,7 @@ def _search_screen(data: dict) -> str:
 
 
 async def start_search_flow(m: Message, state: FSMContext, session, ctx: Ctx):
-    """Общий вход в поиск кандидатов: /search и кнопка «🔎 Кандидаты».
+    """Общий вход в поиск кандидатов: /search и кнопка «🔍 Кандидаты».
 
     v1.2: профиль на модерации — в поиск не пускаем."""
     if await _wizard_busy(m, state):
@@ -1096,7 +1099,9 @@ async def _run_search(m: Message, ctx: Ctx, session, state: FSMContext,
         only_photo=data.get("f_photo", False),
         limit=ctx.cfg.search_max_results)
     if not cands:
-        await m.answer(texts.SEARCH_EMPTY)
+        await m.answer(
+            texts.SEARCH_EMPTY,
+            reply_markup=_kb([[cbb("🔍 Новый поиск", "search:start")]]))
         return
     ids = [c.user_id for c in cands]
     await state.set_state(Search.results)
@@ -1185,7 +1190,9 @@ async def favorites(event, ctx: Ctx, session, state: FSMContext):
         offset = int(event.data.split(":")[1]) if ":" in event.data else 0
     cands = await repo.my_favorites(session, event.from_user.id)
     if not cands:
-        await m.answer(texts.FAVORITES_EMPTY)
+        await m.answer(
+            texts.FAVORITES_EMPTY,
+            reply_markup=_kb([[cbb("🔍 Поиск кандидатов", "search:start")]]))
         return
     await state.set_state(Search.results)  # пагинация избранного тем же состоянием
     await state.update_data(result_ids=[c.user_id for c in cands], offset=offset)

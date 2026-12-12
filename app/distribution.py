@@ -23,7 +23,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from . import repo
-from .cards import _visible_len, candidate_card_caption, vacancy_card_html
+from .cards import (_visible_len, candidate_card_caption, vacancy_card_html,
+                    vacancy_match_hint)
 from .config import Config
 from .gate import Gate
 from .keyboards import candidate_actions_kb, digest_more_kb, vacancy_full_kb
@@ -97,13 +98,15 @@ async def _send(bot: Bot, chat_id: int, text: str, markup=None, silent: bool = F
 
 
 async def send_vacancy_card(bot: Bot, s: AsyncSession, chat_id: int, v: Vacancy,
-                            user_id: int, *, silent: bool = False):
+                            user_id: int, *, silent: bool = False,
+                            match_hint: str | None = None):
     """Карточка вакансии с кнопками ❤️/🚩. Возвращает Message.
 
     v1.4: вакансии рекрутеров (author_user_id) получают кнопку
-    «📨 Откликнуться» первым рядом."""
+    «📨 Откликнуться» первым рядом. v2.5: match_hint — лента
+    «🎯 Подошло вам: …» первой строкой (для мгновенной доставки)."""
     likes, liked = await vacancy_like_state(s, v.id, user_id)
-    html = vacancy_card_html(v, likes)
+    html = vacancy_card_html(v, likes, match_hint=match_hint)
     kb = vacancy_full_kb(v.contact_url, v.contact_kind, v.id, likes, liked,
                          can_apply=bool(v.author_user_id))
     msg = await _send(bot, chat_id, html, kb, silent=silent)
@@ -328,7 +331,8 @@ async def instant_delivery_tick(ctx: Ctx) -> int:
 
 
 async def _send_booked(ctx: Ctx, uid: int, vacancies: list[Vacancy],
-                      via: str) -> int:
+                      via: str,
+                      hint_fn=None) -> int:
     """Бронь → отправка → обработка ошибок, один пользователь (v2.2 T8).
 
     Вынесено из _deliver_instant_to_user без изменения логики:
@@ -336,7 +340,8 @@ async def _send_booked(ctx: Ctx, uid: int, vacancies: list[Vacancy],
     Forbidden/_TRANSIENT — откат брони и наверх, прочие ошибки — счётчик
     _INSTANT_FAILS и via='failed' после 3 подряд. Возвращает число
     доставленных карточек; используют и instant-доставка (via='instant'),
-    и доставка по подпискам (via='search').
+    и доставка по подпискам (via='search'). v2.5: hint_fn(v) — необязательная
+    строка «почему эта карточка» (match_hint карточки).
     """
     sent = 0
     for v in vacancies:
@@ -352,7 +357,9 @@ async def _send_booked(ctx: Ctx, uid: int, vacancies: list[Vacancy],
             except IntegrityError:
                 continue  # дубль от гонки тиков — считаем доставленным
             try:
-                await send_vacancy_card(ctx.bot, s, uid, fresh, uid)
+                hint = hint_fn(fresh) if hint_fn else None
+                await send_vacancy_card(ctx.bot, s, uid, fresh, uid,
+                                        match_hint=hint)
             except TelegramForbiddenError:
                 await s.rollback()
                 raise
@@ -429,7 +436,9 @@ async def _deliver_instant_to_user(ctx: Ctx, cand: InstantCandidate,
         return 0
     if await gate_denies(ctx, uid):
         return 0  # F2: отписался от канала/чата — карточки не шлём
-    sent = await _send_booked(ctx, uid, todo, "instant")
+    sent = await _send_booked(
+        ctx, uid, todo, "instant",
+        hint_fn=lambda v: vacancy_match_hint(cand, v))
     day_sent += sent
     # v2.0 T5: дневной лимит достигнут и остались ещё подходящие — одна
     # заметка в день (kv capnote:<uid>:<дата МСК>) со входом в ленту недели
@@ -488,8 +497,17 @@ async def saved_search_tick(ctx: Ctx, recent: list[Vacancy]) -> int:
                 continue
             if await gate_denies(ctx, uid):
                 continue
+
+            def hint(v: Vacancy, _uid=uid) -> str:
+                """v2.5: по какой из подписок пользователя пришла карточка."""
+                for words in queries[_uid]:
+                    if all(w in hays[v.id] for w in words):
+                        return f"🔔 По вашей подписке «{' '.join(words)}»"
+                return "🔔 По вашей подписке"
+
             try:
-                sent = await _send_booked(ctx, uid, todo, "search")
+                sent = await _send_booked(ctx, uid, todo, "search",
+                                          hint_fn=hint)
             except TelegramForbiddenError:
                 async with ctx.sessions() as s:
                     await repo.mark_blocked(s, uid)
