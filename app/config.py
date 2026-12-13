@@ -182,14 +182,27 @@ class Config:
     hirify_list_pages: int = field(default_factory=lambda: max(1, min(
         _env_int("HIRIFY_LIST_PAGES", 2), 3)))
 
-    # --- группы-источники (бот-участник в чате; t.me/s чаты не отдаёт) ---
-    # Имена публичных супергрупп через запятую (без @). Вакансии из чатов
-    # идут тем же конвейером, что и каналы, но с жёсткими фильтрами
-    # владельца: только русский язык и только удалёнка. ВАЖНО: у бота
-    # должен быть выключен privacy-режим (@BotFather → /setprivacy →
-    # Disable) ДО добавления в чат, иначе обычные сообщения бот не видит.
+    # --- группы-источники (v2.6 T2: бот-участник; v2.6 T3: анонимный embed) ---
+    # Имена публичных супергрупп через запятую (без @). ОСНОВНОЙ путь —
+    # воркер сам читает чат виджетами постов t.me/<name>/<id>?embed=1
+    # (никаких прав не нужно). Опциональный ускоритель — бот-участник
+    # (живые апдейты + правки «закрыто»): тогда у бота должен быть
+    # выключен privacy-режим (@BotFather → /setprivacy → Disable) ДО
+    # добавления админом чата в бот. Вакансии идут общим конвейером
+    # с жёсткими фильтрами владельца: только русский, только удалёнка.
     group_sources: tuple[str, ...] = field(default_factory=lambda: _parse_group_sources(
         _env("GROUP_SOURCES", "cyprusithr")))
+    # сколько id над курсором проверять виджетами за проход (новые
+    # сообщения всегда выше курсора; окно растёт само на пустых проходах)
+    group_web_window: int = field(default_factory=lambda: _env_int(
+        "GROUP_WEB_WINDOW", 25))
+    # сколько id ПОД курсором перепроверять на правку «вакансия закрыта»
+    group_web_recheck: int = field(default_factory=lambda: _env_int(
+        "GROUP_WEB_RECHECK", 10))
+    # догон свежего хвоста при первом проходе/ре-анкоре: сколько id
+    # вниз от верха прочитать (0 — только курсор, как у каналов v1.2)
+    group_web_backfill: int = field(default_factory=lambda: _env_int(
+        "GROUP_WEB_BACKFILL", 150))
 
     # --- рассылки ---
     moderation_enabled: bool = field(default_factory=lambda: _env_bool("MODERATION_ENABLED", True))
@@ -355,6 +368,13 @@ class Config:
         # v2.2 T8: подписки на поисковые запросы
         if not 1 <= self.saved_search_max <= 20:
             errs.append(f"SAVED_SEARCH_MAX={self.saved_search_max}: 1–20")
+        # v2.6 T3: параметры анонимного чтения чатов виджетами
+        if not 5 <= self.group_web_window <= 500:
+            errs.append(f"GROUP_WEB_WINDOW={self.group_web_window}: 5–500")
+        if self.group_web_recheck < 0:
+            errs.append(f"GROUP_WEB_RECHECK={self.group_web_recheck}: >= 0")
+        if not 0 <= self.group_web_backfill <= 2000:
+            errs.append(f"GROUP_WEB_BACKFILL={self.group_web_backfill}: 0–2000")
         return errs
 
 

@@ -1,11 +1,11 @@
-"""Воркер OpenToWork: парсинг ТГ-каналов + hirify + уборка старых вакансий.
+"""Воркер OpenToWork: парсинг ТГ-каналов + hirify + чаты-источники + уборка.
 
-Отдельный сервис (второй контейнер Railway): в Telegram не ходит, только
+Отдельный сервис (второй контейнер Railway): читает t.me и hirify,
 пишет в общую БД. Бот-сервис забирает из очереди `pending` и показывает
 админу в предложке.
 
 C3: в конце каждого прохода воркер оставляет пульс — KV worker_heartbeat
-(ISO UTC) и worker_last_stats (JSON: вставлено по каналам/hirify,
+(ISO UTC) и worker_last_stats (JSON: вставлено по каналам/hirify/чатам,
 пропущено). Бот по ним понимает, жив ли воркер, и алертит админа.
 
 Запуск: python -m worker.main
@@ -26,6 +26,7 @@ from app import health as _health
 from app import repo
 from app.config import Config, load_config, setup_logging
 from app.db import init_db, make_engine, make_session_factory
+from app.group_sources import ingest_group_message
 from app.obs import alert_admin, traceback_tail
 from app.parsing import is_allowed_language
 from app.scam import SCAM_BLOCK_SCORE, SCAM_FLAG_SCORE, scam_check
@@ -34,6 +35,7 @@ from app.textparse import (
     looks_like_vacancy, parse_vacancy_text, post_is_closed,
 )
 from app.tg_channels import ChannelClient, ChannelTransientError
+from app.tg_groups import GroupWebReader
 from worker.hirify import (
     Card, HirifyClient, HirifyError, HirifyNoFreeContacts,
     HirifySessionExpired, card_to_parsed, worth_taking,
@@ -111,6 +113,10 @@ class Worker:
         # канала/карточки (всё обработанное уже закоммичено — это штатно),
         # затем цикл завершается
         self._stop = asyncio.Event()
+        # v2.6 T3: чаты-источники — анонимные читатели embed-виджетов и
+        # адаптивные окна скана (в пределах процесса; курсор — в KV БД)
+        self._group_readers: dict[str, GroupWebReader] = {}
+        self._group_windows: dict[str, int] = {}
 
     def request_stop(self) -> None:
         """v1.7 T6: попросить воркер завершиться после текущей итерации
@@ -121,8 +127,8 @@ class Worker:
         _beat()  # v2.4 T2: /health сразу 200, ещё до init_db
         await init_db(self.engine)
         await self._write_heartbeat(
-            {"channels": 0, "hirify": 0, "skipped": 0, "errors": 0,
-             "reasons": {}})
+            {"channels": 0, "hirify": 0, "groups": 0, "skipped": 0,
+             "errors": 0, "reasons": {}})
         log.info("Воркер запущен: интервал %d мин, TTL вакансий %d дней",
                  self.cfg.worker_interval_min, self.cfg.vacancy_ttl_days)
         # v1.7 T6: вместо asyncio.sleep — wait на событии остановки:
@@ -256,10 +262,12 @@ class Worker:
         """
         self._pass_errors = 0
         self._pass_reasons = {}
-        stats: dict = {"channels": 0, "hirify": 0, "skipped": 0, "errors": 0}
+        stats: dict = {"channels": 0, "hirify": 0, "groups": 0,
+                       "skipped": 0, "errors": 0}
         stages: list[tuple[str, object]] = [("channels_pass", self.channels_pass)]
         if self.cfg.hirify_enabled and (self.cfg.hirify_cookie or self.cfg.hirify_password):
             stages.append(("hirify_pass", self.hirify_pass))
+        stages.append(("groups_pass", self.groups_pass))
         stages.append(("cleanup_pass", self.cleanup_pass))
         for name, stage in stages:
             _beat()  # v2.4 T2: пульс — на старте каждой стадии
@@ -268,9 +276,14 @@ class Worker:
                     res = await stage(s)
                     await s.commit()
                     if isinstance(res, tuple) and len(res) == 2:
-                        stage_key = "channels" if name == "channels_pass" else "hirify"
-                        stats[stage_key] += int(res[0] or 0)
-                        stats["skipped"] += int(res[1] or 0)
+                        stage_key = {
+                            "channels_pass": "channels",
+                            "hirify_pass": "hirify",
+                            "groups_pass": "groups",
+                        }.get(name)
+                        if stage_key:
+                            stats[stage_key] += int(res[0] or 0)
+                            stats["skipped"] += int(res[1] or 0)
                 except Exception as e:  # noqa: BLE001 — стадия не тянет остальные
                     log.exception("Стадия %s упала — остальные идут как обычно", name)
                     await s.rollback()
@@ -507,6 +520,202 @@ class Worker:
         # v1.8 T5: причины пропусков прохода — в пульс (run_once положит
         # их в worker_last_stats.reasons)
         self._pass_reasons = dict(reasons)
+        return inserted_total, skipped_total
+
+    # ------------------------------------------------------------ чаты
+
+    # v2.6 T3: потолок роста окна скана (25→…→800); упершись — ре-анкор
+    GROUP_WEB_MAX_WINDOW = 800
+    # ре-анкор (полный поиск верха) не чаще раза в сутки на чат: полный
+    # поиск — это ~50-200 запросов, гонять его каждый проход незачем
+    GROUP_REANCHOR_SEC = 86400
+
+    def _group_reader(self, name: str) -> GroupWebReader:
+        """Читатель чата (кэш на процесс): общий с каналами транспорт,
+        пульс /health на каждом запросе, пауза ≤ 0.6 с к t.me."""
+        if name not in self._group_readers:
+            self._group_readers[name] = GroupWebReader(
+                self.channels, name,
+                pause=max(0.0, min(self.channel_pause, 0.6)),
+                window=self.cfg.group_web_window,
+                on_request=_beat)
+        return self._group_readers[name]
+
+    async def _ingest_group_posts(
+            self, s: AsyncSession, name: str, posts: list[dict],
+            channel_names: frozenset[str],
+            reasons: collections.Counter[str]) -> tuple[int, int]:
+        """Посты чата через общий конвейер ingest_group_message (v2.6 T2:
+        свежесть → вакансия → РУССКИЙ → удалёнка → антискам → контакт →
+        дедуп/модерация). Возвращает (вставлено, пропущено)."""
+        inserted = skipped = 0
+        for p in posts:
+            if self._stop.is_set():
+                break
+            reason = await ingest_group_message(
+                s, self.cfg, name, p.get("id", 0), p.get("text", ""),
+                _parse_iso(p.get("created_at", "")), channel_names)
+            if reason == "inserted":
+                inserted += 1
+            else:
+                skipped += 1
+                reasons[reason] += 1
+                if reason == "error":
+                    self._pass_errors += 1
+        return inserted, skipped
+
+    async def groups_pass(self, s: AsyncSession) -> tuple[int, int]:
+        """Чаты-источники (GROUP_SOURCES) — анонимно, без бота в чате.
+
+        v2.6 T3: T2 упирался в то, что бота в чужой чат может добавить
+        только его админ (CHAT_ADMIN_REQUIRED). Теперь чат читает сам
+        воркер: embed-виджеты постов t.me/<name>/<id>?embed=1
+        (app/tg_groups). Курсор — KV group_web_cursor:<name>:
+
+        - первый проход: поиск верха (архипелаг-алгоритм) + догон
+          свежего хвоста GROUP_WEB_BACKFILL id вниз от верха (0 — только
+          курсор, семантика v1.2 каналов);
+        - дальше: окно над курсором (новые сообщения всегда выше),
+          окно растёт ×2 на пустых проходах и сбрасывается при находке;
+          у потолка GROUP_WEB_MAX_WINDOW — ре-анкор поиском верха не
+          чаще раза в сутки на чат;
+        - правки «вакансия закрыта» ловим перепроверкой GROUP_WEB_RECHECK
+          id под курсором (полный F3 с живыми правками даёт бот-участник
+          T2, когда он есть — дубли невозможны: external_id один).
+
+        Изоляция как у каналов: транзиент t.me — тихий час без штрафа,
+        сбой чата — rollback + алерт F4, остальные чаты идут дальше.
+        """
+        if not self.cfg.group_sources:
+            return 0, 0
+        all_channels = await repo.list_channels(s)
+        channel_names = frozenset(ch.name.lower() for ch in all_channels)
+        reasons: collections.Counter[str] = collections.Counter()
+        inserted_total = skipped_total = 0
+        for name in self.cfg.group_sources:
+            # v2.4 T2: пульс — в каждом чате (поиск верха до ~200 запросов)
+            _beat()
+            # v1.7 T6: остановка — текущий чат дообрабатывается, дальше нет
+            if self._stop.is_set():
+                break
+            cur_key = f"group_web_cursor:{name}"
+            ran_key = f"group_reanchor_at:{name}"
+            cursor = int((await repo.kv_get(s, cur_key) or "0").strip() or 0)
+            reader = self._group_reader(name)
+            try:
+                if not cursor:
+                    # первый проход: якорь у верха + догон свежего хвоста
+                    top = await reader.find_top()
+                    if not top:
+                        log.warning(
+                            "Чат %s: верх не найден (пуст/недоступен) — "
+                            "попробую в следующий проход", name)
+                        await s.commit()
+                        continue
+                    backfill = self.cfg.group_web_backfill
+                    if backfill > 0:
+                        posts = []
+                        for mid in range(max(1, top - backfill + 1),
+                                         top + 1):
+                            if self._stop.is_set():
+                                break
+                            m = await reader.fetch_message(mid)
+                            if m:
+                                posts.append(m)
+                        ins, skip = await self._ingest_group_posts(
+                            s, name, posts, channel_names, reasons)
+                        inserted_total += ins
+                        skipped_total += skip
+                    await repo.kv_set(s, cur_key, str(top))
+                    await s.commit()
+                    log.info("Чат %s: первый проход — курсор %d "
+                             "(догон хвоста: %d id)", name, top, backfill)
+                    if self.channel_pause:
+                        await asyncio.sleep(self.channel_pause)
+                    continue
+                window = self._group_windows.get(
+                    name, self.cfg.group_web_window)
+                posts, top = await reader.scan_above(cursor, window)
+                # F3-лайт: перепроверка «вакансия закрыта» под курсором
+                # (правки автора поста; посты без вакансий — no-op)
+                if self.cfg.group_web_recheck and not self._stop.is_set():
+                    closed = 0
+                    for mid in range(max(1, cursor - self.cfg.group_web_recheck + 1),
+                                     cursor + 1):
+                        m = await reader.fetch_message(mid)
+                        if m and post_is_closed(m.get("text", "")):
+                            if await repo.close_channel_vacancy(
+                                    s, f"tg:{name}/{mid}"):
+                                closed += 1
+                    if closed:
+                        log.info("Чат %s: правки постов — закрыто %d "
+                                 "вакансии(й)", name, closed)
+                ins, skip = await self._ingest_group_posts(
+                    s, name, posts, channel_names, reasons)
+                inserted_total += ins
+                skipped_total += skip
+                if posts:
+                    await repo.kv_set(s, cur_key, str(top))
+                    self._group_windows[name] = self.cfg.group_web_window
+                elif window >= self.GROUP_WEB_MAX_WINDOW:
+                    # окно у потолка и пусто — ре-анкор не чаще раза/сутки
+                    raw = await repo.kv_get(s, ran_key) or ""
+                    last = _parse_iso(raw)
+                    if last is None or (datetime.now(timezone.utc) - last) \
+                            > timedelta(seconds=self.GROUP_REANCHOR_SEC):
+                        await repo.kv_set(
+                            s, ran_key,
+                            datetime.now(timezone.utc).isoformat())
+                        new_top = await reader.find_top()
+                        if new_top > top:
+                            log.warning(
+                                "Чат %s: ре-анкор %d → %d (прыжок через "
+                                "дыру id, хвост догоняем)", name, top, new_top)
+                            backfill = self.cfg.group_web_backfill
+                            if backfill > 0:
+                                tail_posts = []
+                                for mid in range(
+                                        max(top + 1, new_top - backfill + 1),
+                                        new_top + 1):
+                                    if self._stop.is_set():
+                                        break
+                                    m = await reader.fetch_message(mid)
+                                    if m:
+                                        tail_posts.append(m)
+                                ins, skip = await self._ingest_group_posts(
+                                    s, name, tail_posts, channel_names,
+                                    reasons)
+                                inserted_total += ins
+                                skipped_total += skip
+                            await repo.kv_set(s, cur_key, str(new_top))
+                            self._group_windows[name] = \
+                                self.cfg.group_web_window
+                else:
+                    # пусто — окно растёт (тихий чат / волна удалений)
+                    self._group_windows[name] = min(
+                        window * 2, self.GROUP_WEB_MAX_WINDOW)
+                await s.commit()
+            except ChannelTransientError as e:
+                # троттлинг t.me — не нездоровье чата: тихий час (v1.2)
+                log.warning("Чат %s: t.me душит embed (%s) — тихий час",
+                            name, e)
+                await s.rollback()
+                if self.channel_pause:
+                    await asyncio.sleep(self.channel_pause * 3)
+                continue
+            except Exception as e:  # noqa: BLE001 — чат не тянет стадию
+                log.exception("Чат %s: проход упал — чат пропущен", name)
+                await s.rollback()
+                self._pass_errors += 1
+                await self._alert(f"воркер · чат {name}",
+                                  tail=traceback_tail(e))
+                continue
+            if self.channel_pause:
+                await asyncio.sleep(self.channel_pause)  # пауза между чатами
+        # v1.8 T5: причины пропусков чатов мерджатся с канальными в пульс
+        merged = collections.Counter(self._pass_reasons)
+        merged.update(reasons)
+        self._pass_reasons = dict(merged)
         return inserted_total, skipped_total
 
     async def hirify_pass(self, s: AsyncSession) -> tuple[int, int]:

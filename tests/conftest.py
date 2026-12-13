@@ -41,6 +41,9 @@ def cfg(tmp_path: Path) -> Config:
         admin_bot_token="2:test",
         admin_ids=(8111750343,),
         database_url=url or f"sqlite+aiosqlite:///{tmp_path}/test.db",
+        # v2.6 T3: по умолчанию внешних чатов-источников НЕТ — общий cfg
+        # не должен тянуть сеть в run_once; тесты групп включают их явно
+        group_sources=(),
     )
 
 

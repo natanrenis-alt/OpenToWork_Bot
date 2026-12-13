@@ -1869,8 +1869,11 @@ async def admin_stats(s) -> dict:
     if stats_raw:
         try:
             parsed_stats = json.loads(stats_raw)
+            # v2.6 T3: «groups» — вставки чатов-источников (embed-чтение);
+            # старые пульсы без ключа читаем как 0
             worker_inserted = (int(parsed_stats.get("channels", 0))
-                               + int(parsed_stats.get("hirify", 0)))
+                               + int(parsed_stats.get("hirify", 0))
+                               + int(parsed_stats.get("groups", 0)))
             # v1.7 T2: сколько «ядовитых» постов/карточек упало за последний
             # проход; старые пульсы без ключа errors читаем как 0
             worker_errors = int(parsed_stats.get("errors", 0) or 0)

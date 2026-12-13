@@ -220,16 +220,22 @@ class TestEditClose:
 
 
 class TestMiddleware:
+    # v2.6 T3: в общем cfg fixture теперь group_sources=() (изоляция от
+    # сети) — тестам мидлвари нужен конфиг с включённым источником
+    @pytest.fixture
+    def cfg_g(self, cfg):
+        return replace(cfg, group_sources=("cyprusithr",))
+
     def _ctx(self, cfg, sessions, main_bot, admin_bot) -> Ctx:
         return Ctx(cfg=cfg, sessions=sessions, bot=main_bot,
                    admin_bot=admin_bot)
 
     @pytest.mark.asyncio
     async def test_group_message_ingested_handler_not_called(
-            self, cfg, sessions):
+            self, cfg_g, sessions):
         main_bot = tgmock.make_bot("111111:main")
         admin_bot = tgmock.make_bot("222222:admin")
-        ctx = self._ctx(cfg, sessions, main_bot, admin_bot)
+        ctx = self._ctx(cfg_g, sessions, main_bot, admin_bot)
         called = []
 
         async def handler(event, data):
@@ -272,11 +278,11 @@ class TestMiddleware:
         assert called == [m]
 
     @pytest.mark.asyncio
-    async def test_no_reply_to_chat(self, cfg, sessions):
+    async def test_no_reply_to_chat(self, cfg_g, sessions):
         """Бот НИКОГДА не отвечает в чат-источник (44k участников)."""
         main_bot = tgmock.make_bot("111111:main")
         admin_bot = tgmock.make_bot("222222:admin")
-        ctx = self._ctx(cfg, sessions, main_bot, admin_bot)
+        ctx = self._ctx(cfg_g, sessions, main_bot, admin_bot)
 
         async def handler(event, data):
             raise AssertionError("не должен вызываться")
