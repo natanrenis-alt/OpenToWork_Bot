@@ -76,6 +76,25 @@ def _env_db_url(default: str) -> str:
     return default
 
 
+# ---------------------------------------------------------------- группы
+
+
+def _parse_group_sources(raw: str) -> tuple[str, ...]:
+    """'@CyprusIThr, t.me/s/other' → ('cyprusithr', 'other') — имена
+    публичных супергрупп-источников в нижнем регистре, без @ и ссылок."""
+    out: list[str] = []
+    for part in (raw or "").split(","):
+        token = part.strip()
+        if "t.me/" in token:
+            token = token.split("t.me/", 1)[1]
+            if token.startswith("s/"):
+                token = token[2:]
+        token = token.strip().strip("@").strip("/").lower()
+        if token and token not in out:
+            out.append(token)
+    return tuple(out)
+
+
 @dataclass(frozen=True)
 class Config:
     """Все настройки сервиса. frozen — конфиг меняется только рестартом."""
@@ -158,6 +177,19 @@ class Config:
     hirify_cookie: str = field(default_factory=lambda: _env("HIRIFY_COOKIE"))
     hirify_feeds: str = field(default_factory=lambda: _env(
         "HIRIFY_FEEDS", "remote,crypto,global"))
+    # глубина листинга каталога за проход, 1..3 — анти-скрейпинг политика
+    # официального REST API (глубже 3 страниц без узкого фильтра — блок)
+    hirify_list_pages: int = field(default_factory=lambda: max(1, min(
+        _env_int("HIRIFY_LIST_PAGES", 2), 3)))
+
+    # --- группы-источники (бот-участник в чате; t.me/s чаты не отдаёт) ---
+    # Имена публичных супергрупп через запятую (без @). Вакансии из чатов
+    # идут тем же конвейером, что и каналы, но с жёсткими фильтрами
+    # владельца: только русский язык и только удалёнка. ВАЖНО: у бота
+    # должен быть выключен privacy-режим (@BotFather → /setprivacy →
+    # Disable) ДО добавления в чат, иначе обычные сообщения бот не видит.
+    group_sources: tuple[str, ...] = field(default_factory=lambda: _parse_group_sources(
+        _env("GROUP_SOURCES", "cyprusithr")))
 
     # --- рассылки ---
     moderation_enabled: bool = field(default_factory=lambda: _env_bool("MODERATION_ENABLED", True))

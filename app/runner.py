@@ -48,6 +48,7 @@ from app.handlers.admin import router as admin_router
 from app.handlers.candidate import router as candidate_router
 from app.handlers.common import (
     access_middleware, admin_stale_callback_middleware,
+    group_source_edit_middleware, group_source_middleware,
     router as common_router, stale_callback_middleware,
 )
 from app.handlers.recruiter import router as recruiter_router
@@ -139,6 +140,12 @@ def build_dispatcher(ctx: Ctx, gate: Gate, storage=None) -> Dispatcher:
     # после throttle (v1.4 T3), до access_middleware — снаружи гейта и
     # верификации, без сессии БД
     dp.callback_query.outer_middleware(stale_callback_middleware)
+    # v2.6 T2: чаты-источники (бот-участник; t.me/s чаты не отдаёт) —
+    # ДО access_middleware: сообщения чата не проходят гейт/верификацию
+    # и не должны попадать в пользовательские хендлеры (только личка);
+    # правки сообщений — отдельный обсервер edited_message
+    dp.message.outer_middleware(group_source_middleware)
+    dp.edited_message.outer_middleware(group_source_edit_middleware)
     for observer in (dp.message, dp.callback_query):
         observer.outer_middleware(access_middleware)
     dp.errors.register(errors_handler)

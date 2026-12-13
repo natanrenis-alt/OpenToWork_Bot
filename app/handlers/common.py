@@ -20,6 +20,7 @@ from app import repo, texts
 from app.distribution import Ctx, send_candidate_card
 from app.fsm_storage import bind_session, unbind_session
 from app.gate import Gate
+from app.group_sources import handle_group_edit, ingest_group_message
 from app.handlers import filters
 from app.keyboards import (
     cand_formats_kb, consent_kb, confirm_delete_kb, freq_kb, gate_kb,
@@ -276,6 +277,93 @@ async def access_middleware(handler, event, data):
                 raise
         finally:
             unbind_session(token)
+
+
+# группы-источники (чаты, бот-участник) ------------------------------------
+
+
+def _group_source_name(event, cfg) -> str:
+    """Имя чата-источника или "": event из супергруппы из GROUP_SOURCES?"""
+    chat = getattr(event, "chat", None)
+    if chat is None or (getattr(chat, "type", "") or "") not in ("group", "supergroup"):
+        return ""
+    uname = (getattr(chat, "username", "") or "").strip().lower()
+    return uname if uname in cfg.group_sources else ""
+
+
+async def group_source_middleware(handler, event, data):
+    """Новые сообщения чатов-источников (GROUP_SOURCES) → вакансии.
+
+    Регистрируется ДО access_middleware: чат-источник не проходит гейт и
+    верификацию (автор поста — не наш пользователь), а пользовательские
+    хендлеры работают только в личке. Сообщение уходит в общий конвейер
+    каналов (app/group_sources): русский язык + удалёнка + антискам +
+    дедуп + модерация/автодоверие. НИКОГДА не отвечает в чате и не
+    бросает исключений (иначе errors_handler ответил бы в чат на 44k
+    участников): сбой — лог + троттлированный алерт админу (F4).
+    """
+    ctx: Ctx = data["ctx"]
+    cfg = ctx.cfg
+    if not cfg.group_sources:
+        return await handler(event, data)
+    name = _group_source_name(event, cfg)
+    if not name or not isinstance(event, Message):
+        return await handler(event, data)
+    if not (event.message_id or 0):
+        return  # служебное — не парсим и в чат не идём
+    text = event.text or event.caption or ""
+    try:
+        async with ctx.sessions() as s:
+            # v1.5-семантика: блок-лист имён каналов — чтобы промо-футеры
+            # «пост из @canala» не стали контактом рекрутера
+            channels = await repo.list_channels(s)
+            channel_names = frozenset(ch.name.lower() for ch in channels)
+            status = await ingest_group_message(
+                s, cfg, name, event.message_id, text, event.date,
+                channel_names)
+            await s.commit()
+        if status == "inserted":
+            log.info("Чат-источник @%s: сообщение %d — вакансия в очередь "
+                     "модерации", name, event.message_id)
+        elif status == "error":
+            from app import obs
+
+            await obs.alert_admin(
+                ctx.admin_bot, ctx.cfg.admin_chat_id, "чат-источник",
+                detail=f"@{name} сообщение {event.message_id} не обработано")
+    except Exception as e:  # noqa: BLE001 — поллинг не должен падать от чата
+        log.exception("Чат-источник @%s: сообщение %d не обработано",
+                      name, event.message_id)
+        from app import obs
+
+        await obs.alert_admin(
+            ctx.admin_bot, ctx.cfg.admin_chat_id, "чат-источник",
+            detail=f"@{name} сообщение {event.message_id}",
+            tail=obs.traceback_tail(e))
+    return  # сообщение чата не идёт дальше по цепочке
+
+
+async def group_source_edit_middleware(handler, event, data):
+    """Правки сообщений чатов-источников: автор переписал пост на
+    «вакансия закрыта» — закрываем одобренную вакансию (F3). Молча."""
+    ctx: Ctx = data["ctx"]
+    cfg = ctx.cfg
+    if not cfg.group_sources:
+        return await handler(event, data)
+    name = _group_source_name(event, cfg)
+    if not name or not isinstance(event, Message):
+        return await handler(event, data)
+    if not (event.message_id or 0):
+        return
+    try:
+        async with ctx.sessions() as s:
+            await handle_group_edit(
+                s, name, event.message_id, event.text or event.caption or "")
+            await s.commit()
+    except Exception:  # noqa: BLE001
+        log.exception("Чат-источник @%s: правка %d не обработана",
+                      name, event.message_id)
+    return
 
 
 # v2.0 T1: устаревшие колбэки (сообщение старше 48 часов) ------------------

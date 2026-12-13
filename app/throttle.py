@@ -75,6 +75,10 @@ class ThrottleMiddleware(BaseMiddleware):
                 pass
             return
         if isinstance(event, Message):
+            # группы-источники: молча — бот в чужом чате не должен
+            # отвечать «Не так быстро» участникам (спам в чате)
+            if (getattr(event.chat, "type", "") or "") != "private":
+                return
             last = self._last_text.get(user_id)
             if last is None or now - last >= self.window:
                 self._last_text[user_id] = now

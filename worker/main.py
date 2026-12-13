@@ -29,7 +29,10 @@ from app.db import init_db, make_engine, make_session_factory
 from app.obs import alert_admin, traceback_tail
 from app.parsing import is_allowed_language
 from app.scam import SCAM_BLOCK_SCORE, SCAM_FLAG_SCORE, scam_check
-from app.textparse import looks_like_vacancy, parse_vacancy_text
+from app.textparse import (
+    CLOSED_MARKERS as CLOSED_MARKERS,  # noqa: F401 — переэкспорт (тесты F3)
+    looks_like_vacancy, parse_vacancy_text, post_is_closed,
+)
 from app.tg_channels import ChannelClient, ChannelTransientError
 from worker.hirify import (
     Card, HirifyClient, HirifyError, HirifyNoFreeContacts,
@@ -50,25 +53,9 @@ def _beat() -> None:
     """Отметить, что проход воркера жив (для /health)."""
     _health.beat(WORKER_LOOP)
 
-# F3: маркеры «вакансия закрыта» в ОТРЕДАКТИРОВАННОМ посте канала. t.me/s
-# отдаёт посты в текущем виде, id не меняется: если автор отредактировал
-# пост-вакансию на «закрыто», вакансия в БД жила до TTL — кандидаты
-# получали мёртвую вакансию. Проверяем старые посты (id ≤ курсора) на этих
-# проходах, закрываем совпавшие approved-вакансии.
-CLOSED_MARKERS = (
-    "вакансия закрыта", "вакансия закрылась", "вакансия заполнена",
-    "вакансия неактуальна", "вакансия не актуальна", "уже не актуальна",
-    "позиция закрыта", "позиция заполнена",
-    "вакансия filled", "vacancy closed", "vacancy filled",
-    "position closed", "position filled",
-)
-
-
-def post_is_closed(text: str) -> bool:
-    """Похоже ли содержимое поста на «вакансия закрыта» (lower в Python —
-    не LIKE: SQLite- lower() кириллицу не понимает, тут это не важно)."""
-    t = (text or "").lower()
-    return any(m in t for m in CLOSED_MARKERS)
+# F3: маркеры «вакансия закрыта» и post_is_closed — живут в app/textparse.py
+# (ими же пользуется бот для правок сообщений чатов-источников); импорт
+# наверху сохраняет старые пути worker.main.CLOSED_MARKERS (тесты F3).
 
 
 # Разделы каталога hirify → параметры публичного GET /api/vacancies
@@ -523,7 +510,12 @@ class Worker:
         return inserted_total, skipped_total
 
     async def hirify_pass(self, s: AsyncSession) -> tuple[int, int]:
-        """Каталог hirify → только telegram-источники с бесплатными контактами.
+        """Каталог hirify (официальный REST API) → только telegram-источники
+        с бесплатными контактами.
+
+        Каталог и детали публичны (анти-скрейпинг: сессия с TLS-отпечатком
+        Chrome, ≤ HIRIFY_LIST_PAGES страниц, серверный фильтр
+        contact_types=telegram); cookie нужна только контактам.
 
         Возвращает (вставлено, пропущено) — идёт в пульс воркера (C3).
 
@@ -687,7 +679,9 @@ class Worker:
 
     def _ensure_hirify(self) -> HirifyClient:
         if self._hirify is None:
-            self._hirify = HirifyClient(cookie=self.cfg.hirify_cookie)
+            self._hirify = HirifyClient(
+                cookie=self.cfg.hirify_cookie,
+                list_pages=self.cfg.hirify_list_pages)
         return self._hirify
 
     async def _ensure_hirify_logged_in(self) -> HirifyClient:
