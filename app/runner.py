@@ -68,6 +68,11 @@ MSK = ZoneInfo("Europe/Moscow")
 POLLING_WAIT_SEC = 2          # пауза между попытками забрать polling-lock
 POLLING_WAIT_LOG_SEC = 30     # лог «жду polling-lock» — не чаще раза в 30 с
 POLLING_WATCHDOG_SEC = 10     # период проверки, что polling-lock ещё наш
+# v2.7 T1: супервизор поллинга — пауза перезапуска после падения таски
+# start_polling (409-война токенов, сетевые штормы)
+POLLING_RESTART_SEC = 5.0     # первая пауза перезапуска
+POLLING_RESTART_MAX_SEC = 60.0  # потолок нарастающей паузы
+POLLING_STABLE_SEC = 120.0    # столько проработал без падений — пауза сброшена
 # v2.2 T4: health-эндпоинт — петля старше LOOP_STALE_SEC = 503.
 # v2.4 T1: механика (пульсы, /health, сервер на PORT) — в app/health.py,
 # общий модуль с воркером; здесь — привязка к петлям бота (pump/tick/instant).
@@ -847,9 +852,12 @@ async def main() -> None:
             log.info("Остановка до получения polling-lock — выходим без поллинга")
             return
         watchdog = asyncio.create_task(polling_watchdog(polling_leader))
+        # v2.7 T1: оба поллинга — под супервизором (см. _supervised_polling)
         pollings = [
-            asyncio.create_task(dp.start_polling(bot, handle_signals=False)),
-            asyncio.create_task(adp.start_polling(admin_bot, handle_signals=False)),
+            asyncio.create_task(
+                _supervised_polling(dp, bot, name="основной бот", stop=stop)),
+            asyncio.create_task(_supervised_polling(
+                adp, admin_bot, name="предложка (admin bot)", stop=stop)),
         ]
         stop_task = asyncio.create_task(stop.wait())
         # умер один из поллингов (например, отозван токен) или сторож
@@ -898,6 +906,42 @@ async def main() -> None:
         log.info("Остановлено чисто")
     if exited:
         sys.exit(1)
+
+
+async def _supervised_polling(dp: Dispatcher, bot: Bot, *, name: str,
+                              stop: asyncio.Event) -> None:
+    """v2.7 T1: поллинг под супервизором — падение таски больше не хоронит
+    предложку молча.
+
+    Было: TelegramConflictError (второй стек поллит тот же токен) вылетал из
+    start_polling. До v2.2 таска умирала, процесс продолжал жить без поллинга
+    (restartPolicy Railway не срабатывал — «процесс же жив»), предложка
+    молчала до ручного вмешательства. С v2.2 wait_services ронял весь
+    процесс, но при затяжной войне токенов сгорал лимит рестартов Railway
+    (10) — стек вставал насовсем.
+
+    Теперь: любое падение поллинга — лог, нарастающая пауза
+    (POLLING_RESTART_SEC → POLLING_RESTART_MAX_SEC) и перезапуск; после
+    POLLING_STABLE_SEC устойчивой работы пауза сбрасывается (разовый сбой
+    не оставляет «памятный» большой штраф). Выход — только по штатной
+    остановке (stop) или отмене; CancelledError всегда пробрасывается.
+    """
+    delay = POLLING_RESTART_SEC
+    while not stop.is_set():
+        started = time.monotonic()
+        try:
+            await dp.start_polling(bot, handle_signals=False)
+            return  # штатный выход start_polling при живом процессе не бывает
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 — супервизор переживает всё
+            log.error("Поллинг %s упал: %s — перезапуск через %.1f c",
+                      name, e, delay)
+        if time.monotonic() - started >= POLLING_STABLE_SEC:
+            delay = POLLING_RESTART_SEC
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.sleep(delay)
+        delay = min(delay * 2, POLLING_RESTART_MAX_SEC)
 
 
 async def wait_services(tasks: list[asyncio.Task], stop_task: asyncio.Task) -> bool:
